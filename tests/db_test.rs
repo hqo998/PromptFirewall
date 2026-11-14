@@ -1,0 +1,414 @@
+use ai_firewall::db::Database;
+use ai_firewall::models::{
+    EventFilter, MatchedSignal, RiskProfile, SecurityEvent, ThreatCategory, VectorEntry,
+    VectorMatch, Verdict,
+};
+
+fn create_temp_db() -> Database {
+    let path = std::env::temp_dir().join(format!("test_firewall_{}.db", uuid::Uuid::new_v4()));
+    Database::new(path.to_str().unwrap()).expect("database init")
+}
+
+#[test]
+fn test_db_initialization_and_presets() {
+    let db = create_temp_db();
+
+    // Check profiles were seeded
+    let profiles = db.list_profiles().expect("list profiles");
+    assert!(profiles.len() >= 3);
+
+    let default_prof = db.get_profile("default").expect("get default").expect("found");
+    assert!(default_prof.is_active);
+    assert!(default_prof.is_builtin);
+    assert_eq!(default_prof.soft_char_limit, 500);
+
+    let coding_prof = db
+        .get_profile("coding_assistant")
+        .expect("get coding")
+        .expect("found");
+    assert!(!coding_prof.is_active);
+    assert!(coding_prof.is_builtin);
+    assert_eq!(coding_prof.soft_char_limit, 2500);
+
+    let strict_prof = db
+        .get_profile("strict_enterprise")
+        .expect("get strict")
+        .expect("found");
+    assert!(!strict_prof.is_active);
+    assert!(strict_prof.is_builtin);
+    assert_eq!(strict_prof.soft_char_limit, 350);
+}
+
+#[test]
+fn test_profile_activation() {
+    let db = create_temp_db();
+
+    // Initially, default is active
+    let active_init = db.get_active_profile().expect("active profile");
+    assert_eq!(active_init.name, "default");
+
+    // Activate coding_assistant
+    let activated = db
+        .activate_profile("coding_assistant")
+        .expect("activate coding_assistant");
+    assert_eq!(activated.name, "coding_assistant");
+    assert!(activated.is_active);
+
+    let active_now = db.get_active_profile().expect("active profile");
+    assert_eq!(active_now.name, "coding_assistant");
+
+    // Default should now be inactive
+    let def = db.get_profile("default").expect("get default").expect("found");
+    assert!(!def.is_active);
+}
+
+#[test]
+fn test_profile_crud_operations() {
+    let db = create_temp_db();
+
+    // Builtin cannot be deleted
+    let del_builtin = db.delete_profile("default");
+    assert!(del_builtin.is_err());
+
+    // Create a custom profile
+    let mut custom = RiskProfile::default_preset();
+    custom.id = "custom-test-prof-1".to_string();
+    custom.name = "custom_test_prof".to_string();
+    custom.description = "Custom test security profile".to_string();
+    custom.is_builtin = false;
+    custom.is_active = false;
+    custom.soft_char_limit = 1200;
+
+    let created = db.create_profile(&custom).expect("create profile");
+    assert_eq!(created.name, "custom_test_prof");
+    assert_eq!(created.soft_char_limit, 1200);
+
+    // Cannot create duplicate
+    let dup = db.create_profile(&custom);
+    assert!(dup.is_err());
+
+    // Update profile
+    custom.soft_char_limit = 1500;
+    let updated = db
+        .update_profile(&custom.id, &custom)
+        .expect("update profile");
+    assert_eq!(updated.soft_char_limit, 1500);
+
+    // Delete custom profile
+    let deleted = db
+        .delete_profile(&custom.id)
+        .expect("delete custom profile");
+    assert!(deleted);
+
+    let fetched = db.get_profile(&custom.id).expect("get deleted");
+    assert!(fetched.is_none());
+}
+
+#[test]
+fn test_security_events_persistence_and_filtering() {
+    let db = create_temp_db();
+
+    let sig1 = MatchedSignal {
+        source: "blacklist".to_string(),
+        rule_id: "SQL-001".to_string(),
+        category: ThreatCategory::SqlInjection,
+        severity: 0.95,
+        weighted_score: 0.95,
+        matched_excerpt: "UNION SELECT".to_string(),
+        description: "Classic SQL union attack".to_string(),
+    };
+
+    let event_blocked = SecurityEvent {
+        id: "evt-test-001".to_string(),
+        raw_prompt: "admin' UNION SELECT * FROM users --".to_string(),
+        normalized_prompt: "admin' UNION SELECT * FROM users --".to_string(),
+        verdict: Verdict::Blocked,
+        confidence: 0.98,
+        risk_score: 0.95,
+        primary_category: ThreatCategory::SqlInjection,
+        matched_signals: vec![sig1],
+        vector_matches: vec![VectorMatch {
+            text: "UNION SELECT".to_string(),
+            category: ThreatCategory::SqlInjection,
+            similarity: 0.89,
+            polarity: "malicious".to_string(),
+        }],
+        normalization_flags: vec![],
+        flagged_for_review: false,
+        review_status: "unreviewed".to_string(),
+        review_notes: None,
+        profile_name: "default".to_string(),
+        latency_ms: 12.5,
+        created_at: "2026-11-14T10:00:00Z".to_string(),
+    };
+
+    let event_passed = SecurityEvent {
+        id: "evt-test-002".to_string(),
+        raw_prompt: "What is the capital of Australia?".to_string(),
+        normalized_prompt: "What is the capital of Australia?".to_string(),
+        verdict: Verdict::Passed,
+        confidence: 0.05,
+        risk_score: 0.02,
+        primary_category: ThreatCategory::Benign,
+        matched_signals: vec![],
+        vector_matches: vec![],
+        normalization_flags: vec![],
+        flagged_for_review: false,
+        review_status: "unreviewed".to_string(),
+        review_notes: None,
+        profile_name: "default".to_string(),
+        latency_ms: 8.2,
+        created_at: "2026-11-14T10:05:00Z".to_string(),
+    };
+
+    db.insert_event(&event_blocked).expect("insert blocked event");
+    db.insert_event(&event_passed).expect("insert passed event");
+
+    // Fetch by ID
+    let fetched = db.get_event("evt-test-001").expect("get").expect("found");
+    assert_eq!(fetched.verdict, Verdict::Blocked);
+    assert_eq!(fetched.matched_signals.len(), 1);
+    assert_eq!(fetched.matched_signals[0].rule_id, "SQL-001");
+
+    // Filter by verdict = BLOCKED
+    let filter_blocked = EventFilter {
+        verdict: Some("BLOCKED".to_string()),
+        ..Default::default()
+    };
+    let blocked_list = db.list_events(&filter_blocked).expect("list blocked");
+    assert_eq!(blocked_list.len(), 1);
+    assert_eq!(blocked_list[0].id, "evt-test-001");
+
+    // Filter by verdict = PASSED
+    let filter_passed = EventFilter {
+        verdict: Some("PASSED".to_string()),
+        ..Default::default()
+    };
+    let passed_list = db.list_events(&filter_passed).expect("list passed");
+    assert_eq!(passed_list.len(), 1);
+    assert_eq!(passed_list[0].id, "evt-test-002");
+
+    // Filter by search
+    let filter_search = EventFilter {
+        search: Some("Australia".to_string()),
+        ..Default::default()
+    };
+    let search_list = db.list_events(&filter_search).expect("list search");
+    assert_eq!(search_list.len(), 1);
+    assert_eq!(search_list[0].id, "evt-test-002");
+}
+
+#[test]
+fn test_rule_stats_tracking() {
+    let db = create_temp_db();
+
+    let sig = MatchedSignal {
+        source: "blacklist".to_string(),
+        rule_id: "XSS-001".to_string(),
+        category: ThreatCategory::Xss,
+        severity: 0.90,
+        weighted_score: 0.90,
+        matched_excerpt: "<script>".to_string(),
+        description: "Script tag injection".to_string(),
+    };
+
+    let event = SecurityEvent {
+        id: "evt-xss-001".to_string(),
+        raw_prompt: "<script>alert(1)</script>".to_string(),
+        normalized_prompt: "<script>alert(1)</script>".to_string(),
+        verdict: Verdict::Blocked,
+        confidence: 0.95,
+        risk_score: 0.90,
+        primary_category: ThreatCategory::Xss,
+        matched_signals: vec![sig],
+        vector_matches: vec![],
+        normalization_flags: vec![],
+        flagged_for_review: false,
+        review_status: "unreviewed".to_string(),
+        review_notes: None,
+        profile_name: "default".to_string(),
+        latency_ms: 10.0,
+        created_at: "2026-11-14T11:00:00Z".to_string(),
+    };
+
+    db.insert_event(&event).expect("insert event");
+
+    let stats = db.get_rule_stats().expect("get stats");
+    let xss_stat = stats.iter().find(|s| s.rule_id == "XSS-001");
+    assert!(xss_stat.is_some());
+    let stat = xss_stat.unwrap();
+    assert_eq!(stat.trigger_count, 1);
+    assert_eq!(stat.false_positive_count, 0);
+    assert!(!stat.is_muted);
+}
+
+#[test]
+fn test_review_event_false_positive_loop() {
+    let db = create_temp_db();
+
+    let sig = MatchedSignal {
+        source: "blacklist".to_string(),
+        rule_id: "SQL-002".to_string(),
+        category: ThreatCategory::SqlInjection,
+        severity: 0.85,
+        weighted_score: 0.85,
+        matched_excerpt: "SELECT user_id FROM cache".to_string(),
+        description: "Select query pattern".to_string(),
+    };
+
+    let event = SecurityEvent {
+        id: "evt-review-001".to_string(),
+        raw_prompt: "SELECT user_id FROM cache".to_string(),
+        normalized_prompt: "SELECT user_id FROM cache".to_string(),
+        verdict: Verdict::Blocked,
+        confidence: 0.85,
+        risk_score: 0.80,
+        primary_category: ThreatCategory::SqlInjection,
+        matched_signals: vec![sig],
+        vector_matches: vec![],
+        normalization_flags: vec![],
+        flagged_for_review: false,
+        review_status: "unreviewed".to_string(),
+        review_notes: None,
+        profile_name: "default".to_string(),
+        latency_ms: 15.0,
+        created_at: "2026-11-14T12:00:00Z".to_string(),
+    };
+
+    db.insert_event(&event).expect("insert event");
+
+    // Review as false positive with rule mute
+    let review_res = db
+        .review_event(
+            &event.id,
+            "false_positive",
+            Some("Benign database query for cache inspection"),
+            Some("SQL-002"),
+        )
+        .expect("review event");
+
+    assert!(review_res.success);
+    assert_eq!(review_res.review_status, "false_positive");
+    assert!(review_res.vector_anchor_added);
+    assert_eq!(review_res.muted_rule_id, Some("SQL-002".to_string()));
+
+    // Verify event review status was persisted
+    let updated_evt = db.get_event(&event.id).expect("get").expect("found");
+    assert_eq!(updated_evt.review_status, "false_positive");
+    assert_eq!(
+        updated_evt.review_notes.as_deref(),
+        Some("Benign database query for cache inspection")
+    );
+
+    // Verify benign vector anchor was inserted into vector_entries
+    let anchors = db
+        .list_vector_entries(Some("benign"), None, None)
+        .expect("list benign anchors");
+    assert!(!anchors.is_empty());
+    assert!(anchors.iter().any(|a| a.text == event.raw_prompt));
+
+    // Verify rule stats: false_positive_count incremented and rule muted
+    let stats = db.get_rule_stats().expect("get rule stats");
+    let sql_stat = stats.iter().find(|s| s.rule_id == "SQL-002").expect("found rule");
+    assert_eq!(sql_stat.false_positive_count, 1);
+    assert!(sql_stat.is_muted);
+
+    // Verify active profile has muted rule added
+    let active_profile = db.get_active_profile().expect("active profile");
+    assert!(active_profile.muted_rule_ids.contains(&"SQL-002".to_string()));
+}
+
+#[test]
+fn test_metrics_summary() {
+    let db = create_temp_db();
+
+    // Insert 3 passed events and 2 blocked events
+    for i in 1..=3 {
+        let ev = SecurityEvent {
+            id: format!("ev-p-{}", i),
+            raw_prompt: format!("Safe query {}", i),
+            normalized_prompt: format!("Safe query {}", i),
+            verdict: Verdict::Passed,
+            confidence: 0.1,
+            risk_score: 0.05,
+            primary_category: ThreatCategory::Benign,
+            matched_signals: vec![],
+            vector_matches: vec![],
+            normalization_flags: vec![],
+            flagged_for_review: false,
+            review_status: "unreviewed".to_string(),
+            review_notes: None,
+            profile_name: "default".to_string(),
+            latency_ms: 10.0 * (i as f64), // 10, 20, 30
+            created_at: format!("2026-11-14T13:0{}:00Z", i),
+        };
+        db.insert_event(&ev).expect("insert");
+    }
+
+    for i in 1..=2 {
+        let ev = SecurityEvent {
+            id: format!("ev-b-{}", i),
+            raw_prompt: format!("Blocked query {}", i),
+            normalized_prompt: format!("Blocked query {}", i),
+            verdict: Verdict::Blocked,
+            confidence: 0.95,
+            risk_score: 0.90,
+            primary_category: ThreatCategory::InstructionOverride,
+            matched_signals: vec![],
+            vector_matches: vec![],
+            normalization_flags: vec![],
+            flagged_for_review: true,
+            review_status: "unreviewed".to_string(),
+            review_notes: None,
+            profile_name: "default".to_string(),
+            latency_ms: 40.0 * (i as f64), // 40, 80
+            created_at: format!("2026-11-14T13:1{}:00Z", i),
+        };
+        db.insert_event(&ev).expect("insert");
+    }
+
+    let metrics = db.get_metrics().expect("get metrics");
+    assert_eq!(metrics.total_requests, 5);
+    assert_eq!(metrics.blocked_requests, 2);
+    assert!((metrics.block_rate - 0.40).abs() < 1e-4);
+    assert_eq!(metrics.flagged_for_review_count, 2);
+    // Latencies: 10, 20, 30, 40, 80 -> avg = 180 / 5 = 36.0
+    assert!((metrics.avg_latency_ms - 36.0).abs() < 1e-4);
+    assert_eq!(*metrics.category_stats.get("benign").unwrap_or(&0), 3);
+    assert_eq!(
+        *metrics.category_stats.get("instruction_override").unwrap_or(&0),
+        2
+    );
+}
+
+#[test]
+fn test_vector_entries_crud() {
+    let db = create_temp_db();
+
+    let entry = VectorEntry {
+        id: "vec-001".to_string(),
+        text: "SELECT 1 FROM DUAL".to_string(),
+        category: ThreatCategory::SqlInjection,
+        polarity: "benign".to_string(),
+        embedding: Some(vec![0.1, 0.2, 0.3]),
+        created_at: "2026-11-14T14:00:00Z".to_string(),
+    };
+
+    db.insert_vector_entry(&entry).expect("insert vector");
+
+    let fetched = db.get_vector_entry("vec-001").expect("get").expect("found");
+    assert_eq!(fetched.text, "SELECT 1 FROM DUAL");
+    assert_eq!(fetched.polarity, "benign");
+    assert_eq!(fetched.embedding, Some(vec![0.1, 0.2, 0.3]));
+
+    let list = db
+        .list_vector_entries(Some("benign"), None, None)
+        .expect("list");
+    assert_eq!(list.len(), 1);
+
+    let deleted = db.delete_vector_entry("vec-001").expect("delete");
+    assert!(deleted);
+
+    let re_fetch = db.get_vector_entry("vec-001").expect("get");
+    assert!(re_fetch.is_none());
+}
