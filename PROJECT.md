@@ -96,7 +96,7 @@ Weighted Risk Fusion & Confidence Calibration -> Verdict (PASSED / BLOCKED)
   - Response: `{ "event_id": string, "verdict": "PASSED" | "BLOCKED", "confidence": number, "risk_score": number, "primary_category": string, "flagged_for_review": boolean, "profile_used": string, "latency_ms": number, "normalization": object, "matched_signals": array, "vector_matches": array }`
 - `GET /v1/health`: `{ "status": "ok", "active_profile": string, "model_warmed": boolean, "vector_count": number }`
 - `GET /api/events/stream`: `text/event-stream` emitting `data: { ...SecurityEvent... }\n\n`
-- `GET /api/metrics`: `{ "total_requests": number, "blocked_requests": number, "block_rate": number, "flagged_for_review_count": number, "avg_latency_ms": number, "p95_latency_ms": number, "category_stats": object, "rule_stats": array }`
+- `GET /api/metrics`: `{ "total_requests": number, "blocked_requests": number, "block_rate": number, "flagged_for_review_count": number, "avg_latency_ms": number, "p95_latency_ms": number, "category_stats": { [category]: { "count": number, "blocked": number, "block_rate": number } }, "rule_stats": array, "timeline": Array<{ "timestamp": string, "passed": number, "blocked": number }> }`
 - `POST /api/events/:id/review`: `{ "review_status": "false_positive" | "confirmed_threat", "notes"?: string, "mute_rule_id"?: string, "add_vector_anchor"?: boolean }`
 - `GET /api/profiles`, `POST /api/profiles`, `PUT /api/profiles/:id`, `POST /api/profiles/:id/activate`, `DELETE /api/profiles/:id`
 

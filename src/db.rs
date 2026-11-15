@@ -1,6 +1,6 @@
 use crate::models::{
-    EventFilter, MetricsSummary, ReviewResult, RiskProfile, RuleStat, SecurityEvent, ThreatCategory,
-    VectorEntry, Verdict,
+    CategoryMetric, EventFilter, MetricsSummary, ReviewResult, RiskProfile, RuleStat,
+    SecurityEvent, ThreatCategory, TimelinePoint, VectorEntry, Verdict,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -682,13 +682,33 @@ impl Database {
             param_values.push(end.clone().into());
         }
 
+        if let Some(rule_id) = &filter.rule_id
+            && !rule_id.trim().is_empty()
+        {
+            conditions.push("matched_signals LIKE ?");
+            param_values.push(format!("%\"{}\"%", rule_id.trim()).into());
+        }
+
+        if let Some(sev) = &filter.severity {
+            match sev.trim().to_lowercase().as_str() {
+                "critical" => conditions.push("risk_score >= 0.85"),
+                "high" => conditions.push("risk_score >= 0.65 AND risk_score < 0.85"),
+                "medium" => conditions.push("risk_score >= 0.40 AND risk_score < 0.65"),
+                "low" => conditions.push("risk_score < 0.40"),
+                _ => {}
+            }
+        }
+
         if let Some(search) = &filter.search
             && !search.trim().is_empty()
         {
-            conditions.push("(raw_prompt LIKE ? OR id LIKE ?)");
+            conditions.push(
+                "(raw_prompt LIKE ? OR id LIKE ? OR primary_category LIKE ? OR verdict LIKE ? OR review_status LIKE ? OR profile_name LIKE ? OR matched_signals LIKE ?)",
+            );
             let pattern = format!("%{}%", search.trim());
-            param_values.push(pattern.clone().into());
-            param_values.push(pattern.into());
+            for _ in 0..7 {
+                param_values.push(pattern.clone().into());
+            }
         }
 
         let where_clause = if conditions.is_empty() {
@@ -708,6 +728,18 @@ impl Database {
         // Paged rows
         let limit = filter.limit.unwrap_or(50);
         let offset = filter.offset.unwrap_or(0);
+        let sort_col = match filter.sort_by.as_deref() {
+            Some("verdict") => "verdict",
+            Some("risk_score") => "risk_score",
+            Some("primary_category") => "primary_category",
+            Some("latency_ms") => "latency_ms",
+            Some("review_status") => "review_status",
+            _ => "created_at",
+        };
+        let sort_dir = match filter.sort_dir.as_deref() {
+            Some(d) if d.eq_ignore_ascii_case("asc") => "ASC",
+            _ => "DESC",
+        };
 
         let query_sql = format!(
             "SELECT id, raw_prompt, normalized_prompt, verdict, confidence,
@@ -716,9 +748,9 @@ impl Database {
                     review_notes, profile_name, latency_ms, created_at
              FROM security_events
              {}
-             ORDER BY created_at DESC
+             ORDER BY {} {}
              LIMIT ? OFFSET ?",
-            where_clause
+            where_clause, sort_col, sort_dir
         );
 
         let mut query_params = param_values;
@@ -1135,22 +1167,62 @@ impl Database {
         };
         drop(p95_stmt);
 
-        // Category distribution
+        // Category distribution with blocked counts & rates
         let mut cat_stmt = conn.prepare(
-            "SELECT primary_category, COUNT(*) FROM security_events GROUP BY primary_category",
+            "SELECT primary_category,
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN verdict = 'BLOCKED' THEN 1 ELSE 0 END), 0)
+             FROM security_events
+             GROUP BY primary_category",
         )?;
         let cat_iter = cat_stmt.query_map([], |r| {
             let cat: String = r.get(0)?;
             let count: i64 = r.get(1)?;
-            Ok((cat, count))
+            let blocked: i64 = r.get(2)?;
+            let block_rate = if count > 0 {
+                blocked as f64 / count as f64
+            } else {
+                0.0
+            };
+            Ok((
+                cat,
+                CategoryMetric {
+                    count,
+                    blocked,
+                    block_rate,
+                },
+            ))
         })?;
 
         let mut category_stats = HashMap::new();
         for item in cat_iter {
-            let (cat, count) = item?;
-            category_stats.insert(cat, count);
+            let (cat, metric) = item?;
+            category_stats.insert(cat, metric);
         }
         drop(cat_stmt);
+
+        // Minute-bucketed timeline (last 60 active buckets, chronological)
+        let mut tl_stmt = conn.prepare(
+            "SELECT strftime('%Y-%m-%dT%H:%M:00Z', created_at) AS bucket,
+                    COALESCE(SUM(CASE WHEN verdict != 'BLOCKED' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN verdict = 'BLOCKED' THEN 1 ELSE 0 END), 0)
+             FROM security_events
+             GROUP BY bucket
+             HAVING bucket IS NOT NULL
+             ORDER BY bucket DESC
+             LIMIT 60",
+        )?;
+        let mut timeline: Vec<TimelinePoint> = tl_stmt
+            .query_map([], |r| {
+                Ok(TimelinePoint {
+                    timestamp: r.get(0)?,
+                    passed: r.get(1)?,
+                    blocked: r.get(2)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        timeline.reverse();
+        drop(tl_stmt);
         drop(conn);
 
         let rule_stats = self.get_rule_stats()?;
@@ -1170,6 +1242,7 @@ impl Database {
             p95_latency_ms,
             category_stats,
             rule_stats,
+            timeline,
         })
     }
 }

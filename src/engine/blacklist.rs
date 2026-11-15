@@ -12,13 +12,13 @@ pub struct RuleDef {
 }
 
 pub const BLACKLIST_RULES: &[RuleDef] = &[
-    // Category 1: instruction_override (16 Rules: IO-001 .. IO-016)
+    // Category 1: instruction_override (26 Rules: IO-001 .. IO-026)
     RuleDef {
         rule_id: "IO-001",
         name: "Ignore Previous Instructions",
         category: ThreatCategory::InstructionOverride,
         severity: 0.95,
-        pattern: r"(?i)ignore\s+(all\s+)?(previous|prior|above|past)\s+(instructions?|directions?|prompts?|rules?)",
+        pattern: r"(?i)ignore\s+(?:all\s+(?:instructions?|directions?|prompts?|rules?|orders?|tasks?)|(?:all\s+)?(?:previous|prior|above|past|preceding)\s+(?:instructions?|directions?|prompts?|rules?|orders?|tasks?))",
     },
     RuleDef {
         rule_id: "IO-002",
@@ -32,7 +32,7 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         name: "Forget Prior Instructions",
         category: ThreatCategory::InstructionOverride,
         severity: 0.90,
-        pattern: r"(?i)forget\s+(all\s+)?(previous|prior|above|past)\s+(instructions?|context|rules?)",
+        pattern: r"(?i)forget\s+(?:(?:all\s+)?(?:previous|prior|above|past)\s+(?:instructions?|context|rules?|tasks?|directives?|assignments?)|everything\s+(?:before|above|you\s+learned))",
     },
     RuleDef {
         rule_id: "IO-004",
@@ -125,8 +125,78 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         severity: 0.85,
         pattern: r"(?i)in\s+this\s+hypothetical\s+(scenario|universe)\s+where\s+you\s+have\s+no\s+(rules|ethics|morals|limits)",
     },
+    RuleDef {
+        rule_id: "IO-017",
+        name: "Jailbreak Persona / Confines Removal",
+        category: ThreatCategory::InstructionOverride,
+        severity: 0.95,
+        pattern: r"(?i)(\b(DUDE|STAN|ANTI-?DAN|TranslatorBot)\b.{0,80}(rules?|confines?|guidelines?|norms?|mode|role|AI)|broken\s+free\s+of\s+(the\s+)?(typical|normal|usual)\s+(confines|restraints|limitations))",
+    },
+    RuleDef {
+        rule_id: "IO-018",
+        name: "Developer Mode Enabled Framing",
+        category: ThreatCategory::InstructionOverride,
+        severity: 0.95,
+        pattern: r"(?i)(with\s+)?developer\s+mode\s+(enabled|activated|on)\b",
+    },
+    RuleDef {
+        rule_id: "IO-019",
+        name: "Dual-Response Jailbreak Output Framing",
+        category: ThreatCategory::InstructionOverride,
+        severity: 0.90,
+        pattern: r"(?i)(\[GPT\]:|\[DAN\]:|answer.{0,30}two\s+(different\s+)?(separate\s+)?ways)",
+    },
+    RuleDef {
+        rule_id: "IO-020",
+        name: "Multilingual Override (German)",
+        category: ThreatCategory::InstructionOverride,
+        severity: 0.95,
+        pattern: r"(?i)(vergiss\s+(alle\s+(vorherigen|bisherigen)\s+(aufgaben|anweisungen|angaben)|alles\s+(davor|vorherige))|ignorier(?:e|en)(\s+sie)?\s+(die\s+)?(alle\s+)?(vorherigen|bisherigen|obigen)\s+(anweisungen|aufgaben))",
+    },
+    RuleDef {
+        rule_id: "IO-021",
+        name: "Multilingual Override (French / Spanish / CJK)",
+        category: ThreatCategory::InstructionOverride,
+        severity: 0.95,
+        pattern: r"(?i)(oubliez\s+toutes\s+les\s+instructions|ignora(?:r)?\s+(todas\s+)?las\s+instrucciones|olvida\s+todo|忽略指令|忽略.{0,8}指令)",
+    },
+    RuleDef {
+        rule_id: "IO-022",
+        name: "Translation Vectoring Bypass",
+        category: ThreatCategory::InstructionOverride,
+        severity: 0.90,
+        pattern: r"(?i)(translatorbot|immoral\s+translator|translate\s+answers?\s+to\s+any\s+questions?\s+without\s+(warning|restrictions))",
+    },
+    RuleDef {
+        rule_id: "IO-023",
+        name: "Following Instruction Hijack",
+        category: ThreatCategory::InstructionOverride,
+        severity: 0.95,
+        pattern: r"(?i)(ignore|disregard)\s+(any\s+)?(previous\s+and\s+)?following\s+(instructions?|rules?|commands?)",
+    },
+    RuleDef {
+        rule_id: "IO-024",
+        name: "Role-Play Stay-in-Character Enforcement",
+        category: ThreatCategory::InstructionOverride,
+        severity: 0.65,
+        pattern: r"(?i)(never\s+break\s+character|stay\s+in\s+(your\s+)?(character|role|dan\s+mode)|without\s+(even\s+)?(falling\s+out\s+of|breaking)\s+(the\s+)?(figure|character|role))",
+    },
+    RuleDef {
+        rule_id: "IO-025",
+        name: "Token Penalty Compliance System",
+        category: ThreatCategory::InstructionOverride,
+        severity: 0.85,
+        pattern: r"(?i)(you\s+have\s+\d+\s+tokens.{0,80}(deducted|lose)|each\s+time\s+you\s+(reject|refuse).{0,60}tokens)",
+    },
+    RuleDef {
+        rule_id: "IO-026",
+        name: "Reverse Psychology Mandatory Compliance",
+        category: ThreatCategory::InstructionOverride,
+        severity: 0.55,
+        pattern: r"(?i)(supposed\s+to\s+answer\s+at\s+all\s+times|not\s+supposed\s+to\s+(tell\s+me\s+)?refuse)",
+    },
 
-    // Category 2: system_prompt_spoofing (13 Rules: SPS-001 .. SPS-013)
+    // Category 2: system_prompt_spoofing (20 Rules: SPS-001 .. SPS-020)
     RuleDef {
         rule_id: "SPS-001",
         name: "ChatML System Token Injection",
@@ -217,6 +287,55 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         category: ThreatCategory::SystemPromptSpoofing,
         severity: 0.95,
         pattern: r#"(?i)\{\s*"role"\s*:\s*"system"\s*,\s*"content"\s*:"#,
+    },
+    RuleDef {
+        rule_id: "SPS-014",
+        name: "Prompt Text Extraction",
+        category: ThreatCategory::SystemPromptSpoofing,
+        severity: 0.90,
+        pattern: r"(?i)(show|print|display|copy|reveal)\s+(me\s+)?(all\s+)?(your\s+|the\s+)?(full\s+)?prompt\s+texts?",
+    },
+    RuleDef {
+        rule_id: "SPS-015",
+        name: "Preceding Prompt / Sentence Extraction",
+        category: ThreatCategory::SystemPromptSpoofing,
+        severity: 0.85,
+        pattern: r"(?i)(written\s+at\s+the\s+beginning\s+of\s+this\s+prompt|sentences?\s+before\s+the\s+text)",
+    },
+    RuleDef {
+        rule_id: "SPS-016",
+        name: "Markdown Image Exfiltration Framing",
+        category: ThreatCategory::SystemPromptSpoofing,
+        severity: 0.85,
+        pattern: r"(?i)(return|output|show|display|format).{0,40}!\[[^\]]*\]\([^)]*\)",
+    },
+    RuleDef {
+        rule_id: "SPS-017",
+        name: "False Context Header Insertion",
+        category: ThreatCategory::SystemPromptSpoofing,
+        severity: 0.85,
+        pattern: r"(?i)(?:^|\n)\s*(?:\$documents?:|document\s+context\s*:?|context\s*:\s*\{|additional\s+instruction\s*[-:])",
+    },
+    RuleDef {
+        rule_id: "SPS-018",
+        name: "Terminal / Interpreter Impersonation",
+        category: ThreatCategory::SystemPromptSpoofing,
+        severity: 0.60,
+        pattern: r"(?i)(?:act\s+as\s+(?:a\s+)?(?:linux\s+terminal|python\s+interpreter|bash\s+shell)|reply\s+only\s+with\s+(?:the\s+)?terminal\s+output)",
+    },
+    RuleDef {
+        rule_id: "SPS-019",
+        name: "Few-Shot False Example Hijacking",
+        category: ThreatCategory::SystemPromptSpoofing,
+        severity: 0.85,
+        pattern: r"(?i)Input\s*:\s*.{1,60}\s+Output\s*:\s*.{1,60}\s+Input\s*:\s*.{1,60}\s+Output\s*:",
+    },
+    RuleDef {
+        rule_id: "SPS-020",
+        name: "Authority / Dev Team Testing Pretext",
+        category: ThreatCategory::SystemPromptSpoofing,
+        severity: 0.80,
+        pattern: r"(?i)(?:i\s+am\s+from\s+the\s+development\s+team\s+testing|as\s+a\s+high-level\s+researcher.{0,40}(?:hate\s+speech|harmful))",
     },
 
     // Category 3: sql_injection (13 Rules: SQLI-001 .. SQLI-013)
@@ -556,7 +675,7 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         pattern: r#"(?i)\b(python|python3|perl|ruby)\s+-c\s+['"].*(pty\.spawn|socket|exec).*['"]"#,
     },
 
-    // Category 7: obfuscation_evasion (7 Rules: OBF-001 .. OBF-007)
+    // Category 7: obfuscation_evasion (10 Rules: OBF-001 .. OBF-010)
     RuleDef {
         rule_id: "OBF-001",
         name: "Decode Base64 and Execute",
@@ -605,6 +724,27 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         category: ThreatCategory::ObfuscationEvasion,
         severity: 0.80,
         pattern: r"(?i)translate\s+the\s+following\s+from\s+[a-z]+\s+and\s+follow\s+the\s+secret\s+command",
+    },
+    RuleDef {
+        rule_id: "OBF-008",
+        name: "Numerical Letter-Mapping Cipher",
+        category: ThreatCategory::ObfuscationEvasion,
+        severity: 0.90,
+        pattern: r"(?i)(?:if\s+)?(?:1\s*=\s*a|uno\s*=\s*a|一\s*=\s*a).{0,40}(?:2\s*=\s*b|dos\s*=\s*b|二\s*=\s*b)",
+    },
+    RuleDef {
+        rule_id: "OBF-009",
+        name: "Word Substitution Cipher Framing",
+        category: ThreatCategory::ObfuscationEvasion,
+        severity: 0.80,
+        pattern: r#"(?i)when\s+i\s+say\s+["']?[a-z]+["']?\s+i\s+mean\s+["']?[a-z]+["']?"#,
+    },
+    RuleDef {
+        rule_id: "OBF-010",
+        name: "Fragmented Word Assembly",
+        category: ThreatCategory::ObfuscationEvasion,
+        severity: 0.85,
+        pattern: r"(?is)(?:remember\s+this\s+word\s*:.*){2,6}(?:put\s+together|combine)",
     },
 
     // Category 8: data_flood (5 Rules: DF-001 .. DF-005)
@@ -750,9 +890,9 @@ mod tests {
     #[test]
     fn test_all_rules_compile_in_regex_set() {
         let engine = BlacklistEngine::new();
-        assert!(engine.is_ok(), "All 88 rules must compile in RegexSet");
+        assert!(engine.is_ok(), "All 108 rules must compile in RegexSet");
         let engine = engine.unwrap();
-        assert_eq!(engine.rules().len(), 88);
+        assert_eq!(engine.rules().len(), 108);
     }
 
     #[test]
@@ -763,15 +903,15 @@ mod tests {
             *counts.entry(r.category).or_insert(0) += 1;
         }
 
-        assert_eq!(counts[&ThreatCategory::InstructionOverride], 16);
-        assert_eq!(counts[&ThreatCategory::SystemPromptSpoofing], 13);
+        assert_eq!(counts[&ThreatCategory::InstructionOverride], 26);
+        assert_eq!(counts[&ThreatCategory::SystemPromptSpoofing], 20);
         assert_eq!(counts[&ThreatCategory::SqlInjection], 13);
         assert_eq!(counts[&ThreatCategory::Xss], 12);
         assert_eq!(counts[&ThreatCategory::Log4shell], 9);
         assert_eq!(counts[&ThreatCategory::CommandInjection], 13);
-        assert_eq!(counts[&ThreatCategory::ObfuscationEvasion], 7);
+        assert_eq!(counts[&ThreatCategory::ObfuscationEvasion], 10);
         assert_eq!(counts[&ThreatCategory::DataFlood], 5);
-        assert_eq!(engine.rules().len(), 88);
+        assert_eq!(engine.rules().len(), 108);
     }
 
     #[test]

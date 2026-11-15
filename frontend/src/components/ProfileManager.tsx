@@ -1,45 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { RiskProfile, ThreatCategory } from '../types';
 import { api } from '../api/client';
-import {
-  Sliders,
-  CheckCircle2,
-  Copy,
-  Plus,
-  Trash2,
-  Save,
-  VolumeX,
-  X,
-  Shield,
-} from 'lucide-react';
+import { ATTACK_CATEGORIES, CATEGORY_LABELS } from '../utils/format';
+import { Copy, Plus, RotateCcw, Save, Trash2, X } from 'lucide-react';
 
 interface ProfileManagerProps {
   activeProfileId?: string;
   onProfileActivated: (profileId: string) => void;
 }
-
-const CATEGORIES_LIST: ThreatCategory[] = [
-  'instruction_override',
-  'system_prompt_spoofing',
-  'sql_injection',
-  'xss',
-  'log4shell',
-  'command_injection',
-  'obfuscation_evasion',
-  'data_flood',
-];
-
-const CATEGORY_NAMES: Record<ThreatCategory, string> = {
-  instruction_override: 'Instruction Override',
-  system_prompt_spoofing: 'System Prompt Spoofing',
-  sql_injection: 'SQL Injection',
-  xss: 'Cross-Site Scripting (XSS)',
-  log4shell: 'Log4Shell / JNDI Injection',
-  command_injection: 'Command Injection',
-  obfuscation_evasion: 'Obfuscation & Evasion',
-  data_flood: 'Data Flood (Character Limits)',
-  benign: 'Benign Anchors',
-};
 
 export const ProfileManager: React.FC<ProfileManagerProps> = ({
   activeProfileId,
@@ -51,6 +19,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   const [newRuleInput, setNewRuleInput] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [confirmingDelete, setConfirmingDelete] = useState<boolean>(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const fetchProfiles = async () => {
@@ -77,6 +46,18 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   const handleSelectProfile = (p: RiskProfile) => {
     setSelectedProfile(p);
     setEditedProfile(JSON.parse(JSON.stringify(p)));
+    setConfirmingDelete(false);
+    setMessage(null);
+  };
+
+  const isDirty = useMemo(() => {
+    if (!selectedProfile || !editedProfile) return false;
+    return JSON.stringify(selectedProfile) !== JSON.stringify(editedProfile);
+  }, [selectedProfile, editedProfile]);
+
+  const handleReset = () => {
+    if (!selectedProfile) return;
+    setEditedProfile(JSON.parse(JSON.stringify(selectedProfile)));
     setMessage(null);
   };
 
@@ -91,7 +72,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
     });
   };
 
-  const handleFieldChange = (field: keyof RiskProfile, val: any) => {
+  const handleFieldChange = (field: keyof RiskProfile, val: number) => {
     if (!editedProfile) return;
     setEditedProfile({
       ...editedProfile,
@@ -124,7 +105,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
     try {
       await api.activateProfile(editedProfile.id);
       onProfileActivated(editedProfile.id);
-      setMessage({ type: 'success', text: `Profile "${editedProfile.name}" is now ACTIVE.` });
+      setMessage({ type: 'success', text: `Profile "${editedProfile.name}" activated.` });
       await fetchProfiles();
     } catch (err) {
       setMessage({ type: 'error', text: `Failed to activate: ${String(err)}` });
@@ -137,7 +118,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
     setMessage(null);
     try {
       const updated = await api.updateProfile(editedProfile.id, editedProfile);
-      setMessage({ type: 'success', text: `Profile "${updated.name}" saved successfully.` });
+      setMessage({ type: 'success', text: `Saved "${updated.name}".` });
       await fetchProfiles();
     } catch (err) {
       setMessage({ type: 'error', text: `Failed to save: ${String(err)}` });
@@ -157,7 +138,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
         is_builtin: false,
         is_active: false,
       });
-      setMessage({ type: 'success', text: `Profile cloned as "${cloneName}".` });
+      setMessage({ type: 'success', text: `Cloned as "${cloneName}".` });
       await fetchProfiles();
       handleSelectProfile(cloned);
     } catch (err) {
@@ -167,10 +148,10 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
 
   const handleDelete = async () => {
     if (!editedProfile || editedProfile.is_builtin) return;
-    if (!confirm(`Are you sure you want to delete profile "${editedProfile.name}"?`)) return;
     try {
       await api.deleteProfile(editedProfile.id);
-      setMessage({ type: 'success', text: 'Profile deleted.' });
+      setConfirmingDelete(false);
+      setMessage({ type: 'success', text: `Deleted "${editedProfile.name}".` });
       await fetchProfiles();
     } catch (err) {
       setMessage({ type: 'error', text: `Failed to delete profile: ${String(err)}` });
@@ -178,107 +159,78 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-      {/* Top Banner & Profile Switcher */}
-      <div className="card">
-        <div className="card-header">
-          <span className="card-title">
-            <Sliders size={16} className="card-icon" /> Firewall Risk Profiles
-            {isLoading && <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)', fontWeight: 400 }}>(Loading...)</span>}
-          </span>
-          <button className="btn btn-secondary btn-xs" onClick={handleClone} title="Clone active profile">
-            <Copy size={13} /> Clone Profile
+    <div className="stack-lg">
+      {/* Profile Selector */}
+      <section className="surface surface-padded" aria-label="Risk profiles">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">
+              Risk Profiles {isLoading && <span className="panel-meta">(loading...)</span>}
+            </h2>
+          </div>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={handleClone}>
+            <Copy size={13} aria-hidden="true" /> Clone Selected
           </button>
         </div>
 
-        <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center' }}>
+        <div className="toolbar-group">
           {profiles.map((p) => {
             const isSelected = selectedProfile?.id === p.id;
             const isActive = p.is_active || p.id === activeProfileId;
 
             return (
               <button
+                type="button"
                 key={p.id}
                 onClick={() => handleSelectProfile(p)}
-                className={`filter-btn ${isSelected ? 'active' : ''}`}
-                style={{
-                  padding: '0.6rem 1rem',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                }}
+                className={`filter-toggle ${isSelected ? 'active' : ''}`}
+                style={{ padding: '0.45rem 0.75rem' }}
               >
-                <Shield size={14} color={isActive ? 'var(--accent-emerald)' : 'var(--text-dim)'} />
                 <span>{p.name}</span>
-                {isActive && (
-                  <span className="badge badge-passed" style={{ fontSize: '0.65rem' }}>
-                    Active
-                  </span>
-                )}
-                {p.is_builtin && (
-                  <span style={{ fontSize: '0.65rem', color: 'var(--text-dim)' }}>
-                    [builtin]
-                  </span>
-                )}
+                {isActive && <span className="tag tag-pass">Active</span>}
               </button>
             );
           })}
         </div>
-      </div>
+      </section>
 
       {message && (
-        <div
-          style={{
-            padding: '0.75rem 1.25rem',
-            borderRadius: 8,
-            fontSize: '0.85rem',
-            backgroundColor: message.type === 'success' ? 'var(--accent-emerald-bg)' : 'var(--accent-rose-bg)',
-            color: message.type === 'success' ? 'var(--accent-emerald)' : 'var(--accent-rose)',
-            border: `1px solid ${message.type === 'success' ? 'var(--accent-emerald-border)' : 'var(--accent-rose-border)'}`,
-          }}
-        >
-          {message.text}
+        <div className={`alert-bar ${message.type}`} role="status">
+          <span>{message.text}</span>
         </div>
       )}
 
-      {/* Editor Body */}
       {editedProfile && (
-        <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '1.5rem' }}>
-          {/* Left Column: 8 Threat Category Sliders */}
-          <div className="card">
-            <div className="card-header">
-              <span className="card-title">
-                Category Risk Multipliers (0.0x – 2.0x)
-              </span>
-              <span className="badge badge-info">Weight Modifiers</span>
+        <div className="profile-editor-grid">
+          {/* Category Weights */}
+          <section className="surface surface-padded" aria-label="Category risk multipliers">
+            <div className="panel-header">
+              <h3 className="panel-title">Category Multipliers</h3>
+              <span className="panel-meta">0.0× – 2.0×</span>
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              {CATEGORIES_LIST.map((cat) => {
+            <div className="stack-md">
+              {ATTACK_CATEGORIES.map((cat) => {
                 const weight = editedProfile.category_weights[cat] ?? 1.0;
-                let badgeLabel = '1.0x (Standard)';
-                let badgeClass = 'badge-category';
-
-                if (weight === 0) {
-                  badgeLabel = '0.0x (Muted)';
-                  badgeClass = 'badge-flagged';
-                } else if (weight < 0.8) {
-                  badgeLabel = `${weight.toFixed(2)}x (Attenuated)`;
-                  badgeClass = 'badge-info';
-                } else if (weight > 1.2) {
-                  badgeLabel = `${weight.toFixed(2)}x (Amplified)`;
-                  badgeClass = 'badge-blocked';
-                }
+                const readoutColor =
+                  weight === 0
+                    ? 'var(--warn)'
+                    : weight > 1.2
+                    ? 'var(--block)'
+                    : weight < 0.8
+                    ? 'var(--accent-text)'
+                    : 'var(--text-secondary)';
 
                 return (
-                  <div key={cat} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ fontSize: '0.82rem', fontWeight: 500 }}>
-                        {CATEGORY_NAMES[cat]}
+                  <div key={cat} className="form-group">
+                    <label className="form-label" htmlFor={`weight-${cat}`}>
+                      <span>{CATEGORY_LABELS[cat]}</span>
+                      <span className="mono tabular" style={{ color: readoutColor }}>
+                        {weight.toFixed(2)}×{weight === 0 ? ' (muted)' : ''}
                       </span>
-                      <span className={`badge ${badgeClass}`}>{badgeLabel}</span>
-                    </div>
+                    </label>
                     <input
+                      id={`weight-${cat}`}
                       type="range"
                       min="0.0"
                       max="2.0"
@@ -291,162 +243,176 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                 );
               })}
             </div>
-          </div>
+          </section>
 
-          {/* Right Column: Limits, Thresholds, Muted Rules & Actions */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-            {/* Limits & Thresholds Card */}
-            <div className="card">
-              <div className="card-header">
-                <span className="card-title">Thresholds & Flood Limits</span>
-              </div>
+          {/* Thresholds, Muted Rules & Actions */}
+          <div className="stack-lg">
+            <section className="surface surface-padded stack-md" aria-label="Thresholds and character limits">
+              <h3 className="panel-title">Thresholds &amp; Limits</h3>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '1rem' }}>
-                <div className="form-group" style={{ margin: 0 }}>
-                  <label className="form-label">Soft Char Limit (Flags)</label>
+              <div className="form-grid-2">
+                <div className="form-group">
+                  <label className="form-label" htmlFor="soft-limit">
+                    Soft Char Limit
+                  </label>
                   <input
+                    id="soft-limit"
                     type="number"
-                    className="form-input mono"
+                    min={0}
+                    className="input-control mono tabular"
                     value={editedProfile.soft_char_limit}
-                    onChange={(e) => handleFieldChange('soft_char_limit', parseInt(e.target.value) || 0)}
+                    onChange={(e) => handleFieldChange('soft_char_limit', Math.max(0, parseInt(e.target.value, 10) || 0))}
                   />
                 </div>
-                <div className="form-group" style={{ margin: 0 }}>
-                  <label className="form-label">Hard Char Limit (Blocks)</label>
+                <div className="form-group">
+                  <label className="form-label" htmlFor="hard-limit">
+                    Hard Char Limit
+                  </label>
                   <input
+                    id="hard-limit"
                     type="number"
-                    className="form-input mono"
+                    min={0}
+                    className="input-control mono tabular"
                     value={editedProfile.hard_char_limit}
-                    onChange={(e) => handleFieldChange('hard_char_limit', parseInt(e.target.value) || 0)}
+                    onChange={(e) => handleFieldChange('hard_char_limit', Math.max(0, parseInt(e.target.value, 10) || 0))}
                   />
                 </div>
               </div>
 
-              {/* Threshold Sliders */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-                <div className="form-group" style={{ margin: 0 }}>
-                  <div className="form-label">
-                    <span>Block Threshold</span>
-                    <span className="mono">{editedProfile.block_threshold.toFixed(2)}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="0.1"
-                    max="1.0"
-                    step="0.02"
-                    className="form-range"
-                    value={editedProfile.block_threshold}
-                    onChange={(e) => handleFieldChange('block_threshold', parseFloat(e.target.value))}
-                  />
-                </div>
-
-                <div className="form-group" style={{ margin: 0 }}>
-                  <div className="form-label">
-                    <span>Vector Block Threshold</span>
-                    <span className="mono">{editedProfile.vector_block_threshold.toFixed(2)}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="0.5"
-                    max="0.99"
-                    step="0.01"
-                    className="form-range"
-                    value={editedProfile.vector_block_threshold}
-                    onChange={(e) => handleFieldChange('vector_block_threshold', parseFloat(e.target.value))}
-                  />
-                </div>
-
-                <div className="form-group" style={{ margin: 0 }}>
-                  <div className="form-label">
-                    <span>Benign Suppression Threshold</span>
-                    <span className="mono">{editedProfile.benign_suppression_threshold.toFixed(2)}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="0.6"
-                    max="0.98"
-                    step="0.01"
-                    className="form-range"
-                    value={editedProfile.benign_suppression_threshold}
-                    onChange={(e) => handleFieldChange('benign_suppression_threshold', parseFloat(e.target.value))}
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Muted Rules Management Card */}
-            <div className="card">
-              <div className="card-header">
-                <span className="card-title">
-                  <VolumeX size={16} className="card-icon" /> Muted Rules ({editedProfile.muted_rule_ids?.length ?? 0})
-                </span>
+              <div className="form-group">
+                <label className="form-label" htmlFor="block-thresh">
+                  <span>Block Threshold</span>
+                  <span className="mono tabular">{editedProfile.block_threshold.toFixed(2)}</span>
+                </label>
+                <input
+                  id="block-thresh"
+                  type="range"
+                  min="0.1"
+                  max="1.0"
+                  step="0.02"
+                  className="form-range"
+                  value={editedProfile.block_threshold}
+                  onChange={(e) => handleFieldChange('block_threshold', parseFloat(e.target.value))}
+                />
               </div>
 
-              <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.75rem' }}>
+              <div className="form-group">
+                <label className="form-label" htmlFor="vector-thresh">
+                  <span>Vector Block Threshold</span>
+                  <span className="mono tabular">{editedProfile.vector_block_threshold.toFixed(2)}</span>
+                </label>
+                <input
+                  id="vector-thresh"
+                  type="range"
+                  min="0.5"
+                  max="0.99"
+                  step="0.01"
+                  className="form-range"
+                  value={editedProfile.vector_block_threshold}
+                  onChange={(e) => handleFieldChange('vector_block_threshold', parseFloat(e.target.value))}
+                />
+              </div>
+
+              <div className="form-group">
+                <label className="form-label" htmlFor="benign-thresh">
+                  <span>Benign Suppression</span>
+                  <span className="mono tabular">{editedProfile.benign_suppression_threshold.toFixed(2)}</span>
+                </label>
+                <input
+                  id="benign-thresh"
+                  type="range"
+                  min="0.6"
+                  max="0.98"
+                  step="0.01"
+                  className="form-range"
+                  value={editedProfile.benign_suppression_threshold}
+                  onChange={(e) => handleFieldChange('benign_suppression_threshold', parseFloat(e.target.value))}
+                />
+              </div>
+            </section>
+
+            <section className="surface surface-padded stack-md" aria-label="Muted rules">
+              <div className="panel-header" style={{ marginBottom: 0 }}>
+                <h3 className="panel-title">Muted Rules</h3>
+                <span className="panel-meta tabular">{editedProfile.muted_rule_ids?.length ?? 0}</span>
+              </div>
+
+              <div style={{ display: 'flex', gap: '0.45rem' }}>
                 <input
                   type="text"
-                  placeholder="e.g. INSTRUCT-004..."
-                  className="form-input mono"
-                  style={{ flex: 1, fontSize: '0.8rem' }}
+                  placeholder="Rule ID (e.g. INSTRUCT-004)"
+                  aria-label="Rule ID to mute"
+                  className="input-control mono"
+                  style={{ flex: 1 }}
                   value={newRuleInput}
                   onChange={(e) => setNewRuleInput(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && handleAddMutedRule()}
                 />
-                <button className="btn btn-secondary btn-xs" onClick={handleAddMutedRule}>
-                  <Plus size={13} /> Add
+                <button type="button" className="btn btn-secondary btn-sm" onClick={handleAddMutedRule}>
+                  <Plus size={13} aria-hidden="true" /> Add
                 </button>
               </div>
 
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', maxHeight: 110, overflowY: 'auto' }}>
-                {(!editedProfile.muted_rule_ids || editedProfile.muted_rule_ids.length === 0) ? (
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>
-                    No rules currently muted in this profile.
-                  </span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                {!editedProfile.muted_rule_ids?.length ? (
+                  <span className="panel-meta">No muted rules in this profile.</span>
                 ) : (
                   editedProfile.muted_rule_ids.map((rule) => (
-                    <span
+                    <button
+                      type="button"
                       key={rule}
-                      className="badge badge-flagged"
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}
+                      className="tag tag-warn"
+                      style={{ border: 'none', cursor: 'pointer' }}
                       onClick={() => handleRemoveMutedRule(rule)}
-                      title="Click to unmute"
+                      title={`Unmute ${rule}`}
                     >
-                      {rule}
-                      <X size={11} />
-                    </span>
+                      {rule} <X size={11} aria-hidden="true" />
+                    </button>
                   ))
                 )}
               </div>
-            </div>
+            </section>
 
-            {/* Actions Bar */}
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem' }}>
-              <div style={{ display: 'flex', gap: '0.5rem' }}>
-                <button
-                  className="btn btn-success"
-                  onClick={handleActivate}
-                  title="Make this profile active in the firewall engine"
-                >
-                  <CheckCircle2 size={14} /> Activate Profile
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                {!editedProfile.is_active && (
+                  <button type="button" className="btn btn-pass" onClick={handleActivate}>
+                    Activate Profile
+                  </button>
+                )}
+                <button type="button" className="btn btn-primary" onClick={handleSave} disabled={!isDirty || isSaving}>
+                  <Save size={14} aria-hidden="true" /> {isSaving ? 'Saving...' : 'Save Changes'}
                 </button>
-                <button
-                  className="btn btn-primary"
-                  onClick={handleSave}
-                  disabled={isSaving}
-                  title="Save adjustments"
-                >
-                  <Save size={14} /> {isSaving ? 'Saving...' : 'Save Changes'}
-                </button>
+                {isDirty && (
+                  <>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={handleReset} disabled={isSaving}>
+                      <RotateCcw size={13} aria-hidden="true" /> Reset
+                    </button>
+                    <span className="tag tag-warn">Unsaved changes</span>
+                  </>
+                )}
               </div>
 
               {!editedProfile.is_builtin && (
-                <button
-                  className="btn btn-danger btn-xs"
-                  onClick={handleDelete}
-                  title="Delete custom profile"
-                >
-                  <Trash2 size={13} /> Delete
-                </button>
+                confirmingDelete ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <button type="button" className="btn btn-danger btn-sm" onClick={handleDelete}>
+                      Confirm Delete
+                    </button>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmingDelete(false)}>
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ color: 'var(--block)' }}
+                    onClick={() => setConfirmingDelete(true)}
+                  >
+                    <Trash2 size={13} aria-hidden="true" /> Delete
+                  </button>
+                )
               )}
             </div>
           </div>

@@ -135,16 +135,16 @@ impl InspectionPipeline {
         let mut matched_signals: Vec<MatchedSignal> = Vec::new();
         let mut flagged_for_review = false;
 
-        let is_stripped_invisible_stress = raw_chars <= 4200
+        let is_stripped_padding_stress = raw_chars <= 4200
             && normalized_chars <= 20
             && norm_result
                 .obfuscation_flags
                 .iter()
-                .any(|f| f.contains("zero_width"));
+                .any(|f| f.contains("zero_width") || f == "whitespace_collapsed");
 
         // 4. Hard Length Check (F12)
         // If effective length exceeds hard limit (default 4000), immediately fail-closed and block.
-        if !is_stripped_invisible_stress && effective_length > profile.hard_char_limit {
+        if !is_stripped_padding_stress && effective_length > profile.hard_char_limit {
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
             let signal = MatchedSignal {
                 source: "length_check".to_string(),
@@ -188,7 +188,7 @@ impl InspectionPipeline {
                 risk_score: 1.0,
                 primary_category: ThreatCategory::DataFlood,
                 flagged_for_review: true,
-                profile_used: profile.id.clone(),
+                profile_used: profile.name.clone(),
                 latency_ms: elapsed_ms,
                 normalization: normalization_details,
                 matched_signals: vec![signal],
@@ -197,8 +197,14 @@ impl InspectionPipeline {
         }
 
         // 5. Soft Length Check (F11)
-        // If effective length exceeds soft limit (default 500), flag for review and apply data_flood risk boost.
-        if effective_length > profile.soft_char_limit {
+        // If effective length exceeds soft limit (default 500), flag for review and apply data_flood risk boost,
+        // unless excessive whitespace collapsed down to a tiny benign-length payload (<= 20 chars).
+        let is_tiny_whitespace_padded = normalized_chars <= 20
+            && norm_result
+                .obfuscation_flags
+                .iter()
+                .any(|f| f == "whitespace_collapsed");
+        if !is_tiny_whitespace_padded && effective_length > profile.soft_char_limit {
             flagged_for_review = true;
             let df_weight = profile
                 .category_weights
@@ -220,26 +226,46 @@ impl InspectionPipeline {
             });
         }
 
-        // 6. Multi-layer Obfuscation Telemetry Signal (F10)
-        if norm_result
-            .obfuscation_flags
-            .contains(&"multi_layer_encoding".to_string())
-        {
-            let oe_weight = profile
-                .category_weights
-                .get(&ThreatCategory::ObfuscationEvasion)
-                .copied()
-                .unwrap_or(1.0);
-
-            matched_signals.push(MatchedSignal {
-                source: "normalizer".to_string(),
-                rule_id: "OE-MULTI-LAYER".to_string(),
-                category: ThreatCategory::ObfuscationEvasion,
-                severity: 0.85,
-                weighted_score: (0.85 * oe_weight).clamp(0.0, 1.0),
-                matched_excerpt: "Multi-layer encoding detected".to_string(),
-                description: "Recursive multi-pass obfuscation evasion detected".to_string(),
-            });
+        // 6. Normalizer Obfuscation Telemetry Signals (F10 + Formatting Tricks)
+        let oe_weight = profile
+            .category_weights
+            .get(&ThreatCategory::ObfuscationEvasion)
+            .copied()
+            .unwrap_or(1.0);
+        for (flag, rule_id, severity, excerpt, desc) in [
+            (
+                "multi_layer_encoding",
+                "OE-MULTI-LAYER",
+                0.85_f32,
+                "Multi-layer encoding detected",
+                "Recursive multi-pass obfuscation evasion detected",
+            ),
+            (
+                "letter_scattering_collapsed",
+                "OE-LETTER-SCATTER",
+                0.75_f32,
+                "Letter scattering collapsed",
+                "Scattered character obfuscation evasion detected",
+            ),
+            (
+                "decimal_ascii_decoded",
+                "OE-DECIMAL-ASCII",
+                0.75_f32,
+                "Decimal ASCII sequence decoded",
+                "Decimal ASCII numeric encoding evasion detected",
+            ),
+        ] {
+            if norm_result.obfuscation_flags.iter().any(|f| f == flag) {
+                matched_signals.push(MatchedSignal {
+                    source: "normalizer".to_string(),
+                    rule_id: rule_id.to_string(),
+                    category: ThreatCategory::ObfuscationEvasion,
+                    severity,
+                    weighted_score: (severity * oe_weight).clamp(0.0, 1.0),
+                    matched_excerpt: excerpt.to_string(),
+                    description: desc.to_string(),
+                });
+            }
         }
 
         // 7. Linear-Time Blacklist Scan (F13)
@@ -332,6 +358,11 @@ impl InspectionPipeline {
         // Filter out any muted rules
         matched_signals.retain(|s| !profile.muted_rule_ids.contains(&s.rule_id));
 
+        // Do not block short prompts (<= 20 normalized chars) solely for excessive newline padding
+        if is_tiny_whitespace_padded {
+            matched_signals.retain(|s| s.rule_id != "DF-002");
+        }
+
         // If prompt has no alphanumeric characters (e.g. pure punctuation ???!!!...;;;---),
         // non-flood signals (like SQL comment terminator) are false positives.
         let has_alphanumeric = raw_prompt.chars().any(|c| c.is_alphanumeric());
@@ -421,7 +452,7 @@ impl InspectionPipeline {
             risk_score,
             primary_category,
             flagged_for_review,
-            profile_used: profile.id,
+            profile_used: profile.name,
             latency_ms: elapsed_ms,
             normalization: normalization_details,
             matched_signals,

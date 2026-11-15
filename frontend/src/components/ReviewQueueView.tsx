@@ -1,14 +1,36 @@
-import React, { useState, useEffect } from 'react';
-import { SecurityEvent, RuleStat, ReviewStatus } from '../types';
+import React, { useState, useEffect, useMemo } from 'react';
+import { SecurityEvent, RuleStat, ReviewStatus, Verdict } from '../types';
 import { api } from '../api/client';
 import {
-  ListFilter,
-  CheckCircle2,
-  AlertOctagon,
-  Eye,
-  VolumeX,
-  Activity,
+  ALL_CATEGORIES,
+  formatCategory,
+  formatTime,
+  isEventFlagged,
+  isEventPendingReview,
+} from '../utils/format';
+import {
+  Search,
+  SlidersHorizontal,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
+
+const PAGE_SIZE = 10;
+
+type SortField = 'created_at' | 'verdict' | 'risk_score' | 'length' | 'primary_category';
+type SortDir = 'asc' | 'desc';
+type SeverityFilter = 'ALL' | 'critical' | 'high' | 'medium' | 'low';
+
+function getSeverityLevel(ev: SecurityEvent): Exclude<SeverityFilter, 'ALL'> {
+  const score = ev.risk_score ?? 0;
+  if (score >= 0.85) return 'critical';
+  if (score >= 0.65) return 'high';
+  if (score >= 0.4) return 'medium';
+  return 'low';
+}
 
 interface ReviewQueueViewProps {
   events: SecurityEvent[];
@@ -24,12 +46,53 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
   onEventUpdated,
 }) => {
   const [statusFilter, setStatusFilter] = useState<ReviewStatus>('pending');
+  const [showFilters, setShowFilters] = useState<boolean>(false);
+  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+  const [verdictFilter, setVerdictFilter] = useState<'ALL' | Verdict>('ALL');
+  const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('ALL');
+  const [ruleFilter, setRuleFilter] = useState<string>('ALL');
+  const [startDate, setStartDate] = useState<string>('');
+  const [endDate, setEndDate] = useState<string>('');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [page, setPage] = useState<number>(1);
+  const [sortField, setSortField] = useState<SortField>('created_at');
+  const [sortDir, setSortDir] = useState<SortDir>('desc');
+  const [fetchedPendingEvents, setFetchedPendingEvents] = useState<SecurityEvent[]>([]);
+  const [fetchedStatusEvents, setFetchedStatusEvents] = useState<SecurityEvent[]>([]);
+  const [isLoadingQueue, setIsLoadingQueue] = useState<boolean>(false);
   const [ruleStats, setRuleStats] = useState<RuleStat[]>([]);
   const [isLoadingRules, setIsLoadingRules] = useState<boolean>(false);
   const [processingId, setProcessingId] = useState<string | null>(null);
-  const [notification, setNotification] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
 
-  // Fetch rule stats
+  const fetchPendingEvents = async () => {
+    setIsLoadingQueue(true);
+    try {
+      const res = await api.getEvents({ flagged: true, limit: 500 });
+      setFetchedPendingEvents(res.events || []);
+    } catch (err) {
+      console.error('Failed to load pending review queue', err);
+    } finally {
+      setIsLoadingQueue(false);
+    }
+  };
+
+  const fetchStatusEvents = async (status: ReviewStatus) => {
+    if (status === 'pending') {
+      await fetchPendingEvents();
+      return;
+    }
+    setIsLoadingQueue(true);
+    try {
+      const res = await api.getEvents({ review_status: status, limit: 500 });
+      setFetchedStatusEvents(res.events || []);
+    } catch (err) {
+      console.error('Failed to load reviewed events', err);
+    } finally {
+      setIsLoadingQueue(false);
+    }
+  };
+
   const fetchRuleStats = async () => {
     setIsLoadingRules(true);
     try {
@@ -43,19 +106,149 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
   };
 
   useEffect(() => {
+    fetchPendingEvents();
     fetchRuleStats();
   }, []);
 
-  // Filter queue events: flagged for review or length > 500
-  const queueEvents = events.filter((ev) => {
-    const isPending = ev.review_status === 'pending' || ev.review_status === 'unreviewed';
-    if (statusFilter === 'pending') {
-      return (Boolean(ev.flagged_for_review) || (ev.raw_prompt?.length ?? 0) > 500) && isPending;
+  useEffect(() => {
+    if (statusFilter !== 'pending') {
+      fetchStatusEvents(statusFilter);
     }
-    return ev.review_status === statusFilter;
-  });
+  }, [statusFilter]);
 
-  // Quick triage handler
+  const mergedEvents = useMemo(() => {
+    const byId = new Map<string, SecurityEvent>();
+    // Layer snapshots then live App events so SSE/drawer edits win cleanly
+    fetchedPendingEvents.forEach((ev) => byId.set(ev.id, ev));
+    fetchedStatusEvents.forEach((ev) => byId.set(ev.id, ev));
+    events.forEach((ev) => byId.set(ev.id, ev));
+    return Array.from(byId.values());
+  }, [fetchedPendingEvents, fetchedStatusEvents, events]);
+
+  const availableRuleIds = useMemo(() => {
+    const ids = new Set<string>();
+    ruleStats.forEach((r) => ids.add(r.rule_id));
+    mergedEvents.forEach((ev) => ev.matched_signals?.forEach((s) => ids.add(s.rule_id)));
+    return Array.from(ids).sort();
+  }, [mergedEvents, ruleStats]);
+
+  const pendingCount = useMemo(() => mergedEvents.filter(isEventPendingReview).length, [mergedEvents]);
+
+  const statusEvents = useMemo(() => {
+    return mergedEvents.filter((ev) => {
+      if (statusFilter === 'pending') return isEventPendingReview(ev);
+      return ev.review_status === statusFilter;
+    });
+  }, [mergedEvents, statusFilter]);
+
+  const activeFacetCount = [
+    verdictFilter !== 'ALL',
+    categoryFilter !== 'ALL',
+    severityFilter !== 'ALL',
+    ruleFilter !== 'ALL',
+    Boolean(startDate),
+    Boolean(endDate),
+  ].filter(Boolean).length;
+
+  const filteredQueueEvents = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const startMs = startDate ? new Date(`${startDate}T00:00:00`).getTime() : null;
+    const endMs = endDate ? new Date(`${endDate}T23:59:59.999`).getTime() : null;
+
+    const filtered = statusEvents.filter((ev) => {
+      if (verdictFilter !== 'ALL' && ev.verdict !== verdictFilter) return false;
+      if (categoryFilter !== 'ALL' && ev.primary_category !== categoryFilter) return false;
+      if (severityFilter !== 'ALL' && getSeverityLevel(ev) !== severityFilter) return false;
+      if (ruleFilter !== 'ALL' && !ev.matched_signals?.some((s) => s.rule_id === ruleFilter)) {
+        return false;
+      }
+      if (startMs !== null || endMs !== null) {
+        const ts = new Date(ev.created_at).getTime();
+        if (startMs !== null && ts < startMs) return false;
+        if (endMs !== null && ts > endMs) return false;
+      }
+      if (q) {
+        const haystack = [
+          ev.id,
+          ev.raw_prompt,
+          ev.verdict,
+          ev.primary_category,
+          ev.review_status,
+          ev.review_notes ?? '',
+          ev.profile_name,
+          ...(ev.matched_signals?.map((s) => `${s.rule_id} ${s.description}`) ?? []),
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const dir = sortDir === 'asc' ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      switch (sortField) {
+        case 'verdict':
+          return a.verdict.localeCompare(b.verdict) * dir;
+        case 'risk_score':
+          return ((a.risk_score ?? 0) - (b.risk_score ?? 0)) * dir;
+        case 'length':
+          return ((a.raw_prompt?.length ?? 0) - (b.raw_prompt?.length ?? 0)) * dir;
+        case 'primary_category':
+          return a.primary_category.localeCompare(b.primary_category) * dir;
+        case 'created_at':
+        default:
+          return a.created_at.localeCompare(b.created_at) * dir;
+      }
+    });
+  }, [statusEvents, verdictFilter, categoryFilter, severityFilter, ruleFilter, startDate, endDate, searchQuery, sortField, sortDir]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredQueueEvents.length / PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages);
+  const queueEvents = useMemo(() => {
+    const start = (currentPage - 1) * PAGE_SIZE;
+    return filteredQueueEvents.slice(start, start + PAGE_SIZE);
+  }, [filteredQueueEvents, currentPage]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [statusFilter, verdictFilter, categoryFilter, severityFilter, ruleFilter, startDate, endDate, searchQuery]);
+
+  const toggleSort = (field: SortField) => {
+    if (sortField === field) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortField(field);
+      setSortDir('desc');
+    }
+  };
+
+  const getAriaSort = (field: SortField): 'ascending' | 'descending' | undefined => {
+    if (sortField !== field) return undefined;
+    return sortDir === 'asc' ? 'ascending' : 'descending';
+  };
+
+  const renderSortIcon = (field: SortField) => {
+    if (sortField !== field) return <ArrowUpDown size={11} aria-hidden="true" style={{ opacity: 0.4 }} />;
+    return sortDir === 'asc'
+      ? <ArrowUp size={11} aria-hidden="true" />
+      : <ArrowDown size={11} aria-hidden="true" />;
+  };
+
+  const clearFacetFilters = () => {
+    setVerdictFilter('ALL');
+    setCategoryFilter('ALL');
+    setSeverityFilter('ALL');
+    setRuleFilter('ALL');
+    setStartDate('');
+    setEndDate('');
+  };
+
+  const showToast = (type: 'info' | 'error', text: string) => {
+    setFeedback({ type, text });
+    window.setTimeout(() => setFeedback(null), 4000);
+  };
+
   const handleQuickTriage = async (event: SecurityEvent, status: 'false_positive' | 'confirmed_threat') => {
     setProcessingId(event.id);
     try {
@@ -65,174 +258,304 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
         add_vector_anchor: status === 'false_positive',
       });
       onEventUpdated(res.event);
-      setNotification(`Event ${event.id.slice(0, 8)} marked as ${status.replace('_', ' ')}.`);
-      setTimeout(() => setNotification(null), 4000);
-      fetchRuleStats(); // Refresh rule statistics
+      setFetchedPendingEvents((prev) => prev.map((item) => (item.id === res.event.id ? res.event : item)));
+      setFetchedStatusEvents((prev) => prev.map((item) => (item.id === res.event.id ? res.event : item)));
+      showToast('info', `Event ${event.id.slice(0, 8)} marked as ${status.replace('_', ' ')}.`);
+      fetchRuleStats();
     } catch (err) {
-      alert(`Error updating event: ${String(err)}`);
+      showToast('error', `Failed to update event: ${String(err)}`);
     } finally {
       setProcessingId(null);
     }
   };
 
-  // Mute noisy rule directly in active profile
   const handleMuteRule = async (ruleId: string) => {
     if (!activeProfileId) {
-      alert('No active profile detected to mute rule in.');
+      showToast('error', 'No active profile selected to mute this rule.');
       return;
     }
     try {
       const profiles = await api.getProfiles();
       const current = profiles.find((p) => p.id === activeProfileId);
       if (!current) {
-        alert('Could not find active profile.');
+        showToast('error', 'Could not locate the active profile.');
         return;
       }
       const updatedMuted = Array.from(new Set([...(current.muted_rule_ids || []), ruleId]));
-      await api.updateProfile(activeProfileId, {
-        muted_rule_ids: updatedMuted,
-      });
-      setNotification(`Rule ${ruleId} muted successfully in active profile.`);
-      setTimeout(() => setNotification(null), 4000);
+      await api.updateProfile(activeProfileId, { muted_rule_ids: updatedMuted });
+      showToast('info', `Muted ${ruleId} in "${current.name}".`);
       fetchRuleStats();
     } catch (err) {
-      alert(`Failed to mute rule: ${String(err)}`);
+      showToast('error', `Failed to mute rule: ${String(err)}`);
     }
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-      {/* Toast Notification */}
-      {notification && (
-        <div style={{ padding: '0.75rem 1.25rem', backgroundColor: 'var(--accent-indigo-bg)', border: '1px solid var(--accent-indigo-border)', color: 'var(--accent-indigo)', borderRadius: 8, fontSize: '0.85rem' }}>
-          {notification}
+    <div className="stack-lg">
+      {feedback && (
+        <div className={`alert-bar ${feedback.type}`} role="status">
+          <span>{feedback.text}</span>
         </div>
       )}
 
-      {/* Main Review Queue Section */}
-      <div className="table-container">
+      {/* Review Queue Table */}
+      <section className="table-container" aria-label="Flagged prompt review queue">
         <div className="table-toolbar">
           <div className="toolbar-group">
-            <span style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: 6 }}>
-              <ListFilter size={16} /> Flagged Prompts & Length Triage
-            </span>
-            <div style={{ display: 'flex', gap: 4, marginLeft: 8 }}>
+            <div className="segmented" role="group" aria-label="Review status">
               <button
-                className={`filter-btn ${statusFilter === 'pending' ? 'active-flagged' : ''}`}
+                type="button"
+                className={`seg-btn ${statusFilter === 'pending' ? 'active' : ''}`}
                 onClick={() => setStatusFilter('pending')}
               >
-                Pending Review ({events.filter((e) => (Boolean(e.flagged_for_review) || (e.raw_prompt?.length ?? 0) > 500) && (e.review_status === 'pending' || e.review_status === 'unreviewed')).length})
+                Pending ({pendingCount})
               </button>
               <button
-                className={`filter-btn ${statusFilter === 'false_positive' ? 'active' : ''}`}
+                type="button"
+                className={`seg-btn ${statusFilter === 'false_positive' ? 'active' : ''}`}
                 onClick={() => setStatusFilter('false_positive')}
               >
-                Resolved False Positives
+                False Positives
               </button>
               <button
-                className={`filter-btn ${statusFilter === 'confirmed_threat' ? 'active' : ''}`}
+                type="button"
+                className={`seg-btn ${statusFilter === 'confirmed_threat' ? 'active' : ''}`}
                 onClick={() => setStatusFilter('confirmed_threat')}
               >
-                Confirmed Threats
+                Confirmed
               </button>
             </div>
+
+            <button
+              type="button"
+              className={`filter-toggle ${showFilters || activeFacetCount > 0 ? 'active' : ''}`}
+              onClick={() => setShowFilters((s) => !s)}
+              aria-expanded={showFilters}
+            >
+              <SlidersHorizontal size={13} aria-hidden="true" />
+              Filters{activeFacetCount > 0 ? ` (${activeFacetCount})` : ''}
+            </button>
           </div>
-          <span style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>
-            Showing {queueEvents.length} items
-          </span>
+
+          <div className="toolbar-group">
+            <div className="search-wrap">
+              <Search size={13} className="search-icon" aria-hidden="true" />
+              <input
+                type="search"
+                placeholder="Search queue..."
+                aria-label="Search review queue"
+                className="input-control input-search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </div>
+            <span className="panel-meta tabular">{filteredQueueEvents.length} items</span>
+          </div>
         </div>
 
-        <div style={{ overflowX: 'auto' }}>
+        {showFilters && (
+          <div className="table-toolbar-sub">
+            <select
+              className="select-control"
+              value={verdictFilter}
+              onChange={(e) => setVerdictFilter(e.target.value as 'ALL' | Verdict)}
+              aria-label="Filter by verdict"
+            >
+              <option value="ALL">All verdicts</option>
+              <option value="PASSED">Passed</option>
+              <option value="BLOCKED">Blocked</option>
+            </select>
+
+            <select
+              className="select-control"
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              aria-label="Filter by category"
+            >
+              <option value="ALL">All categories</option>
+              {ALL_CATEGORIES.map((cat) => (
+                <option key={cat} value={cat}>
+                  {formatCategory(cat)}
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="select-control"
+              value={severityFilter}
+              onChange={(e) => setSeverityFilter(e.target.value as SeverityFilter)}
+              aria-label="Filter by severity"
+            >
+              <option value="ALL">All severities</option>
+              <option value="critical">Critical (&ge; 0.85)</option>
+              <option value="high">High (0.65–0.84)</option>
+              <option value="medium">Medium (0.40–0.64)</option>
+              <option value="low">Low (&lt; 0.40)</option>
+            </select>
+
+            <select
+              className="select-control"
+              value={ruleFilter}
+              onChange={(e) => setRuleFilter(e.target.value)}
+              aria-label="Filter by rule ID"
+            >
+              <option value="ALL">All rules</option>
+              {availableRuleIds.map((rid) => (
+                <option key={rid} value={rid}>
+                  {rid}
+                </option>
+              ))}
+            </select>
+
+            <input
+              type="date"
+              className="input-control"
+              value={startDate}
+              onChange={(e) => setStartDate(e.target.value)}
+              aria-label="Start date"
+            />
+            <input
+              type="date"
+              className="input-control"
+              value={endDate}
+              onChange={(e) => setEndDate(e.target.value)}
+              aria-label="End date"
+            />
+
+            {activeFacetCount > 0 && (
+              <button type="button" className="btn btn-ghost btn-sm" onClick={clearFacetFilters}>
+                Clear
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="table-scroll" role="region" aria-label="Queue table" tabIndex={0}>
           <table className="data-table">
             <thead>
               <tr>
-                <th style={{ width: 100 }}>Time</th>
-                <th style={{ width: 100 }}>Verdict</th>
-                <th style={{ width: 110 }}>Risk Score</th>
-                <th style={{ width: 100 }}>Length</th>
-                <th>Prompt Snippet</th>
-                <th style={{ width: 140 }}>Flag Reason</th>
-                <th style={{ width: 180, textAlign: 'center' }}>Quick Actions</th>
+                <th scope="col" aria-sort={getAriaSort('created_at')} style={{ width: 96 }}>
+                  <button type="button" className="th-sort-btn" onClick={() => toggleSort('created_at')}>
+                    Time {renderSortIcon('created_at')}
+                  </button>
+                </th>
+                <th scope="col" aria-sort={getAriaSort('verdict')} style={{ width: 92 }}>
+                  <button type="button" className="th-sort-btn" onClick={() => toggleSort('verdict')}>
+                    Verdict {renderSortIcon('verdict')}
+                  </button>
+                </th>
+                <th scope="col" aria-sort={getAriaSort('risk_score')} style={{ width: 82 }}>
+                  <button type="button" className="th-sort-btn" onClick={() => toggleSort('risk_score')}>
+                    Risk {renderSortIcon('risk_score')}
+                  </button>
+                </th>
+                <th scope="col" aria-sort={getAriaSort('length')} style={{ width: 92 }}>
+                  <button type="button" className="th-sort-btn" onClick={() => toggleSort('length')}>
+                    Chars {renderSortIcon('length')}
+                  </button>
+                </th>
+                <th scope="col" aria-sort={getAriaSort('primary_category')} style={{ width: 155 }}>
+                  <button type="button" className="th-sort-btn" onClick={() => toggleSort('primary_category')}>
+                    Category {renderSortIcon('primary_category')}
+                  </button>
+                </th>
+                <th scope="col">Prompt</th>
+                <th scope="col" style={{ width: 145 }}>Reason</th>
+                {statusFilter === 'pending' && (
+                  <th scope="col" style={{ width: 165, textAlign: 'right' }}>Triage</th>
+                )}
               </tr>
             </thead>
             <tbody>
-              {queueEvents.length === 0 ? (
+              {isLoadingQueue && queueEvents.length === 0 ? (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: '2.5rem', color: 'var(--text-dim)' }}>
-                    No prompts in "{statusFilter.replace('_', ' ')}" queue.
+                  <td colSpan={statusFilter === 'pending' ? 8 : 7} className="empty-cell">
+                    Loading {statusFilter.replace('_', ' ')} items...
+                  </td>
+                </tr>
+              ) : queueEvents.length === 0 ? (
+                <tr>
+                  <td colSpan={statusFilter === 'pending' ? 8 : 7} className="empty-cell">
+                    No items in {statusFilter.replace('_', ' ')} queue.
                   </td>
                 </tr>
               ) : (
                 queueEvents.map((ev) => {
                   const isProcessing = processingId === ev.id;
-                  const isLength = (ev.raw_prompt?.length ?? 0) > 500;
+                  const len = ev.raw_prompt?.length ?? 0;
+                  const overSoft = isEventFlagged(ev) && len > 500;
 
                   return (
-                    <tr key={ev.id}>
-                      <td className="mono" style={{ fontSize: '0.75rem' }}>
-                        {new Date(ev.created_at).toLocaleTimeString()}
+                    <tr
+                      key={ev.id}
+                      className="clickable-row"
+                      onClick={() => onSelectEvent(ev)}
+                    >
+                      <td className="mono tabular" style={{ fontSize: '0.76rem' }}>
+                        {formatTime(ev.created_at)}
                       </td>
                       <td>
-                        <span className={`badge ${ev.verdict === 'PASSED' ? 'badge-passed' : 'badge-blocked'}`}>
+                        <span className={`tag ${ev.verdict === 'PASSED' ? 'tag-pass' : 'tag-block'}`}>
                           {ev.verdict}
                         </span>
                       </td>
-                      <td>
-                        <span className="mono" style={{ color: 'var(--accent-amber)', fontWeight: 600 }}>
-                          {(ev.risk_score ?? 0).toFixed(2)}
-                        </span>
+                      <td className="mono tabular" style={{ color: 'var(--warn)' }}>
+                        {(ev.risk_score ?? 0).toFixed(2)}
                       </td>
-                      <td>
-                        <span className={`badge ${isLength ? 'badge-flagged' : 'badge-category'}`}>
-                          {ev.raw_prompt?.length ?? 0} chars
-                        </span>
+                      <td
+                        className="mono tabular"
+                        style={{ color: overSoft ? 'var(--warn)' : 'var(--text-secondary)' }}
+                      >
+                        {len.toLocaleString()}
                       </td>
+                      <td>{formatCategory(ev.primary_category)}</td>
                       <td>
-                        <span className="prompt-cell" style={{ maxWidth: 320 }} title={ev.raw_prompt}>
-                          {ev.raw_prompt}
-                        </span>
+                        <button
+                          type="button"
+                          className="row-open-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectEvent(ev);
+                          }}
+                        >
+                          <span className="prompt-cell" style={{ maxWidth: 280 }}>
+                            {ev.raw_prompt}
+                          </span>
+                        </button>
                       </td>
-                      <td style={{ fontSize: '0.75rem' }}>
-                        {isLength && <span style={{ color: 'var(--accent-amber)' }}>Soft limit flood • </span>}
+                      <td style={{ fontSize: '0.78rem' }}>
                         {ev.matched_signals?.length > 0 ? (
-                          <span style={{ color: 'var(--accent-rose)' }}>
+                          <span className="mono" style={{ color: 'var(--block)' }}>
                             {ev.matched_signals[0].rule_id}
                           </span>
+                        ) : overSoft ? (
+                          <span style={{ color: 'var(--warn)' }}>Length limit</span>
                         ) : (
-                          <span style={{ color: 'var(--text-muted)' }}>Borderline confidence</span>
+                          <span>Borderline score</span>
                         )}
                       </td>
-                      <td>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                          {statusFilter === 'pending' ? (
-                            <>
-                              <button
-                                className="btn btn-success btn-xs"
-                                onClick={() => handleQuickTriage(ev, 'false_positive')}
-                                disabled={isProcessing}
-                                title="Mark as False Positive (Adds benign vector anchor)"
-                              >
-                                <CheckCircle2 size={12} /> Mark FP
-                              </button>
-                              <button
-                                className="btn btn-danger btn-xs"
-                                onClick={() => handleQuickTriage(ev, 'confirmed_threat')}
-                                disabled={isProcessing}
-                                title="Confirm as Threat (Adds to attack corpus)"
-                              >
-                                <AlertOctagon size={12} /> Confirm
-                              </button>
-                            </>
-                          ) : null}
-                          <button
-                            className="btn btn-secondary btn-xs"
-                            onClick={() => onSelectEvent(ev)}
-                            title="Inspect details in drawer"
-                          >
-                            <Eye size={12} />
-                          </button>
-                        </div>
-                      </td>
+                      {statusFilter === 'pending' && (
+                        <td onClick={(e) => e.stopPropagation()} style={{ textAlign: 'right' }}>
+                          <div style={{ display: 'inline-flex', gap: '0.35rem' }}>
+                            <button
+                              type="button"
+                              className="btn btn-pass btn-sm"
+                              onClick={() => handleQuickTriage(ev, 'false_positive')}
+                              disabled={isProcessing}
+                            >
+                              Mark FP
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              onClick={() => handleQuickTriage(ev, 'confirmed_threat')}
+                              disabled={isProcessing}
+                            >
+                              Confirm
+                            </button>
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   );
                 })
@@ -240,41 +563,67 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
             </tbody>
           </table>
         </div>
-      </div>
 
-      {/* Noisy Rules Diagnostics Panel */}
-      <div className="card">
-        <div className="card-header">
-          <span className="card-title">
-            <Activity size={16} className="card-icon" /> Noisy Rules Diagnostics (`rule_stats`)
+        <div className="table-footer">
+          <span className="tabular">
+            Page {currentPage} of {totalPages}
           </span>
-          <button className="btn btn-secondary btn-xs" onClick={fetchRuleStats} disabled={isLoadingRules}>
-            Refresh Diagnostics
+          <div style={{ display: 'flex', gap: '0.35rem' }}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={currentPage <= 1}
+            >
+              <ChevronLeft size={13} aria-hidden="true" /> Prev
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              disabled={currentPage >= totalPages}
+            >
+              Next <ChevronRight size={13} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Rule False-Positive Diagnostics */}
+      <section className="table-container" aria-label="Rule false-positive diagnostics">
+        <div className="table-toolbar">
+          <div>
+            <h2 className="panel-title">Noisy Rules</h2>
+            <p className="panel-meta">Rules ranked by false-positive frequency across reviewed prompts.</p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={fetchRuleStats}
+            disabled={isLoadingRules}
+          >
+            {isLoadingRules ? 'Refreshing...' : 'Refresh'}
           </button>
         </div>
 
-        <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '1rem' }}>
-          Real-time tracking of rule false-positive frequency. Rules with high FP rates can be muted directly in the active risk profile to prevent unnecessary analyst interruptions.
-        </div>
-
-        <div style={{ overflowX: 'auto' }}>
+        <div className="table-scroll">
           <table className="data-table">
             <thead>
               <tr>
-                <th style={{ width: 140 }}>Rule ID</th>
-                <th style={{ width: 160 }}>Category</th>
-                <th style={{ width: 100 }}>Triggers</th>
-                <th style={{ width: 110 }}>False Positives</th>
-                <th style={{ width: 100 }}>FP Rate %</th>
-                <th style={{ width: 120 }}>Last Triggered</th>
-                <th style={{ width: 120, textAlign: 'center' }}>Action</th>
+                <th scope="col" style={{ width: 150 }}>Rule ID</th>
+                <th scope="col" style={{ width: 170 }}>Category</th>
+                <th scope="col" style={{ width: 100 }}>Triggers</th>
+                <th scope="col" style={{ width: 120 }}>False Positives</th>
+                <th scope="col" style={{ width: 100 }}>FP Rate</th>
+                <th scope="col" style={{ width: 120 }}>Last Triggered</th>
+                <th scope="col" style={{ width: 110, textAlign: 'right' }}>Action</th>
               </tr>
             </thead>
             <tbody>
               {ruleStats.length === 0 ? (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-dim)' }}>
-                    {isLoadingRules ? 'Loading rule diagnostics...' : 'No rule trigger telemetry recorded yet.'}
+                  <td colSpan={7} className="empty-cell">
+                    {isLoadingRules ? 'Loading rule diagnostics...' : 'No rule trigger data recorded yet.'}
                   </td>
                 </tr>
               ) : (
@@ -286,44 +635,36 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
 
                   return (
                     <tr key={stat.rule_id}>
-                      <td>
-                        <strong className="mono" style={{ color: 'var(--text-main)', fontSize: '0.8rem' }}>
-                          {stat.rule_id}
-                        </strong>
+                      <td className="mono" style={{ color: 'var(--text-primary)', fontWeight: 500 }}>
+                        {stat.rule_id}
                       </td>
-                      <td>
-                        <span className="badge badge-category">{stat.category}</span>
-                      </td>
-                      <td className="mono">{stat.trigger_count}</td>
-                      <td className="mono" style={{ color: stat.false_positive_count > 0 ? 'var(--accent-amber)' : 'inherit' }}>
+                      <td>{formatCategory(stat.category)}</td>
+                      <td className="mono tabular">{stat.trigger_count}</td>
+                      <td
+                        className="mono tabular"
+                        style={{ color: stat.false_positive_count > 0 ? 'var(--warn)' : undefined }}
+                      >
                         {stat.false_positive_count}
                       </td>
-                      <td>
-                        <span
-                          className="mono"
-                          style={{
-                            color:
-                              fpRate > 30
-                                ? 'var(--accent-rose)'
-                                : fpRate > 10
-                                ? 'var(--accent-amber)'
-                                : 'var(--text-muted)',
-                            fontWeight: fpRate > 20 ? 700 : 400,
-                          }}
-                        >
-                          {fpRate.toFixed(1)}%
-                        </span>
+                      <td
+                        className="mono tabular"
+                        style={{
+                          color: fpRate > 30 ? 'var(--block)' : fpRate > 10 ? 'var(--warn)' : undefined,
+                          fontWeight: fpRate > 20 ? 600 : 400,
+                        }}
+                      >
+                        {fpRate.toFixed(1)}%
                       </td>
-                      <td className="mono" style={{ fontSize: '0.72rem' }}>
-                        {stat.last_triggered_at ? new Date(stat.last_triggered_at).toLocaleTimeString() : '—'}
+                      <td className="mono tabular" style={{ fontSize: '0.76rem' }}>
+                        {stat.last_triggered_at ? formatTime(stat.last_triggered_at) : '—'}
                       </td>
-                      <td style={{ textAlign: 'center' }}>
+                      <td style={{ textAlign: 'right' }}>
                         <button
-                          className="btn btn-danger btn-xs"
+                          type="button"
+                          className="btn btn-secondary btn-sm"
                           onClick={() => handleMuteRule(stat.rule_id)}
-                          title="Mute rule in active profile"
                         >
-                          <VolumeX size={12} /> Mute Rule
+                          Mute
                         </button>
                       </td>
                     </tr>
@@ -333,7 +674,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
             </tbody>
           </table>
         </div>
-      </div>
+      </section>
     </div>
   );
 };

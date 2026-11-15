@@ -352,6 +352,20 @@ pub struct ReviewResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CategoryMetric {
+    pub count: i64,
+    pub blocked: i64,
+    pub block_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimelinePoint {
+    pub timestamp: String,
+    pub passed: i64,
+    pub blocked: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MetricsSummary {
     pub total_requests: i64,
     pub blocked_requests: i64,
@@ -359,8 +373,9 @@ pub struct MetricsSummary {
     pub flagged_for_review_count: i64,
     pub avg_latency_ms: f64,
     pub p95_latency_ms: f64,
-    pub category_stats: HashMap<String, i64>,
+    pub category_stats: HashMap<String, CategoryMetric>,
     pub rule_stats: Vec<RuleStat>,
+    pub timeline: Vec<TimelinePoint>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -374,6 +389,10 @@ pub struct EventFilter {
     pub review_status: Option<String>,
     pub start_time: Option<String>,
     pub end_time: Option<String>,
+    pub rule_id: Option<String>,
+    pub severity: Option<String>,
+    pub sort_by: Option<String>,
+    pub sort_dir: Option<String>,
 }
 
 

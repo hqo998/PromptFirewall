@@ -1,0 +1,9 @@
+target/
+frontend/node_modules/
+frontend/dist/
+.fastembed_cache/
+.venv/
+.pytest_cache/
+.git/
+ai_firewall.db*
+tests/

@@ -1,6 +1,6 @@
 import React from 'react';
 import { MetricsSummary } from '../types';
-import { ShieldCheck, ShieldAlert, ListFilter, Zap } from 'lucide-react';
+import { ArrowRight } from 'lucide-react';
 
 interface MetricsCardsProps {
   metrics: MetricsSummary | null;
@@ -16,113 +16,66 @@ export const MetricsCards: React.FC<MetricsCardsProps> = ({ metrics, onNavigateT
   const avgLatency = metrics?.avg_latency_ms ?? 0;
   const p95Latency = metrics?.p95_latency_ms ?? 0;
 
-  // Block rate color coding
-  let blockRateColor = 'var(--accent-emerald)';
-  if (blockRate > 25) {
-    blockRateColor = 'var(--accent-rose)';
-  } else if (blockRate > 10) {
-    blockRateColor = 'var(--accent-amber)';
-  }
+  const blockRateColor =
+    blockRate > 25 ? 'var(--block)' : blockRate > 10 ? 'var(--warn)' : 'var(--text-primary)';
 
-  // Latency health indicator
-  let latencyStatus = 'Fast';
-  let latencyColor = 'var(--accent-emerald)';
-  if (avgLatency > 50 || p95Latency > 150) {
-    latencyStatus = 'Degraded';
-    latencyColor = 'var(--accent-rose)';
-  } else if (avgLatency > 20 || p95Latency > 60) {
-    latencyStatus = 'Elevated';
-    latencyColor = 'var(--accent-amber)';
-  }
+  const latencyColor =
+    avgLatency > 50 || p95Latency > 150
+      ? 'var(--block)'
+      : avgLatency > 20 || p95Latency > 60
+      ? 'var(--warn)'
+      : 'var(--text-primary)';
 
   return (
-    <div className="metrics-grid">
-      {/* 1. Total Inspections */}
-      <div className="card">
-        <div className="card-header">
-          <span className="card-title">
-            <ShieldCheck size={16} className="card-icon" /> Total Inspections
+    <section className="kpi-strip" aria-label="Firewall overview metrics">
+      <div className="kpi-cell">
+        <span className="kpi-label">Inspections</span>
+        <div className="kpi-value">{total.toLocaleString()}</div>
+        <div className="kpi-sub">
+          <span style={{ color: 'var(--pass)' }}>{passed.toLocaleString()} passed</span>
+          <span>·</span>
+          <span style={{ color: blocked > 0 ? 'var(--block)' : 'var(--text-muted)' }}>
+            {blocked.toLocaleString()} blocked
           </span>
-          <span className="badge badge-info">Real-time</span>
-        </div>
-        <div className="card-value">{total.toLocaleString()}</div>
-        <div className="card-subtitle">
-          <span style={{ color: 'var(--accent-emerald)' }}>✓ {passed.toLocaleString()} passed</span>
-          <span style={{ color: 'var(--text-dim)' }}>•</span>
-          <span style={{ color: 'var(--accent-rose)' }}>✗ {blocked.toLocaleString()} blocked</span>
         </div>
       </div>
 
-      {/* 2. Block Rate */}
-      <div className="card">
-        <div className="card-header">
-          <span className="card-title">
-            <ShieldAlert size={16} className="card-icon" /> Block Rate
-          </span>
-          <span className="badge" style={{ color: blockRateColor, borderColor: blockRateColor }}>
-            {blockRate > 25 ? 'High Alert' : blockRate > 10 ? 'Moderate' : 'Nominal'}
-          </span>
-        </div>
-        <div className="card-value" style={{ color: blockRateColor }}>
+      <div className="kpi-cell">
+        <span className="kpi-label">Block Rate</span>
+        <div className="kpi-value" style={{ color: blockRateColor }}>
           {blockRate.toFixed(1)}%
         </div>
-        <div className="card-subtitle">
-          <span>{blocked.toLocaleString()} malicious prompts stopped</span>
+        <div className="kpi-sub">
+          <span>Share of traffic rejected</span>
         </div>
       </div>
 
-      {/* 3. Review Queue */}
-      <div className="card">
-        <div className="card-header">
-          <span className="card-title">
-            <ListFilter size={16} className="card-icon" /> Review Queue
-          </span>
-          {reviewCount > 0 ? (
-            <button
-              onClick={onNavigateToReview}
-              className="badge badge-flagged"
-              style={{ cursor: 'pointer', border: '1px solid var(--accent-amber-border)' }}
-            >
-              Action Needed
-            </button>
-          ) : (
-            <span className="badge badge-passed">Clear</span>
-          )}
-        </div>
-        <div className="card-value" style={{ color: reviewCount > 0 ? 'var(--accent-amber)' : 'inherit' }}>
+      <div className="kpi-cell">
+        <span className="kpi-label">Review Queue</span>
+        <div className="kpi-value" style={{ color: reviewCount > 0 ? 'var(--warn)' : 'var(--text-primary)' }}>
           {reviewCount}
         </div>
-        <div className="card-subtitle">
-          {reviewCount > 0 ? (
-            <span
-              onClick={onNavigateToReview}
-              style={{ color: 'var(--accent-amber)', cursor: 'pointer', textDecoration: 'underline' }}
-            >
-              Triage {reviewCount} flagged prompts &gt;
-            </span>
+        <div className="kpi-sub">
+          {reviewCount > 0 && onNavigateToReview ? (
+            <button type="button" className="kpi-action-link" onClick={onNavigateToReview}>
+              Open triage queue <ArrowRight size={12} aria-hidden="true" />
+            </button>
           ) : (
-            <span>No pending borderline or length flags</span>
+            <span>No pending flags</span>
           )}
         </div>
       </div>
 
-      {/* 4. Latency Health */}
-      <div className="card">
-        <div className="card-header">
-          <span className="card-title">
-            <Zap size={16} className="card-icon" /> Pipeline Latency
-          </span>
-          <span className="badge" style={{ color: latencyColor, borderColor: latencyColor }}>
-            {latencyStatus}
-          </span>
+      <div className="kpi-cell">
+        <span className="kpi-label">Avg Latency</span>
+        <div className="kpi-value" style={{ color: latencyColor }}>
+          {avgLatency.toFixed(1)}
+          <span className="kpi-unit">ms</span>
         </div>
-        <div className="card-value">
-          {avgLatency.toFixed(1)} <span style={{ fontSize: '1rem', color: 'var(--text-muted)' }}>ms</span>
-        </div>
-        <div className="card-subtitle">
-          <span>P95: <strong>{p95Latency.toFixed(1)} ms</strong> (Target: &lt;50ms)</span>
+        <div className="kpi-sub">
+          <span>P95 {p95Latency.toFixed(1)} ms</span>
         </div>
       </div>
-    </div>
+    </section>
   );
 };

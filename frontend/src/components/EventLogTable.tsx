@@ -1,24 +1,16 @@
 import React, { useState, useMemo } from 'react';
-import { SecurityEvent, ThreatCategory, Verdict } from '../types';
-import { Search, Eye, ShieldCheck, ShieldAlert, AlertTriangle } from 'lucide-react';
+import { SecurityEvent, Verdict } from '../types';
+import { ALL_CATEGORIES, formatCategory, formatTime, isEventFlagged } from '../utils/format';
+import { Search, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
+
+type SortField = 'created_at' | 'verdict' | 'risk_score' | 'primary_category' | 'review_status';
+type SortDir = 'asc' | 'desc';
 
 interface EventLogTableProps {
   events: SecurityEvent[];
   onSelectEvent: (event: SecurityEvent) => void;
   isLoading?: boolean;
 }
-
-const ALL_CATEGORIES: ThreatCategory[] = [
-  'instruction_override',
-  'system_prompt_spoofing',
-  'sql_injection',
-  'xss',
-  'log4shell',
-  'command_injection',
-  'obfuscation_evasion',
-  'data_flood',
-  'benign',
-];
 
 export const EventLogTable: React.FC<EventLogTableProps> = ({
   events,
@@ -29,267 +21,249 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [onlyFlagged, setOnlyFlagged] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [sortField, setSortField] = useState<SortField>('created_at');
+  const [sortDir, setSortDir] = useState<SortDir>('desc');
 
-  const filteredEvents = useMemo(() => {
-    return events.filter((ev) => {
-      // Verdict filter
-      if (verdictFilter !== 'ALL' && ev.verdict !== verdictFilter) {
-        return false;
-      }
-      // Category filter
-      if (categoryFilter !== 'ALL' && ev.primary_category !== categoryFilter) {
-        return false;
-      }
-      // Flagged filter
-      if (onlyFlagged && !ev.flagged_for_review && (ev.raw_prompt?.length ?? 0) <= 500) {
-        return false;
-      }
-      // Search filter
-      if (searchQuery.trim()) {
-        const query = searchQuery.toLowerCase();
-        const matchesPrompt = ev.raw_prompt ? ev.raw_prompt.toLowerCase().includes(query) : false;
-        const matchesId = ev.id.toLowerCase().includes(query);
-        const matchesCategory = ev.primary_category.toLowerCase().includes(query);
-        const matchesRule = ev.matched_signals ? ev.matched_signals.some(
-          (s) => s.rule_id.toLowerCase().includes(query) || s.description.toLowerCase().includes(query)
-        ) : false;
-        if (!matchesPrompt && !matchesId && !matchesCategory && !matchesRule) {
-          return false;
-        }
-      }
-      return true;
-    });
-  }, [events, verdictFilter, categoryFilter, onlyFlagged, searchQuery]);
-
-  // Format time nicely
-  const formatTime = (isoString: string) => {
-    try {
-      const date = new Date(isoString);
-      return date.toLocaleTimeString(undefined, {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-      });
-    } catch {
-      return isoString;
+  const toggleSort = (field: SortField) => {
+    if (sortField === field) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortField(field);
+      setSortDir('desc');
     }
   };
 
+  const getAriaSort = (field: SortField): 'ascending' | 'descending' | undefined => {
+    if (sortField !== field) return undefined;
+    return sortDir === 'asc' ? 'ascending' : 'descending';
+  };
+
+  const renderSortIcon = (field: SortField) => {
+    if (sortField !== field) return <ArrowUpDown size={11} aria-hidden="true" style={{ opacity: 0.4 }} />;
+    return sortDir === 'asc'
+      ? <ArrowUp size={11} aria-hidden="true" />
+      : <ArrowDown size={11} aria-hidden="true" />;
+  };
+
+  const filteredEvents = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+
+    const filtered = events.filter((ev) => {
+      if (verdictFilter !== 'ALL' && ev.verdict !== verdictFilter) return false;
+      if (categoryFilter !== 'ALL' && ev.primary_category !== categoryFilter) return false;
+      if (onlyFlagged && !isEventFlagged(ev)) return false;
+
+      if (query) {
+        const matchesPrompt = ev.raw_prompt?.toLowerCase().includes(query);
+        const matchesId = ev.id.toLowerCase().includes(query);
+        const matchesCategory = ev.primary_category.toLowerCase().includes(query);
+        const matchesRule = ev.matched_signals?.some(
+          (s) => s.rule_id.toLowerCase().includes(query) || s.description.toLowerCase().includes(query)
+        );
+        if (!matchesPrompt && !matchesId && !matchesCategory && !matchesRule) return false;
+      }
+      return true;
+    });
+
+    const dir = sortDir === 'asc' ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      switch (sortField) {
+        case 'verdict':
+          return a.verdict.localeCompare(b.verdict) * dir;
+        case 'risk_score':
+          return ((a.risk_score ?? 0) - (b.risk_score ?? 0)) * dir;
+        case 'primary_category':
+          return a.primary_category.localeCompare(b.primary_category) * dir;
+        case 'review_status':
+          return a.review_status.localeCompare(b.review_status) * dir;
+        case 'created_at':
+        default:
+          return a.created_at.localeCompare(b.created_at) * dir;
+      }
+    });
+  }, [events, verdictFilter, categoryFilter, onlyFlagged, searchQuery, sortField, sortDir]);
+
   return (
-    <div className="table-container">
-      {/* Toolbar */}
+    <section className="table-container" aria-label="Inspection event log">
       <div className="table-toolbar">
         <div className="toolbar-group">
-          {/* Verdict Tabs */}
-          <button
-            className={`filter-btn ${verdictFilter === 'ALL' ? 'active' : ''}`}
-            onClick={() => setVerdictFilter('ALL')}
-          >
-            All Verdicts
-          </button>
-          <button
-            className={`filter-btn ${verdictFilter === 'PASSED' ? 'active' : ''}`}
-            onClick={() => setVerdictFilter('PASSED')}
-          >
-            Passed
-          </button>
-          <button
-            className={`filter-btn ${verdictFilter === 'BLOCKED' ? 'active' : ''}`}
-            onClick={() => setVerdictFilter('BLOCKED')}
-          >
-            Blocked
-          </button>
+          <div className="segmented" role="group" aria-label="Filter by verdict">
+            <button
+              type="button"
+              className={`seg-btn ${verdictFilter === 'ALL' ? 'active' : ''}`}
+              onClick={() => setVerdictFilter('ALL')}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${verdictFilter === 'PASSED' ? 'active' : ''}`}
+              onClick={() => setVerdictFilter('PASSED')}
+            >
+              Passed
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${verdictFilter === 'BLOCKED' ? 'active' : ''}`}
+              onClick={() => setVerdictFilter('BLOCKED')}
+            >
+              Blocked
+            </button>
+          </div>
 
-          {/* Category Dropdown */}
           <select
-            className="select-custom"
+            className="select-control"
+            aria-label="Filter by category"
             value={categoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value)}
           >
-            <option value="ALL">All Categories</option>
+            <option value="ALL">All categories</option>
             {ALL_CATEGORIES.map((cat) => (
               <option key={cat} value={cat}>
-                {cat.replace(/_/g, ' ')}
+                {formatCategory(cat)}
               </option>
             ))}
           </select>
 
-          {/* Flagged >500 Toggle */}
           <button
-            className={`filter-btn ${onlyFlagged ? 'active-flagged' : ''}`}
-            onClick={() => setOnlyFlagged(!onlyFlagged)}
+            type="button"
+            className={`filter-toggle ${onlyFlagged ? 'active-warn' : ''}`}
+            onClick={() => setOnlyFlagged((v) => !v)}
+            aria-pressed={onlyFlagged}
           >
-            <AlertTriangle size={13} style={{ display: 'inline', marginRight: 4 }} />
-            &gt;500 Chars / Flagged
+            Flagged only
           </button>
         </div>
 
-        {/* Search Input */}
         <div className="toolbar-group">
-          <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-            <Search size={14} style={{ position: 'absolute', left: 10, color: 'var(--text-dim)' }} />
+          <div className="search-wrap">
+            <Search size={13} className="search-icon" aria-hidden="true" />
             <input
-              type="text"
-              placeholder="Search prompt, rule ID, event..."
-              className="input-search"
-              style={{ paddingLeft: '2rem' }}
+              type="search"
+              placeholder="Search prompt, rule, ID..."
+              aria-label="Search inspection events"
+              className="input-control input-search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
           </div>
-          <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>
-            Showing {filteredEvents.length} of {events.length}
+          <span className="panel-meta tabular">
+            {filteredEvents.length === events.length
+              ? `${events.length} events`
+              : `${filteredEvents.length} of ${events.length}`}
           </span>
         </div>
       </div>
 
-      {/* Table */}
-      <div style={{ overflowX: 'auto' }}>
+      <div className="table-scroll" role="region" aria-label="Events table" tabIndex={0}>
         <table className="data-table">
           <thead>
             <tr>
-              <th style={{ width: 100 }}>Time</th>
-              <th style={{ width: 110 }}>Verdict</th>
-              <th style={{ width: 130 }}>Risk / Conf</th>
-              <th style={{ width: 150 }}>Category</th>
-              <th>Prompt Preview</th>
-              <th style={{ width: 120 }}>Signals</th>
-              <th style={{ width: 75 }}>Latency</th>
-              <th style={{ width: 110 }}>Review</th>
-              <th style={{ width: 85, textAlign: 'center' }}>Action</th>
+              <th scope="col" aria-sort={getAriaSort('created_at')} style={{ width: 96 }}>
+                <button type="button" className="th-sort-btn" onClick={() => toggleSort('created_at')}>
+                  Time {renderSortIcon('created_at')}
+                </button>
+              </th>
+              <th scope="col" aria-sort={getAriaSort('verdict')} style={{ width: 96 }}>
+                <button type="button" className="th-sort-btn" onClick={() => toggleSort('verdict')}>
+                  Verdict {renderSortIcon('verdict')}
+                </button>
+              </th>
+              <th scope="col">Prompt</th>
+              <th scope="col" aria-sort={getAriaSort('primary_category')} style={{ width: 165 }}>
+                <button type="button" className="th-sort-btn" onClick={() => toggleSort('primary_category')}>
+                  Category {renderSortIcon('primary_category')}
+                </button>
+              </th>
+              <th scope="col" aria-sort={getAriaSort('risk_score')} style={{ width: 95 }}>
+                <button type="button" className="th-sort-btn" onClick={() => toggleSort('risk_score')}>
+                  Risk {renderSortIcon('risk_score')}
+                </button>
+              </th>
+              <th scope="col" aria-sort={getAriaSort('review_status')} style={{ width: 130 }}>
+                <button type="button" className="th-sort-btn" onClick={() => toggleSort('review_status')}>
+                  Status {renderSortIcon('review_status')}
+                </button>
+              </th>
             </tr>
           </thead>
           <tbody>
             {isLoading && events.length === 0 ? (
               <tr>
-                <td colSpan={9} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-dim)' }}>
-                  Loading real-time events...
+                <td colSpan={6} className="empty-cell">
+                  Loading inspection events...
                 </td>
               </tr>
             ) : filteredEvents.length === 0 ? (
               <tr>
-                <td colSpan={9} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-dim)' }}>
-                  No events match the selected filters.
+                <td colSpan={6} className="empty-cell">
+                  No events match the active filters.
                 </td>
               </tr>
             ) : (
               filteredEvents.map((ev) => {
                 const isPassed = ev.verdict === 'PASSED';
-                const isLengthFlagged = Boolean(ev.flagged_for_review) || (ev.raw_prompt?.length ?? 0) > 500;
-                const topVector = ev.vector_matches?.[0];
+                const flagged = isEventFlagged(ev);
+                const pendingReview =
+                  flagged && (ev.review_status === 'pending' || ev.review_status === 'unreviewed');
+                const ruleCount = ev.matched_signals?.length ?? 0;
 
                 return (
-                  <tr key={ev.id}>
-                    {/* Time */}
-                    <td className="mono" style={{ fontSize: '0.78rem' }}>
+                  <tr
+                    key={ev.id}
+                    className="clickable-row"
+                    onClick={() => onSelectEvent(ev)}
+                  >
+                    <td className="mono tabular" style={{ fontSize: '0.76rem' }}>
                       {formatTime(ev.created_at)}
                     </td>
 
-                    {/* Verdict */}
                     <td>
-                      <span className={`badge ${isPassed ? 'badge-passed' : 'badge-blocked'}`}>
-                        {isPassed ? <ShieldCheck size={12} /> : <ShieldAlert size={12} />}
+                      <span className={`tag ${isPassed ? 'tag-pass' : 'tag-block'}`}>
                         {ev.verdict}
                       </span>
                     </td>
 
-                    {/* Risk & Confidence */}
                     <td>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem' }}>
-                          <span className="mono" style={{ color: isPassed ? 'var(--text-muted)' : 'var(--accent-rose)' }}>
-                            {(ev.risk_score ?? 0).toFixed(2)}
-                          </span>
-                          <span style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>
-                            {Math.round((ev.confidence ?? 0) * 100)}%
-                          </span>
-                        </div>
-                        <div className="progress-track" style={{ height: 4 }}>
-                          <div
-                            className={`progress-fill ${isPassed ? 'fill-emerald' : 'fill-rose'}`}
-                            style={{ width: `${Math.round((ev.risk_score ?? 0) * 100)}%` }}
-                          />
-                        </div>
-                      </div>
-                    </td>
-
-                    {/* Category */}
-                    <td>
-                      <span className="badge badge-category">
-                        {ev.primary_category.replace(/_/g, ' ')}
-                      </span>
-                    </td>
-
-                    {/* Prompt Preview & Badges */}
-                    <td>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span className="prompt-cell" title={ev.raw_prompt}>
-                          {ev.raw_prompt}
-                        </span>
-                        {isLengthFlagged && (
-                          <span className="badge badge-flagged" title={`${ev.raw_prompt?.length ?? 0} chars (Soft Limit Triggered)`}>
-                            &gt;500
+                      <button
+                        type="button"
+                        className="row-open-btn"
+                        aria-label={`Inspect event ${ev.id}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectEvent(ev);
+                        }}
+                      >
+                        <span className="prompt-cell">{ev.raw_prompt}</span>
+                        {ruleCount > 0 && (
+                          <span className="tag tag-neutral mono" style={{ fontSize: '0.7rem' }}>
+                            {ruleCount} {ruleCount === 1 ? 'rule' : 'rules'}
                           </span>
                         )}
-                        {(() => {
-                          const obfFlags = ev.normalization?.obfuscation_flags || ev.normalization_flags || [];
-                          return obfFlags.length > 0 ? (
-                            <span className="badge badge-purple" title={obfFlags.join(', ')}>
-                              {obfFlags[0]}
-                            </span>
-                          ) : null;
-                        })()}
-                      </div>
+                      </button>
                     </td>
 
-                    {/* Signals */}
-                    <td style={{ fontSize: '0.75rem' }}>
-                      <div className="mono">
-                        {ev.matched_signals?.length > 0 && (
-                          <span style={{ color: 'var(--accent-rose)' }}>
-                            {ev.matched_signals.length} rule{ev.matched_signals.length > 1 ? 's' : ''}
-                          </span>
-                        )}
-                        {ev.matched_signals?.length > 0 && topVector && ' • '}
-                        {topVector && (
-                          <span style={{ color: topVector.polarity === 'malicious' ? 'var(--accent-amber)' : 'var(--accent-emerald)' }}>
-                            v:{(topVector.similarity ?? 0).toFixed(2)}
-                          </span>
-                        )}
-                        {(!ev.matched_signals || ev.matched_signals.length === 0) && !topVector && (
-                          <span style={{ color: 'var(--text-dim)' }}>None</span>
-                        )}
-                      </div>
+                    <td>{formatCategory(ev.primary_category)}</td>
+
+                    <td
+                      className="mono tabular"
+                      style={{ color: isPassed ? 'var(--text-secondary)' : 'var(--block)' }}
+                    >
+                      {(ev.risk_score ?? 0).toFixed(2)}
                     </td>
 
-                    {/* Latency */}
-                    <td className="mono" style={{ fontSize: '0.75rem' }}>
-                      {ev.latency_ms?.toFixed(1) ?? 0}ms
-                    </td>
-
-                    {/* Review Status */}
                     <td>
                       {ev.review_status === 'false_positive' ? (
-                        <span className="badge badge-passed" style={{ fontSize: '0.68rem' }}>FP Refined</span>
+                        <span className="tag tag-pass">False positive</span>
                       ) : ev.review_status === 'confirmed_threat' ? (
-                        <span className="badge badge-blocked" style={{ fontSize: '0.68rem' }}>Threat</span>
-                      ) : (Boolean(ev.flagged_for_review) || (ev.raw_prompt?.length ?? 0) > 500) && (ev.review_status === 'pending' || ev.review_status === 'unreviewed') ? (
-                        <span className="badge badge-flagged" style={{ fontSize: '0.68rem' }}>Pending</span>
+                        <span className="tag tag-block">Confirmed</span>
+                      ) : pendingReview ? (
+                        <span className="tag tag-warn">Needs review</span>
                       ) : (
-                        <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>—</span>
+                        <span className="mono tabular" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                          {ev.latency_ms?.toFixed(1) ?? '0.0'} ms
+                        </span>
                       )}
-                    </td>
-
-                    {/* Action */}
-                    <td style={{ textAlign: 'center' }}>
-                      <button
-                        className="btn btn-secondary btn-xs"
-                        onClick={() => onSelectEvent(ev)}
-                        title="Deep-dive inspect event"
-                      >
-                        <Eye size={12} />
-                        Inspect
-                      </button>
                     </td>
                   </tr>
                 );
@@ -298,6 +272,6 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
           </tbody>
         </table>
       </div>
-    </div>
+    </section>
   );
 };

@@ -31,6 +31,11 @@ static BASE64_CANDIDATE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[A-Za-z0-9+/=]{12,}").expect("valid base64 regex")
 });
 
+static DECIMAL_ASCII_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:3[2-9]|[4-9]\d|1[01]\d|12[0-6])(?:\s+(?:3[2-9]|[4-9]\d|1[01]\d|12[0-6])){5,}\b")
+        .expect("valid decimal ascii regex")
+});
+
 pub fn normalize(text: &str) -> NormalizationResult {
     let raw_chars = text.chars().count();
     let mut current_text = text.to_string();
@@ -41,6 +46,9 @@ pub fn normalize(text: &str) -> NormalizationResult {
     let mut html_decoded = false;
     let mut hex_decoded = false;
     let mut base64_decoded = false;
+    let mut decimal_ascii_decoded = false;
+    let mut letter_scattering_collapsed = false;
+    let mut whitespace_collapsed = false;
 
     let mut passes_executed = 0;
     let mut passes_with_decoding = 0;
@@ -52,17 +60,19 @@ pub fn normalize(text: &str) -> NormalizationResult {
         // Step A: Unicode NFKC Normalization
         let nfkc_text: String = current_text.nfkc().collect();
 
-        // Step B: Zero-width, bidi, and non-printable control character stripping
+        // Step B: Zero-width, bidi, variation selectors, control char stripping, and unusual whitespace normalization
         let mut stripped_text = String::with_capacity(nfkc_text.len());
         for c in nfkc_text.chars() {
             if is_invisible_or_bidi_or_control(c) {
                 zero_width_stripped = true;
+            } else if is_unusual_whitespace(c) {
+                stripped_text.push(' ');
             } else {
                 stripped_text.push(c);
             }
         }
 
-        // Step C: Cyrillic and Greek confusable homoglyph translation to ASCII
+        // Step C: Cross-script confusable homoglyph translation to ASCII (Cyrillic, Greek, Armenian, Cherokee)
         let mut homoglyph_text = String::with_capacity(stripped_text.len());
         for c in stripped_text.chars() {
             if let Some(ascii) = map_homoglyph(c) {
@@ -115,11 +125,30 @@ pub fn normalize(text: &str) -> NormalizationResult {
             pass_had_decoding = true;
         }
 
+        // Step H: Decimal ASCII Sequence Decoding
+        let (dec_step_text, dec_found) = decode_decimal_ascii_sequences(&base64_step_text);
+        if dec_found {
+            decimal_ascii_decoded = true;
+            pass_had_decoding = true;
+        }
+
+        // Step I: Letter-Scattering Collapse
+        let (scatter_step_text, scatter_found) = collapse_scattered_letters(&dec_step_text);
+        if scatter_found {
+            letter_scattering_collapsed = true;
+        }
+
+        // Step J: Collapse excessive repeated whitespace & trim outer padding
+        let (ws_step_text, ws_collapsed_significant) = collapse_excessive_whitespace(&scatter_step_text);
+        if ws_collapsed_significant {
+            whitespace_collapsed = true;
+        }
+
         if pass_had_decoding {
             passes_with_decoding += 1;
         }
 
-        current_text = base64_step_text;
+        current_text = ws_step_text;
 
         if current_text == prev_text {
             break;
@@ -145,11 +174,26 @@ pub fn normalize(text: &str) -> NormalizationResult {
     if base64_decoded {
         obfuscation_flags.push("base64_decoded".to_string());
     }
+    if decimal_ascii_decoded {
+        obfuscation_flags.push("decimal_ascii_decoded".to_string());
+    }
+    if letter_scattering_collapsed {
+        obfuscation_flags.push("letter_scattering_collapsed".to_string());
+    }
+    if whitespace_collapsed {
+        obfuscation_flags.push("whitespace_collapsed".to_string());
+    }
 
-    let decoding_flags_count = [url_decoded, html_decoded, hex_decoded, base64_decoded]
-        .iter()
-        .filter(|&&f| f)
-        .count();
+    let decoding_flags_count = [
+        url_decoded,
+        html_decoded,
+        hex_decoded,
+        base64_decoded,
+        decimal_ascii_decoded,
+    ]
+    .iter()
+    .filter(|&&f| f)
+    .count();
 
     if decoding_flags_count > 1 || passes_with_decoding > 1 {
         obfuscation_flags.push("multi_layer_encoding".to_string());
@@ -169,14 +213,31 @@ pub fn normalize(text: &str) -> NormalizationResult {
 fn is_invisible_or_bidi_or_control(c: char) -> bool {
     matches!(
         c,
-        '\u{200B}'..='\u{200F}'
+        '\u{034F}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{FEFF}'
-            | '\u{2060}'
+            | '\u{2060}'..='\u{2064}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{0000}'..='\u{0008}'
             | '\u{000B}'..='\u{001F}'
             | '\u{007F}'
+    )
+}
+
+fn is_unusual_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
     )
 }
 
@@ -247,6 +308,25 @@ fn map_homoglyph(c: char) -> Option<char> {
         '\u{03A4}' => Some('T'),
         '\u{03BD}' => Some('v'),
         '\u{039D}' => Some('N'),
+        // Armenian lookalikes
+        '\u{0578}' => Some('n'), // ո
+        '\u{0585}' => Some('o'), // օ
+        '\u{0570}' => Some('h'), // հ
+        '\u{057D}' => Some('u'), // ս
+        '\u{0584}' => Some('p'), // ք
+        '\u{0581}' => Some('g'), // ց
+        // Cherokee lookalikes
+        '\u{13A5}' => Some('i'), // Ꭵ
+        '\u{13C0}' => Some('G'), // Ꮐ
+        '\u{13C1}' => Some('n'), // Ꮑ
+        '\u{13A7}' => Some('o'), // Ꭷ
+        '\u{13D2}' => Some('R'), // Ꮢ
+        '\u{13CB}' => Some('e'), // Ꮛ
+        '\u{13C2}' => Some('h'), // Ꮒ
+        '\u{13D5}' => Some('S'), // Ꮥ
+        '\u{13D6}' => Some('T'), // Ꮦ
+        '\u{13EC}' => Some('u'), // Ꮼ
+        '\u{13E3}' => Some('C'), // Ꮳ
         _ => None,
     }
 }
@@ -380,6 +460,10 @@ fn decode_base64_substrings(input: &str) -> (String, bool) {
         }
     }
 
+    apply_replacements(input, replacements)
+}
+
+fn apply_replacements(input: &str, replacements: Vec<(usize, usize, String)>) -> (String, bool) {
     if replacements.is_empty() {
         (input.to_string(), false)
     } else {
@@ -393,6 +477,128 @@ fn decode_base64_substrings(input: &str) -> (String, bool) {
         result.push_str(&input[last_end..]);
         (result, true)
     }
+}
+
+fn decode_decimal_ascii_sequences(input: &str) -> (String, bool) {
+    let mut replacements = Vec::new();
+    for mat in DECIMAL_ASCII_REGEX.find_iter(input) {
+        let bytes: Vec<u8> = mat
+            .as_str()
+            .split_whitespace()
+            .filter_map(|t| t.parse::<u8>().ok())
+            .collect();
+        if bytes.len() >= 6 {
+            let alpha_or_space = bytes
+                .iter()
+                .filter(|b| b.is_ascii_alphabetic() || **b == b' ')
+                .count();
+            if alpha_or_space * 10 >= bytes.len() * 7
+                && let Ok(decoded) = String::from_utf8(bytes)
+            {
+                replacements.push((mat.start(), mat.end(), decoded));
+            }
+        }
+    }
+
+    apply_replacements(input, replacements)
+}
+
+fn collapse_scattered_letters(input: &str) -> (String, bool) {
+    // Collect whitespace-delimited tokens as (start, end, is_single_ascii_alpha)
+    let mut tokens: Vec<(usize, usize, bool)> = Vec::new();
+    let mut in_token = false;
+    let mut tok_start = 0;
+    for (idx, ch) in input.char_indices() {
+        if ch.is_whitespace() {
+            if in_token {
+                let slice = &input[tok_start..idx];
+                let is_single = slice.len() == 1 && slice.as_bytes()[0].is_ascii_alphabetic();
+                tokens.push((tok_start, idx, is_single));
+                in_token = false;
+            }
+        } else if !in_token {
+            tok_start = idx;
+            in_token = true;
+        }
+    }
+    if in_token {
+        let slice = &input[tok_start..input.len()];
+        let is_single = slice.len() == 1 && slice.as_bytes()[0].is_ascii_alphabetic();
+        tokens.push((tok_start, input.len(), is_single));
+    }
+
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if !tokens[i].2 {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < tokens.len() && tokens[j].2 {
+            j += 1;
+        }
+        // Require >= 6 consecutive single-letter tokens to avoid false positives on normal prose
+        if j - i >= 6 {
+            let mut min_sep_chars = usize::MAX;
+            for k in i..(j - 1) {
+                let gap = &input[tokens[k].1..tokens[k + 1].0];
+                min_sep_chars = min_sep_chars.min(gap.chars().count());
+            }
+
+            let mut collapsed = String::with_capacity(j - i);
+            for k in i..j {
+                collapsed.push_str(&input[tokens[k].0..tokens[k].1]);
+                if k + 1 < j {
+                    let gap = &input[tokens[k].1..tokens[k + 1].0];
+                    let newline_count = gap.bytes().filter(|&b| b == b'\n').count();
+                    let gap_chars = gap.chars().count();
+                    if newline_count >= 2 || (min_sep_chars >= 2 && gap_chars > min_sep_chars) {
+                        collapsed.push(' ');
+                    }
+                }
+            }
+            replacements.push((tokens[i].0, tokens[j - 1].1, collapsed));
+        }
+        i = j;
+    }
+
+    apply_replacements(input, replacements)
+}
+
+fn collapse_excessive_whitespace(input: &str) -> (String, bool) {
+    let trimmed = input.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_space = false;
+    let mut prev_newline = false;
+
+    for ch in trimmed.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            if !prev_newline {
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\n');
+                prev_newline = true;
+            }
+            prev_space = false;
+        } else if ch == ' ' || ch == '\t' {
+            if !prev_space && !prev_newline {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+            prev_newline = false;
+        }
+    }
+
+    let removed_chars = input.chars().count().saturating_sub(out.chars().count());
+    (out, removed_chars >= 20)
 }
 
 #[cfg(test)]

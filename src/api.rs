@@ -224,6 +224,10 @@ pub struct EventsQuery {
     pub review_status: Option<String>,
     pub start_time: Option<String>,
     pub end_time: Option<String>,
+    pub rule_id: Option<String>,
+    pub severity: Option<String>,
+    pub sort_by: Option<String>,
+    pub sort_dir: Option<String>,
 }
 
 async fn list_events_handler(
@@ -240,6 +244,10 @@ async fn list_events_handler(
         review_status: q.review_status,
         start_time: q.start_time,
         end_time: q.end_time,
+        rule_id: q.rule_id,
+        severity: q.severity,
+        sort_by: q.sort_by,
+        sort_dir: q.sort_dir,
     };
 
     let limit = q.limit.unwrap_or(50);
@@ -352,13 +360,20 @@ async fn review_event_handler(
             )
         })?;
 
+    let mut anchor_added = review_result.vector_anchor_added;
     if status == "false_positive" || add_anchor {
-        let _ = state.vector_store.add_vector(
-            None,
-            &event.raw_prompt,
-            event.primary_category,
-            "benign",
-        );
+        let polarity = if status == "confirmed_threat" {
+            "malicious"
+        } else {
+            "benign"
+        };
+        if state
+            .vector_store
+            .add_vector(None, &event.raw_prompt, event.primary_category, polarity)
+            .is_ok()
+        {
+            anchor_added = true;
+        }
     }
 
     if let Some(adj) = req.adjust_category_weight
@@ -368,13 +383,21 @@ async fn review_event_handler(
         let _ = state.db.update_profile(&active.id, &active);
     }
 
+    let updated_event = state.db.get_event(&id).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+    })?;
+
     Ok(Json(json!({
         "success": review_result.success,
         "event_id": review_result.event_id,
         "review_status": review_result.review_status,
         "notes": review_result.notes,
         "muted_rule_id": review_result.muted_rule_id,
-        "vector_anchor_added": review_result.vector_anchor_added,
+        "vector_anchor_added": anchor_added,
+        "event": updated_event,
     })))
 }
 

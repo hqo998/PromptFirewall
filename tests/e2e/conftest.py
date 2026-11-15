@@ -367,9 +367,15 @@ class MockFirewallRequestHandler(BaseHTTPRequestHandler):
                 "flagged_for_review_count": 2,
                 "avg_latency_ms": 12.3,
                 "p95_latency_ms": 28.1,
-                "category_stats": {"sql_injection": 3, "instruction_override": 2},
+                "category_stats": {
+                    "sql_injection": {"count": 3, "blocked": 3, "block_rate": 1.0},
+                    "instruction_override": {"count": 2, "blocked": 2, "block_rate": 1.0},
+                },
                 "rule_stats": [
                     {"rule_id": "IO-001", "trigger_count": 2, "false_positive_count": 0}
+                ],
+                "timeline": [
+                    {"timestamp": "2026-11-14T12:00:00Z", "passed": 20, "blocked": 5}
                 ],
             })
         elif path == "/api/profiles":

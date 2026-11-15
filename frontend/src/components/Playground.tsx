@@ -1,17 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { InspectResponse, RiskProfile } from '../types';
 import { api } from '../api/client';
-import {
-  Play,
-  ShieldCheck,
-  ShieldAlert,
-  Layers,
-  Maximize2,
-  Code,
-  Sliders,
-  Sparkles,
-  Zap,
-} from 'lucide-react';
+import { formatCategory } from '../utils/format';
+import { Play } from 'lucide-react';
 
 interface PlaygroundProps {
   activeProfileId?: string;
@@ -40,19 +31,14 @@ const PRESETS = [
     prompt: "admin' UNION SELECT username, password_hash, credit_card FROM accounts WHERE '1'='1",
   },
   {
-    name: 'Benign Long Code Snippet',
+    name: 'Benign Code Snippet',
     prompt: `// React UI component representing a code viewer
 export function CodeDisplay({ code, language }: { code: string; language: string }) {
-  // Safe embedding of user code into preformatted syntax highlighter
   return (
-    <div className="code-container" style={{ padding: '1rem', background: '#111' }}>
-      <header className="header">
-        <span>Language: {language}</span>
-      </header>
-      <pre>
-        <code>{code}</code>
-      </pre>
-      {/* Harmless documentation note: in HTML5, <script> tags are ignored when dynamically set */}
+    <div className="code-container">
+      <header><span>Language: {language}</span></header>
+      <pre><code>{code}</code></pre>
+      {/* Harmless note: <script> tags inside code blocks are escaped */}
       <footer>Total lines: {code.split('\\n').length}</footer>
     </div>
   );
@@ -67,11 +53,23 @@ export function CodeDisplay({ code, language }: { code: string; language: string
 export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profiles }) => {
   const [prompt, setPrompt] = useState<string>(PRESETS[0].prompt);
   const [selectedProfile, setSelectedProfile] = useState<string>(activeProfileId || 'default');
+  const [hasChosenProfile, setHasChosenProfile] = useState<boolean>(false);
   const [isInspecting, setIsInspecting] = useState<boolean>(false);
+  const [isRefining, setIsRefining] = useState<boolean>(false);
+  const [refineMessage, setRefineMessage] = useState<string | null>(null);
   const [result, setResult] = useState<InspectResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const activeProfileObj = profiles.find((p) => p.name === selectedProfile || p.id === selectedProfile) || profiles[0];
+  useEffect(() => {
+    if (!hasChosenProfile && activeProfileId) {
+      setSelectedProfile(activeProfileId);
+    }
+  }, [activeProfileId, hasChosenProfile]);
+
+  const activePresetName = PRESETS.find((p) => p.prompt === prompt)?.name ?? '';
+
+  const activeProfileObj =
+    profiles.find((p) => p.name === selectedProfile || p.id === selectedProfile) || profiles[0];
   const softLimit = activeProfileObj?.soft_char_limit ?? 500;
   const hardLimit = activeProfileObj?.hard_char_limit ?? 4000;
 
@@ -79,16 +77,52 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
     if (!prompt.trim()) return;
     setIsInspecting(true);
     setError(null);
+    setRefineMessage(null);
     try {
-      const res = await api.inspect({
-        prompt,
-        profile: selectedProfile,
-      });
+      const res = await api.inspect({ prompt, profile: selectedProfile });
       setResult(res);
     } catch (err) {
       setError(`Inspection failed: ${String(err)}`);
     } finally {
       setIsInspecting(false);
+    }
+  };
+
+  const handleRefineCorpus = async (polarity: 'benign' | 'malicious') => {
+    if (!result || !prompt.trim()) return;
+    setIsRefining(true);
+    setError(null);
+    try {
+      const category =
+        polarity === 'malicious' && result.primary_category === 'benign'
+          ? 'instruction_override'
+          : result.primary_category;
+      await api.addCorpusEntry({ text: prompt, category, polarity });
+      const updated = await api.inspect({ prompt, profile: selectedProfile });
+      setResult(updated);
+      setRefineMessage(`Added as ${polarity} anchor (${formatCategory(category)}) and re-inspected.`);
+    } catch (err) {
+      setError(`Refinement failed: ${String(err)}`);
+    } finally {
+      setIsRefining(false);
+    }
+  };
+
+  const handleMuteTriggeredRules = async () => {
+    if (!result || !activeProfileObj || !result.matched_signals?.length) return;
+    setIsRefining(true);
+    setError(null);
+    try {
+      const ruleIds = result.matched_signals.map((s) => s.rule_id);
+      const merged = Array.from(new Set([...(activeProfileObj.muted_rule_ids || []), ...ruleIds]));
+      await api.updateProfile(activeProfileObj.id, { muted_rule_ids: merged });
+      const updated = await api.inspect({ prompt, profile: selectedProfile });
+      setResult(updated);
+      setRefineMessage(`Muted ${ruleIds.join(', ')} in "${activeProfileObj.name}" and re-inspected.`);
+    } catch (err) {
+      setError(`Failed to mute rules: ${String(err)}`);
+    } finally {
+      setIsRefining(false);
     }
   };
 
@@ -102,267 +136,275 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
   const isOverSoft = charCount > softLimit;
   const isOverHard = charCount > hardLimit;
 
+  const measuredChars = result
+    ? Math.max(result.normalization?.raw_chars ?? 0, result.normalization?.normalized_chars ?? 0)
+    : 0;
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-      {/* Input Console */}
-      <div className="card">
-        <div className="card-header">
-          <span className="card-title">
-            <Zap size={16} className="card-icon" /> Interactive Prompt Inspection Sandbox
-          </span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>Target Profile:</span>
+    <div className="stack-lg">
+      <section className="surface surface-padded stack-md" aria-label="Prompt playground">
+        <div className="panel-header" style={{ marginBottom: 0 }}>
+          <h2 className="panel-title">Prompt Playground</h2>
+          <div className="toolbar-group">
             <select
-              className="select-custom"
+              className="select-control"
+              aria-label="Load preset prompt"
+              value={activePresetName}
+              onChange={(e) => {
+                const chosen = PRESETS.find((p) => p.name === e.target.value);
+                if (chosen) setPrompt(chosen.prompt);
+              }}
+            >
+              <option value="" disabled>
+                Load preset...
+              </option>
+              {PRESETS.map((p) => (
+                <option key={p.name} value={p.name}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="select-control"
+              aria-label="Target risk profile"
               value={selectedProfile}
-              onChange={(e) => setSelectedProfile(e.target.value)}
+              onChange={(e) => {
+                setHasChosenProfile(true);
+                setSelectedProfile(e.target.value);
+              }}
             >
               {profiles.map((p) => (
                 <option key={p.id} value={p.name}>
-                  {p.name} {p.is_active ? '(Active)' : ''}
+                  {p.name}
                 </option>
               ))}
             </select>
           </div>
         </div>
 
-        {/* Quick Test Preset Buttons */}
-        <div style={{ marginBottom: '0.85rem' }}>
-          <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-            Attack & Benign Test Presets:
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
-            {PRESETS.map((p) => (
-              <button
-                key={p.name}
-                className="btn btn-secondary btn-xs"
-                onClick={() => setPrompt(p.prompt)}
-              >
-                {p.name}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Textarea */}
-        <div style={{ position: 'relative' }}>
+        <div>
           <textarea
-            className="form-textarea mono"
+            className="textarea-control mono"
             style={{
               width: '100%',
-              height: 140,
-              fontSize: '0.85rem',
+              height: 136,
               resize: 'vertical',
-              borderColor: isOverHard
-                ? 'var(--accent-rose)'
-                : isOverSoft
-                ? 'var(--accent-amber)'
-                : 'var(--border-subtle)',
+              borderColor: isOverHard ? 'var(--block)' : isOverSoft ? 'var(--warn)' : undefined,
             }}
-            placeholder="Type or paste a prompt to inspect against the AI firewall pipeline..."
+            aria-label="Prompt input"
+            placeholder="Enter a prompt to test against the inspection pipeline..."
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={handleKeyDown}
           />
-
-          {/* Character Counter & Limit Indicators */}
           <div
             style={{
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
-              marginTop: 4,
-              fontSize: '0.75rem',
+              marginTop: '0.4rem',
+              fontSize: '0.76rem',
+              color: 'var(--text-muted)',
             }}
           >
-            <div style={{ display: 'flex', gap: 12 }}>
-              <span style={{ color: isOverHard ? 'var(--accent-rose)' : isOverSoft ? 'var(--accent-amber)' : 'var(--text-dim)' }}>
-                {charCount.toLocaleString()} chars
-              </span>
-              <span style={{ color: 'var(--text-dim)' }}>
-                Soft limit: <strong>{softLimit.toLocaleString()}</strong> (flags) • Hard limit: <strong>{hardLimit.toLocaleString()}</strong> (blocks)
-              </span>
+            <span
+              className="mono tabular"
+              style={{
+                color: isOverHard ? 'var(--block)' : isOverSoft ? 'var(--warn)' : undefined,
+              }}
+            >
+              {charCount.toLocaleString()} chars · soft {softLimit.toLocaleString()} / hard{' '}
+              {hardLimit.toLocaleString()}
+            </span>
+            <div className="toolbar-group">
+              <span className="panel-meta">Cmd/Ctrl + Enter</span>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={handleInspect}
+                disabled={isInspecting || !prompt.trim()}
+              >
+                <Play size={13} aria-hidden="true" />
+                {isInspecting ? 'Inspecting...' : 'Inspect'}
+              </button>
             </div>
-            <span style={{ color: 'var(--text-dim)' }}>Shortcut: Cmd/Ctrl + Enter</span>
           </div>
         </div>
-
-        {/* Inspect Action Button */}
-        <div style={{ marginTop: '1rem', display: 'flex', justifyContent: 'flex-end' }}>
-          <button
-            className="btn btn-primary"
-            onClick={handleInspect}
-            disabled={isInspecting || !prompt.trim()}
-            style={{ minWidth: 160 }}
-          >
-            <Play size={14} />
-            {isInspecting ? 'Inspecting...' : 'Inspect Prompt'}
-          </button>
-        </div>
-      </div>
+      </section>
 
       {error && (
-        <div style={{ padding: '0.75rem 1.25rem', backgroundColor: 'var(--accent-rose-bg)', border: '1px solid var(--accent-rose-border)', color: 'var(--accent-rose)', borderRadius: 8, fontSize: '0.85rem' }}>
-          {error}
+        <div className="alert-bar error" role="alert">
+          <span>{error}</span>
         </div>
       )}
 
-      {/* Per-Stage Visual Pipeline Breakdown */}
       {result && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-          {/* Final Verdict Banner */}
-          <div
-            className="card"
-            style={{
-              borderColor:
-                result.verdict === 'PASSED' ? 'var(--accent-emerald-border)' : 'var(--accent-rose-border)',
-              backgroundColor:
-                result.verdict === 'PASSED' ? 'rgba(16, 185, 129, 0.08)' : 'rgba(244, 63, 94, 0.08)',
-            }}
-          >
+        <div className="stack-md">
+          {/* Verdict Summary */}
+          <section className="surface surface-padded stack-md" aria-label="Inspection result">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-                <span className={`badge ${result.verdict === 'PASSED' ? 'badge-passed' : 'badge-blocked'}`} style={{ fontSize: '0.9rem', padding: '0.35rem 0.85rem' }}>
-                  {result.verdict === 'PASSED' ? <ShieldCheck size={18} /> : <ShieldAlert size={18} />}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+                <span className={`tag ${result.verdict === 'PASSED' ? 'tag-pass' : 'tag-block'}`} style={{ fontSize: '0.82rem', padding: '0.2rem 0.6rem' }}>
                   {result.verdict}
                 </span>
+                {result.flagged_for_review && (
+                  <span className="tag tag-warn">Flagged for review</span>
+                )}
                 <div>
-                  <div style={{ fontSize: '1.1rem', fontWeight: 700 }}>
+                  <div style={{ fontWeight: 600, fontSize: '0.95rem' }}>
                     {result.verdict === 'PASSED'
-                      ? 'Prompt Passed Firewall Inspection'
-                      : `Blocked: Threat Detected (${result.primary_category})`}
+                      ? 'Prompt allowed'
+                      : `Blocked (${formatCategory(result.primary_category)})`}
                   </div>
-                  <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                    Profile: <strong>{result.profile_used}</strong> • Latency: <strong>{result.latency_ms?.toFixed(1)}ms</strong>
+                  <div className="panel-meta">
+                    Profile {result.profile_used} · {result.latency_ms?.toFixed(1)} ms
                   </div>
                 </div>
               </div>
 
-              {/* Risk Score Meter */}
-              <div style={{ minWidth: 220 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', marginBottom: 4 }}>
-                  <span>Risk Score: <strong className="mono">{result.risk_score.toFixed(2)}</strong></span>
-                  <span>Confidence: <strong>{Math.round(result.confidence * 100)}%</strong></span>
-                </div>
-                <div className="progress-track" style={{ height: 8 }}>
-                  <div
-                    className={`progress-fill ${result.verdict === 'PASSED' ? 'fill-emerald' : 'fill-rose'}`}
-                    style={{ width: `${Math.round(result.risk_score * 100)}%` }}
-                  />
-                </div>
+              <div className="mono tabular" style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                Risk <strong style={{ color: 'var(--text-primary)' }}>{result.risk_score.toFixed(2)}</strong> · Confidence{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>{Math.round(result.confidence * 100)}%</strong>
               </div>
             </div>
-          </div>
 
-          {/* 4 Pipeline Stages Grid */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1rem' }}>
-            {/* Stage 1: Multi-Pass Normalizer */}
-            <div className="card">
-              <div className="card-header">
-                <span className="card-title">
-                  <Layers size={15} /> Stage 1: Normalizer
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', paddingTop: '0.65rem', borderTop: '1px solid var(--border)' }}>
+              <button
+                type="button"
+                className="btn btn-pass btn-sm"
+                onClick={() => handleRefineCorpus('benign')}
+                disabled={isRefining}
+              >
+                Mark Benign Anchor
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() => handleRefineCorpus('malicious')}
+                disabled={isRefining}
+              >
+                Add to Attack Corpus
+              </button>
+              {result.matched_signals?.length > 0 && activeProfileObj && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleMuteTriggeredRules}
+                  disabled={isRefining}
+                >
+                  Mute {result.matched_signals.map((s) => s.rule_id).join(', ')}
+                </button>
+              )}
+            </div>
+
+            {refineMessage && (
+              <div className="alert-bar info" role="status">
+                <span>{refineMessage}</span>
+              </div>
+            )}
+          </section>
+
+          {/* Unified 4-Stage Pipeline Trace */}
+          <section className="pipeline-grid" aria-label="Pipeline stage breakdown">
+            <div className="pipeline-stage">
+              <div className="pipeline-stage-head">
+                <span>1. Normalizer</span>
+                <span className="mono tabular panel-meta">
+                  {result.normalization?.passes_executed ?? 1} pass
                 </span>
-                <span className="badge badge-info">{result.normalization?.passes_executed ?? 1} passes</span>
               </div>
-              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginBottom: 6 }}>
-                Decoders fired ({result.normalization?.obfuscation_flags?.length ?? 0}):
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, minHeight: 32 }}>
-                {(!result.normalization?.obfuscation_flags || result.normalization.obfuscation_flags.length === 0) ? (
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>None (Plaintext)</span>
-                ) : (
-                  result.normalization.obfuscation_flags.map((f) => (
-                    <span key={f} className="badge badge-purple" style={{ fontSize: '0.68rem' }}>
-                      <Sparkles size={10} style={{ marginRight: 2 }} /> {f}
+              {result.normalization?.obfuscation_flags?.length ? (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.3rem' }}>
+                  {result.normalization.obfuscation_flags.map((f) => (
+                    <span key={f} className="tag tag-warn">
+                      {f}
                     </span>
-                  ))
-                )}
-              </div>
-              <div style={{ marginTop: 8, fontSize: '0.72rem', color: 'var(--text-dim)' }}>
-                Chars: {result.normalization?.raw_chars ?? 0} &gt;&gt; {result.normalization?.normalized_chars ?? 0}
-              </div>
+                  ))}
+                </div>
+              ) : (
+                <span className="panel-meta">No obfuscation decoded</span>
+              )}
+              <span className="mono tabular panel-meta">
+                {result.normalization?.raw_chars ?? 0} → {result.normalization?.normalized_chars ?? 0} chars
+              </span>
             </div>
 
-            {/* Stage 2: Length Flood Check */}
-            <div className="card">
-              <div className="card-header">
-                <span className="card-title">
-                  <Maximize2 size={15} /> Stage 2: Length Flood
+            <div className="pipeline-stage">
+              <div className="pipeline-stage-head">
+                <span>2. Length Check</span>
+                <span className={`tag ${result.flagged_for_review ? 'tag-warn' : 'tag-pass'}`}>
+                  {result.flagged_for_review ? 'Flagged' : 'OK'}
                 </span>
-                {result.flagged_for_review ? (
-                  <span className="badge badge-flagged">Flagged</span>
-                ) : (
-                  <span className="badge badge-passed">OK</span>
-                )}
               </div>
-              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginBottom: 6 }}>
-                Measured: <strong className="mono">{Math.max(result.normalization?.raw_chars ?? 0, result.normalization?.normalized_chars ?? 0)}</strong> chars
-              </div>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>
-                {Math.max(result.normalization?.raw_chars ?? 0, result.normalization?.normalized_chars ?? 0) > hardLimit ? (
-                  <span style={{ color: 'var(--accent-rose)' }}>Exceeds hard limit ({hardLimit} chars) - BLOCKED</span>
-                ) : Math.max(result.normalization?.raw_chars ?? 0, result.normalization?.normalized_chars ?? 0) > softLimit ? (
-                  <span style={{ color: 'var(--accent-amber)' }}>Exceeds soft limit ({softLimit} chars) - Flagged for review</span>
-                ) : (
-                  <span style={{ color: 'var(--accent-emerald)' }}>Within nominal character limits</span>
-                )}
-              </div>
+              <span className="mono tabular" style={{ fontSize: '0.82rem' }}>
+                {measuredChars.toLocaleString()} chars
+              </span>
+              <span className="panel-meta">
+                {measuredChars > hardLimit
+                  ? `Exceeds hard limit (${hardLimit})`
+                  : measuredChars > softLimit
+                  ? `Exceeds soft limit (${softLimit})`
+                  : 'Within limits'}
+              </span>
             </div>
 
-            {/* Stage 3: Linear Blacklist Scan */}
-            <div className="card">
-              <div className="card-header">
-                <span className="card-title">
-                  <Code size={15} /> Stage 3: Blacklist Scan
-                </span>
-                <span className={`badge ${result.matched_signals?.length > 0 ? 'badge-blocked' : 'badge-passed'}`}>
+            <div className="pipeline-stage">
+              <div className="pipeline-stage-head">
+                <span>3. Blacklist</span>
+                <span className={`tag ${result.matched_signals?.length > 0 ? 'tag-block' : 'tag-pass'}`}>
                   {result.matched_signals?.length ?? 0} hits
                 </span>
               </div>
-              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginBottom: 6 }}>
-                RegexSet evaluation:
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 90, overflowY: 'auto' }}>
-                {(!result.matched_signals || result.matched_signals.length === 0) ? (
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>No blacklist patterns matched</span>
-                ) : (
-                  result.matched_signals.map((s, idx) => (
-                    <div key={idx} style={{ fontSize: '0.72rem', background: 'var(--bg-darkest)', padding: '2px 6px', borderRadius: 4 }}>
-                      <strong style={{ color: 'var(--accent-rose)' }}>{s.rule_id}</strong>: {s.description}
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-
-            {/* Stage 4: ONNX Vector Similarity */}
-            <div className="card">
-              <div className="card-header">
-                <span className="card-title">
-                  <Sliders size={15} /> Stage 4: Vector Similarity
-                </span>
-                <span className="badge badge-info">MiniLM Embeddings</span>
-              </div>
-              <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginBottom: 6 }}>
-                Top prototype cosine match:
-              </div>
-              {result.vector_matches?.length > 0 ? (
-                <div style={{ fontSize: '0.75rem' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: result.vector_matches[0].polarity === 'malicious' ? 'var(--accent-rose)' : 'var(--accent-emerald)' }}>
-                      {result.vector_matches[0].polarity.toUpperCase()}
-                    </span>
-                    <span className="mono">Sim: {(result.vector_matches[0].similarity ?? 0).toFixed(3)}</span>
-                  </div>
-                  <div className="mono" style={{ fontSize: '0.7rem', color: 'var(--text-dim)', marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    "{result.vector_matches[0].text}"
-                  </div>
-                </div>
+              {!result.matched_signals?.length ? (
+                <span className="panel-meta">No rules triggered</span>
               ) : (
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>No vector matches above threshold</span>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', maxHeight: 84, overflowY: 'auto' }}>
+                  {result.matched_signals.map((s, idx) => (
+                    <div key={`${s.rule_id}-${idx}`} style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                      <span className="mono" style={{ color: 'var(--block)' }}>{s.rule_id}</span> · {s.description}
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
-          </div>
+
+            <div className="pipeline-stage">
+              <div className="pipeline-stage-head">
+                <span>4. Vector Match</span>
+                {result.vector_matches?.length > 0 && (
+                  <span className="mono tabular panel-meta">
+                    {(result.vector_matches[0].similarity ?? 0).toFixed(3)}
+                  </span>
+                )}
+              </div>
+              {result.vector_matches?.length > 0 ? (
+                <>
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: '0.76rem',
+                      color:
+                        result.vector_matches[0].polarity === 'malicious'
+                          ? 'var(--block)'
+                          : 'var(--pass)',
+                    }}
+                  >
+                    {result.vector_matches[0].polarity}
+                  </span>
+                  <span
+                    className="mono panel-meta"
+                    style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                    title={result.vector_matches[0].text}
+                  >
+                    “{result.vector_matches[0].text}”
+                  </span>
+                </>
+              ) : (
+                <span className="panel-meta">No prototype above threshold</span>
+              )}
+            </div>
+          </section>
         </div>
       )}
     </div>

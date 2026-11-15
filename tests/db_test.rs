@@ -374,11 +374,20 @@ fn test_metrics_summary() {
     assert_eq!(metrics.flagged_for_review_count, 2);
     // Latencies: 10, 20, 30, 40, 80 -> avg = 180 / 5 = 36.0
     assert!((metrics.avg_latency_ms - 36.0).abs() < 1e-4);
-    assert_eq!(*metrics.category_stats.get("benign").unwrap_or(&0), 3);
     assert_eq!(
-        *metrics.category_stats.get("instruction_override").unwrap_or(&0),
-        2
+        metrics.category_stats.get("benign").map(|m| (m.count, m.blocked)),
+        Some((3, 0))
     );
+    let io_stat = metrics
+        .category_stats
+        .get("instruction_override")
+        .expect("instruction_override stats");
+    assert_eq!(io_stat.count, 2);
+    assert_eq!(io_stat.blocked, 2);
+    assert!((io_stat.block_rate - 1.0).abs() < 1e-4);
+    assert!(!metrics.timeline.is_empty());
+    let total_tl: i64 = metrics.timeline.iter().map(|t| t.passed + t.blocked).sum();
+    assert_eq!(total_tl, 5);
 }
 
 #[test]

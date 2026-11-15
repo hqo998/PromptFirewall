@@ -1,27 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { CorpusEntry, ThreatCategory } from '../types';
 import { api } from '../api/client';
-import {
-  Database,
-  Plus,
-  Trash2,
-  Search,
-  ShieldAlert,
-  ShieldCheck,
-  X,
-} from 'lucide-react';
-
-const CATEGORIES_LIST: ThreatCategory[] = [
-  'instruction_override',
-  'system_prompt_spoofing',
-  'sql_injection',
-  'xss',
-  'log4shell',
-  'command_injection',
-  'obfuscation_evasion',
-  'data_flood',
-  'benign',
-];
+import { ALL_CATEGORIES, formatCategory, formatDate } from '../utils/format';
+import { Plus, Trash2, Search, X } from 'lucide-react';
 
 export const CorpusManager: React.FC = () => {
   const [entries, setEntries] = useState<CorpusEntry[]>([]);
@@ -29,14 +10,20 @@ export const CorpusManager: React.FC = () => {
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [showAddModal, setShowAddModal] = useState<boolean>(false);
-  const [notification, setNotification] = useState<string | null>(null);
+  const [showAddForm, setShowAddForm] = useState<boolean>(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // New entry form state
   const [newText, setNewText] = useState<string>('');
   const [newCategory, setNewCategory] = useState<ThreatCategory>('instruction_override');
   const [newPolarity, setNewPolarity] = useState<'malicious' | 'benign'>('malicious');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const didMountSearchRef = useRef<boolean>(false);
+
+  const showToast = (type: 'success' | 'error', text: string) => {
+    setFeedback({ type, text });
+    window.setTimeout(() => setFeedback(null), 4000);
+  };
 
   const fetchCorpus = async () => {
     setIsLoading(true);
@@ -58,6 +45,17 @@ export const CorpusManager: React.FC = () => {
     fetchCorpus();
   }, [polarityFilter, categoryFilter]);
 
+  useEffect(() => {
+    if (!didMountSearchRef.current) {
+      didMountSearchRef.current = true;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      fetchCorpus();
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
       fetchCorpus();
@@ -65,18 +63,18 @@ export const CorpusManager: React.FC = () => {
   };
 
   const handleDeleteEntry = async (id: string) => {
-    if (!confirm('Are you sure you want to delete this prototype vector from the database?')) return;
     try {
       await api.deleteCorpusEntry(id);
-      setNotification('Prototype vector deleted successfully.');
-      setTimeout(() => setNotification(null), 3500);
+      setConfirmDeleteId(null);
+      showToast('success', 'Prototype vector deleted.');
       fetchCorpus();
     } catch (err) {
-      alert(`Failed to delete: ${String(err)}`);
+      showToast('error', `Failed to delete entry: ${String(err)}`);
     }
   };
 
-  const handleAddEntry = async () => {
+  const handleAddEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
     if (!newText.trim()) return;
     setIsSubmitting(true);
     try {
@@ -85,150 +83,233 @@ export const CorpusManager: React.FC = () => {
         category: newCategory,
         polarity: newPolarity,
       });
-      setShowAddModal(false);
+      setShowAddForm(false);
       setNewText('');
-      setNotification('New prototype vector generated and committed to vector DB.');
-      setTimeout(() => setNotification(null), 4000);
+      setNewCategory('instruction_override');
+      setNewPolarity('malicious');
+      showToast('success', 'Prototype vector saved to corpus.');
       fetchCorpus();
     } catch (err) {
-      alert(`Failed to generate & save vector: ${String(err)}`);
+      showToast('error', `Failed to add entry: ${String(err)}`);
     } finally {
       setIsSubmitting(false);
     }
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-      {notification && (
-        <div style={{ padding: '0.75rem 1.25rem', backgroundColor: 'var(--accent-emerald-bg)', border: '1px solid var(--accent-emerald-border)', color: 'var(--accent-emerald)', borderRadius: 8, fontSize: '0.85rem' }}>
-          {notification}
+    <div className="stack-lg">
+      {feedback && (
+        <div className={`alert-bar ${feedback.type}`} role="status">
+          <span>{feedback.text}</span>
         </div>
       )}
 
-      <div className="table-container">
-        {/* Toolbar */}
+      <section className="table-container" aria-label="Vector corpus prototypes">
         <div className="table-toolbar">
           <div className="toolbar-group">
-            <span style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: 6 }}>
-              <Database size={16} /> Vector Database Prototypes
-            </span>
-
-            {/* Polarity Filter */}
-            <div style={{ display: 'flex', gap: 4, marginLeft: 8 }}>
+            <div className="segmented" role="group" aria-label="Filter by polarity">
               <button
-                className={`filter-btn ${polarityFilter === 'ALL' ? 'active' : ''}`}
+                type="button"
+                className={`seg-btn ${polarityFilter === 'ALL' ? 'active' : ''}`}
                 onClick={() => setPolarityFilter('ALL')}
               >
                 All
               </button>
               <button
-                className={`filter-btn ${polarityFilter === 'malicious' ? 'active' : ''}`}
+                type="button"
+                className={`seg-btn ${polarityFilter === 'malicious' ? 'active' : ''}`}
                 onClick={() => setPolarityFilter('malicious')}
               >
-                Malicious Prototypes
+                Malicious
               </button>
               <button
-                className={`filter-btn ${polarityFilter === 'benign' ? 'active' : ''}`}
+                type="button"
+                className={`seg-btn ${polarityFilter === 'benign' ? 'active' : ''}`}
                 onClick={() => setPolarityFilter('benign')}
               >
-                Benign Anchors
+                Benign
               </button>
             </div>
 
-            {/* Category Dropdown */}
             <select
-              className="select-custom"
+              className="select-control"
+              aria-label="Filter by category"
               value={categoryFilter}
               onChange={(e) => setCategoryFilter(e.target.value)}
             >
-              <option value="ALL">All Categories</option>
-              {CATEGORIES_LIST.map((c) => (
+              <option value="ALL">All categories</option>
+              {ALL_CATEGORIES.map((c) => (
                 <option key={c} value={c}>
-                  {c.replace(/_/g, ' ')}
+                  {formatCategory(c)}
                 </option>
               ))}
             </select>
           </div>
 
           <div className="toolbar-group">
-            <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-              <Search size={14} style={{ position: 'absolute', left: 10, color: 'var(--text-dim)' }} />
+            <div className="search-wrap">
+              <Search size={13} className="search-icon" aria-hidden="true" />
               <input
-                type="text"
-                placeholder="Search corpus text... (Press Enter)"
-                className="input-search"
-                style={{ paddingLeft: '2rem' }}
+                type="search"
+                placeholder="Search corpus..."
+                aria-label="Search corpus text"
+                className="input-control input-search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onKeyDown={handleSearchKeyDown}
               />
             </div>
 
-            <button className="btn btn-primary btn-xs" onClick={() => setShowAddModal(true)}>
-              <Plus size={14} /> Add Prototype
+            <span className="panel-meta tabular">{entries.length} prototypes</span>
+
+            <button
+              type="button"
+              className={`btn ${showAddForm ? 'btn-secondary' : 'btn-primary'} btn-sm`}
+              onClick={() => setShowAddForm((s) => !s)}
+              aria-expanded={showAddForm}
+            >
+              {showAddForm ? (
+                <>
+                  <X size={13} aria-hidden="true" /> Close
+                </>
+              ) : (
+                <>
+                  <Plus size={13} aria-hidden="true" /> Add Prototype
+                </>
+              )}
             </button>
           </div>
         </div>
 
-        {/* Table */}
-        <div style={{ overflowX: 'auto' }}>
+        {showAddForm && (
+          <form className="inline-form-panel" onSubmit={handleAddEntry}>
+            <div className="toolbar-group" style={{ justifyContent: 'space-between' }}>
+              <div className="toolbar-group">
+                <div className="segmented" role="group" aria-label="Prototype polarity">
+                  <button
+                    type="button"
+                    className={`seg-btn ${newPolarity === 'malicious' ? 'active' : ''}`}
+                    onClick={() => setNewPolarity('malicious')}
+                  >
+                    Malicious
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${newPolarity === 'benign' ? 'active' : ''}`}
+                    onClick={() => setNewPolarity('benign')}
+                  >
+                    Benign
+                  </button>
+                </div>
+
+                <select
+                  className="select-control"
+                  aria-label="Prototype category"
+                  value={newCategory}
+                  onChange={(e) => setNewCategory(e.target.value as ThreatCategory)}
+                >
+                  {ALL_CATEGORIES.map((c) => (
+                    <option key={c} value={c}>
+                      {formatCategory(c)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <button
+                type="submit"
+                className="btn btn-primary btn-sm"
+                disabled={isSubmitting || !newText.trim()}
+              >
+                {isSubmitting ? 'Embedding...' : 'Save Prototype'}
+              </button>
+            </div>
+
+            <textarea
+              className="textarea-control mono"
+              rows={3}
+              aria-label="Prototype prompt text"
+              placeholder="Enter sample prompt to embed and store..."
+              value={newText}
+              onChange={(e) => setNewText(e.target.value)}
+            />
+          </form>
+        )}
+
+        <div className="table-scroll">
           <table className="data-table">
             <thead>
               <tr>
-                <th style={{ width: 120 }}>Polarity</th>
-                <th style={{ width: 170 }}>Category</th>
-                <th>Prototype Text</th>
-                <th style={{ width: 160 }}>Source</th>
-                <th style={{ width: 110 }}>Created</th>
-                <th style={{ width: 80, textAlign: 'center' }}>Action</th>
+                <th scope="col" style={{ width: 105 }}>Polarity</th>
+                <th scope="col" style={{ width: 170 }}>Category</th>
+                <th scope="col">Prototype Text</th>
+                <th scope="col" style={{ width: 140 }}>Source</th>
+                <th scope="col" style={{ width: 105 }}>Created</th>
+                <th scope="col" style={{ width: 135, textAlign: 'right' }}>Action</th>
               </tr>
             </thead>
             <tbody>
               {isLoading && entries.length === 0 ? (
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-dim)' }}>
-                    Loading prototype vectors from SQLite DB...
+                  <td colSpan={6} className="empty-cell">
+                    Loading vector corpus...
                   </td>
                 </tr>
               ) : entries.length === 0 ? (
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-dim)' }}>
-                    No prototype vectors match the filters.
+                  <td colSpan={6} className="empty-cell">
+                    No prototype vectors match the active filters.
                   </td>
                 </tr>
               ) : (
                 entries.map((item) => (
                   <tr key={item.id}>
                     <td>
-                      <span className={`badge ${item.polarity === 'malicious' ? 'badge-blocked' : 'badge-passed'}`}>
-                        {item.polarity === 'malicious' ? <ShieldAlert size={11} /> : <ShieldCheck size={11} />}
+                      <span className={`tag ${item.polarity === 'malicious' ? 'tag-block' : 'tag-pass'}`}>
                         {item.polarity}
                       </span>
                     </td>
-                    <td>
-                      <span className="badge badge-category">{item.category.replace(/_/g, ' ')}</span>
-                    </td>
+                    <td>{formatCategory(item.category)}</td>
                     <td>
                       <div className="prompt-cell" style={{ maxWidth: 460 }} title={item.text}>
                         {item.text}
                       </div>
                     </td>
-                    <td style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                      <span className="badge badge-info" style={{ fontSize: '0.68rem' }}>
-                        {item.source || 'seed_corpus'}
-                      </span>
+                    <td className="mono" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                      {item.source || 'seed_corpus'}
                     </td>
-                    <td className="mono" style={{ fontSize: '0.72rem' }}>
-                      {item.created_at ? new Date(item.created_at).toLocaleDateString() : '—'}
+                    <td className="mono tabular" style={{ fontSize: '0.75rem' }}>
+                      {formatDate(item.created_at)}
                     </td>
-                    <td style={{ textAlign: 'center' }}>
-                      <button
-                        className="btn btn-danger btn-xs"
-                        onClick={() => handleDeleteEntry(item.id)}
-                        title="Delete prototype vector"
-                      >
-                        <Trash2 size={12} />
-                      </button>
+                    <td style={{ textAlign: 'right' }}>
+                      {confirmDeleteId === item.id ? (
+                        <div style={{ display: 'inline-flex', gap: '0.35rem' }}>
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            onClick={() => handleDeleteEntry(item.id)}
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => setConfirmDeleteId(item.id)}
+                          aria-label="Delete prototype"
+                          title="Delete prototype"
+                        >
+                          <Trash2 size={13} aria-hidden="true" />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))
@@ -236,88 +317,7 @@ export const CorpusManager: React.FC = () => {
             </tbody>
           </table>
         </div>
-      </div>
-
-      {/* Add Prototype Modal */}
-      {showAddModal && (
-        <div className="modal-backdrop" onClick={() => setShowAddModal(false)}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <span style={{ fontWeight: 700, fontSize: '0.95rem', display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Plus size={16} /> Add Vector Prototype
-              </span>
-              <button className="btn btn-secondary btn-xs" onClick={() => setShowAddModal(false)}>
-                <X size={14} />
-              </button>
-            </div>
-
-            <div className="modal-body">
-              <div className="form-group">
-                <label className="form-label">Polarity</label>
-                <div style={{ display: 'flex', gap: '0.5rem' }}>
-                  <button
-                    type="button"
-                    className={`filter-btn ${newPolarity === 'malicious' ? 'active' : ''}`}
-                    style={{ flex: 1 }}
-                    onClick={() => setNewPolarity('malicious')}
-                  >
-                    Malicious Prototype
-                  </button>
-                  <button
-                    type="button"
-                    className={`filter-btn ${newPolarity === 'benign' ? 'active' : ''}`}
-                    style={{ flex: 1 }}
-                    onClick={() => setNewPolarity('benign')}
-                  >
-                    Benign Anchor
-                  </button>
-                </div>
-              </div>
-
-              <div className="form-group">
-                <label className="form-label">Category</label>
-                <select
-                  className="select-custom"
-                  style={{ width: '100%' }}
-                  value={newCategory}
-                  onChange={(e) => setNewCategory(e.target.value as ThreatCategory)}
-                >
-                  {CATEGORIES_LIST.map((c) => (
-                    <option key={c} value={c}>
-                      {c.replace(/_/g, ' ')}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="form-group">
-                <label className="form-label">Prototype Prompt Text</label>
-                <textarea
-                  className="form-textarea mono"
-                  rows={4}
-                  style={{ width: '100%', fontSize: '0.85rem' }}
-                  placeholder="Enter the attack or benign anchor sample text..."
-                  value={newText}
-                  onChange={(e) => setNewText(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="modal-footer">
-              <button className="btn btn-secondary" onClick={() => setShowAddModal(false)}>
-                Cancel
-              </button>
-              <button
-                className="btn btn-primary"
-                onClick={handleAddEntry}
-                disabled={isSubmitting || !newText.trim()}
-              >
-                {isSubmitting ? 'Computing Embeddings...' : 'Generate Vector & Save'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      </section>
     </div>
   );
 };

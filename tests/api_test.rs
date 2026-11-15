@@ -398,6 +398,8 @@ async fn test_review_event_workflow() {
     let rev_body: Value = serde_json::from_slice(&rev_bytes).unwrap();
     assert_eq!(rev_body["success"], true);
     assert_eq!(rev_body["review_status"], "false_positive");
+    assert_eq!(rev_body["event"]["id"], event_id);
+    assert_eq!(rev_body["event"]["review_status"], "false_positive");
     assert_eq!(rev_body["vector_anchor_added"], true);
 
     // Invalid review_status returns 400

@@ -1,29 +1,27 @@
-import React, { useState, useEffect } from 'react';
-import { SecurityEvent, ReviewEventRequest } from '../types';
+import React, { useState, useEffect, useRef } from 'react';
+import { SecurityEvent, ReviewEventRequest, RiskProfile } from '../types';
 import { api } from '../api/client';
-import {
-  X,
-  ShieldCheck,
-  ShieldAlert,
-  Code,
-  Sliders,
-  CheckCircle2,
-  AlertOctagon,
-  Layers,
-  Sparkles,
-} from 'lucide-react';
+import { formatCategory } from '../utils/format';
+import { X } from 'lucide-react';
 
 interface EventInspectorDrawerProps {
   event: SecurityEvent | null;
+  profiles?: RiskProfile[];
   onClose: () => void;
   onReviewSubmitted: (updatedEvent: SecurityEvent) => void;
+  onProfileUpdated?: () => void;
 }
 
 export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
   event,
+  profiles = [],
   onClose,
   onReviewSubmitted,
+  onProfileUpdated,
 }) => {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+
   const [activeActionTab, setActiveActionTab] = useState<'fp' | 'threat'>('fp');
   const [addAsBenignAnchor, setAddAsBenignAnchor] = useState<boolean>(true);
   const [addToAttackCorpus, setAddToAttackCorpus] = useState<boolean>(true);
@@ -34,43 +32,82 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Initialize selected rules when event changes
+  const targetProfile = event
+    ? profiles.find((p) => p.name === event.profile_name) || profiles.find((p) => p.is_active)
+    : undefined;
+
   useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    if (event) {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [event]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const handleClose = () => {
+      onClose();
+    };
+    dialog.addEventListener('close', handleClose);
+
+    // Fallback for browsers without <dialog closedby="any">
+    let cleanupOutside: (() => void) | undefined;
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      let pressedOutside = false;
+      const isOutside = (e: PointerEvent) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      const onDown = (e: PointerEvent) => {
+        pressedOutside = isOutside(e);
+      };
+      const onUp = (e: PointerEvent) => {
+        if (pressedOutside && isOutside(e)) dialog.close();
+      };
+      dialog.addEventListener('pointerdown', onDown);
+      dialog.addEventListener('pointerup', onUp);
+      cleanupOutside = () => {
+        dialog.removeEventListener('pointerdown', onDown);
+        dialog.removeEventListener('pointerup', onUp);
+      };
+    }
+
+    return () => {
+      dialog.removeEventListener('close', handleClose);
+      cleanupOutside?.();
+    };
+  }, [onClose]);
+
+  useEffect(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
     if (event?.matched_signals) {
       setSelectedRulesToMute(event.matched_signals.map((s) => s.rule_id));
     } else {
       setSelectedRulesToMute([]);
     }
+    setAttenuateCategory(false);
+    const currentWeight = event ? targetProfile?.category_weights?.[event.primary_category] : undefined;
+    setAttenuatedWeight(currentWeight !== undefined ? Math.max(0, Number((currentWeight * 0.5).toFixed(2))) : 0.5);
     setActionMessage(null);
-    setNotes('');
-  }, [event]);
-
-  // Handle escape key
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
+    setNotes(event?.review_notes ?? '');
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose]);
-
-  if (!event) return null;
-
-  const isPassed = event.verdict === 'PASSED';
-  const rawLen = event.normalization?.raw_chars ?? event.raw_prompt?.length ?? 0;
-  const normLen = event.normalization?.normalized_chars ?? event.normalized_prompt?.length ?? 0;
-  const flags = event.normalization?.obfuscation_flags || event.normalization_flags || [];
-  const passes = event.normalization?.passes_executed ?? 1;
-
-  // Vector analysis
-  const topMalicious = event.vector_matches?.find((v) => v.polarity === 'malicious');
-  const topBenign = event.vector_matches?.find((v) => v.polarity === 'benign');
-  const benignSuppressed =
-    topBenign &&
-    topBenign.similarity >= 0.85 &&
-    (!topMalicious || topBenign.similarity > topMalicious.similarity + 0.05);
+  }, [event?.id]);
 
   const handleToggleRuleMute = (ruleId: string) => {
     setSelectedRulesToMute((prev) =>
@@ -79,6 +116,7 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
   };
 
   const handleSubmitReview = async () => {
+    if (!event) return;
     setIsSubmitting(true);
     setActionMessage(null);
 
@@ -88,28 +126,56 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
 
       const payload: ReviewEventRequest = {
         review_status: statusValue,
+        ...(notesValue && { notes: notesValue }),
       };
-
-      if (notesValue) {
-        payload.notes = notesValue;
-      }
 
       if (activeActionTab === 'fp') {
         payload.add_vector_anchor = addAsBenignAnchor;
         if (selectedRulesToMute.length > 0) {
           payload.mute_rule_id = selectedRulesToMute[0];
         }
+      } else {
+        payload.add_vector_anchor = addToAttackCorpus;
       }
 
       const res = await api.reviewEvent(event.id, payload);
+
+      // Apply remaining rule mutes and/or category weight attenuation to the profile
+      if (activeActionTab === 'fp' && targetProfile) {
+        const extraRules = selectedRulesToMute.slice(1);
+        const needsRuleUpdate = extraRules.length > 0;
+        const needsWeightUpdate = attenuateCategory && event.primary_category !== 'benign';
+
+        if (needsRuleUpdate || needsWeightUpdate) {
+          const profilePatch: Partial<RiskProfile> = {};
+          if (needsRuleUpdate) {
+            profilePatch.muted_rule_ids = Array.from(
+              new Set([...(targetProfile.muted_rule_ids || []), ...selectedRulesToMute])
+            );
+          }
+          if (needsWeightUpdate) {
+            profilePatch.category_weights = {
+              ...targetProfile.category_weights,
+              [event.primary_category]: attenuatedWeight,
+            };
+          }
+          await api.updateProfile(targetProfile.id, profilePatch);
+          onProfileUpdated?.();
+        }
+      }
+
       setActionMessage({
         type: 'success',
         text:
           activeActionTab === 'fp'
-            ? 'False-positive feedback applied! Benign anchor added & rules updated.'
-            : 'Threat confirmed and added to attack prototype database.',
+            ? 'Marked as false positive and updated refinement rules.'
+            : 'Confirmed threat and added to attack corpus.',
       });
       onReviewSubmitted(res.event);
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null;
+        dialogRef.current?.close();
+      }, 800);
     } catch (err) {
       setActionMessage({
         type: 'error',
@@ -120,361 +186,356 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
     }
   };
 
+  const isPassed = event?.verdict === 'PASSED';
+  const rawPrompt = event?.raw_prompt ?? '';
+  const normalizedPrompt = event?.normalized_prompt ?? '';
+  const promptChanged = rawPrompt !== normalizedPrompt;
+  const rawLen = event?.normalization?.raw_chars ?? rawPrompt.length;
+  const normLen = event?.normalization?.normalized_chars ?? normalizedPrompt.length;
+  const flags = event?.normalization?.obfuscation_flags || event?.normalization_flags || [];
+  const passes = event?.normalization?.passes_executed ?? 1;
+
+  const topMalicious = event?.vector_matches?.find((v) => v.polarity === 'malicious');
+  const topBenign = event?.vector_matches?.find((v) => v.polarity === 'benign');
+  const benignSuppressed =
+    Boolean(topBenign) &&
+    (topBenign?.similarity ?? 0) >= 0.85 &&
+    (!topMalicious || (topBenign?.similarity ?? 0) > (topMalicious?.similarity ?? 0) + 0.05);
+
   return (
-    <div className="drawer-backdrop" onClick={onClose}>
-      <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
-        {/* Drawer Header */}
-        <div className="drawer-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <span className={`badge ${isPassed ? 'badge-passed' : 'badge-blocked'}`}>
-              {isPassed ? <ShieldCheck size={14} /> : <ShieldAlert size={14} />}
-              {event.verdict}
-            </span>
-            <div>
-              <div style={{ fontSize: '0.9rem', fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
-                {event.id}
-              </div>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                Profile: <strong>{event.profile_name}</strong> • Latency: <strong>{event.latency_ms?.toFixed(1)}ms</strong>
+    <dialog
+      ref={dialogRef}
+      className="drawer-dialog"
+      aria-labelledby="drawer-event-title"
+      {...({ closedby: 'any' } as React.DialogHTMLAttributes<HTMLDialogElement>)}
+    >
+      {event && (
+        <>
+          <header className="drawer-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', minWidth: 0 }}>
+              <span className={`tag ${isPassed ? 'tag-pass' : 'tag-block'}`}>
+                {event.verdict}
+              </span>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <h2
+                    id="drawer-event-title"
+                    className="mono"
+                    style={{
+                      fontSize: '0.86rem',
+                      fontWeight: 600,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {event.id}
+                  </h2>
+                  {event.review_status === 'false_positive' && (
+                    <span className="tag tag-pass">False positive</span>
+                  )}
+                  {event.review_status === 'confirmed_threat' && (
+                    <span className="tag tag-block">Confirmed</span>
+                  )}
+                </div>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                  {formatCategory(event.primary_category)} · Risk {(event.risk_score ?? 0).toFixed(2)} ·{' '}
+                  {event.profile_name} · {event.latency_ms?.toFixed(1)} ms
+                </div>
               </div>
             </div>
-          </div>
-          <button className="btn btn-secondary btn-xs" onClick={onClose}>
-            <X size={16} />
-          </button>
-        </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => dialogRef.current?.close()}
+              aria-label="Close inspector"
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
+          </header>
 
-        {/* Drawer Body */}
-        <div className="drawer-body">
-          {/* Section 1: Normalization & Obfuscation */}
-          <div className="drawer-section">
-            <span className="drawer-section-title">
-              <Layers size={14} /> Section 1: Raw vs Normalized Prompt
-            </span>
+          <div className="drawer-body">
+            <section className="drawer-section">
+              <div className="drawer-section-heading">
+                <span>Prompt</span>
+                <span className="mono tabular" style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
+                  {rawLen} chars{promptChanged ? ` → ${normLen} normalized` : ''} · {passes} pass{passes === 1 ? '' : 'es'}
+                </span>
+              </div>
 
-            <div style={{ display: 'flex', gap: '1rem', fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-              <span>Raw: <strong className="mono">{rawLen}</strong> chars</span>
-              <span>Normalized: <strong className="mono">{normLen}</strong> chars</span>
-              <span>Passes: <strong className="mono">{passes} / 3</strong></span>
-            </div>
-
-            {/* Obfuscation Flags */}
-            {flags.length > 0 && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginTop: '0.2rem' }}>
-                {flags.map((flag) => {
-                  let badgeClass = 'badge-purple';
-                  if (flag.includes('hex')) badgeClass = 'badge-info';
-                  if (flag.includes('url')) badgeClass = 'badge-info';
-                  if (flag.includes('homoglyph')) badgeClass = 'badge-flagged';
-                  if (flag.includes('zero_width')) badgeClass = 'badge-flagged';
-                  return (
-                    <span key={flag} className={`badge ${badgeClass}`}>
-                      <Sparkles size={11} style={{ marginRight: 3 }} />
+              {flags.length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                  {flags.map((flag) => (
+                    <span key={flag} className="tag tag-warn">
                       {flag}
                     </span>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Raw vs Normalized Diff View */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
-              <div>
-                <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginBottom: 4, textTransform: 'uppercase' }}>
-                  Raw Input ({rawLen} chars)
+                  ))}
                 </div>
-                <div className="diff-box">{event.raw_prompt}</div>
-              </div>
-              <div>
-                <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginBottom: 4, textTransform: 'uppercase' }}>
-                  Normalized Output ({normLen} chars)
-                </div>
-                <div className="diff-box" style={{ borderColor: 'var(--accent-cyan-border)' }}>
-                  {event.normalized_prompt}
-                </div>
-              </div>
-            </div>
-          </div>
+              )}
 
-          {/* Section 2: Matched Blacklist Rules */}
-          <div className="drawer-section">
-            <span className="drawer-section-title">
-              <Code size={14} /> Section 2: Matched Blacklist Rules ({event.matched_signals?.length ?? 0})
-            </span>
+              {promptChanged ? (
+                <div className="diff-grid">
+                  <div>
+                    <div className="diff-label">Raw input</div>
+                    <div className="code-block">{rawPrompt}</div>
+                  </div>
+                  <div>
+                    <div className="diff-label">Normalized</div>
+                    <div className="code-block">{normalizedPrompt}</div>
+                  </div>
+                </div>
+              ) : (
+                <div className="code-block">{rawPrompt}</div>
+              )}
+            </section>
 
-            {(!event.matched_signals || event.matched_signals.length === 0) ? (
-              <div style={{ fontSize: '0.8rem', color: 'var(--text-dim)', padding: '0.5rem', background: 'var(--bg-darkest)', borderRadius: 6 }}>
-                ✓ No blacklist regex patterns matched in normalized prompt.
+            <section className="drawer-section">
+              <div className="drawer-section-heading">
+                <span>Matched Rules</span>
+                <span className="mono tabular" style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
+                  {event.matched_signals?.length ?? 0}
+                </span>
               </div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                {event.matched_signals.map((signal, idx) => (
-                  <div key={idx} className="rule-item">
-                    <div className="rule-item-header">
-                      <div>
-                        <strong className="mono" style={{ color: 'var(--accent-rose)', fontSize: '0.85rem' }}>
-                          {signal.rule_id}
-                        </strong>
-                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginLeft: 8 }}>
-                          Category: <strong>{signal.category}</strong>
+
+              {!event.matched_signals || event.matched_signals.length === 0 ? (
+                <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                  No blacklist patterns matched.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  {event.matched_signals.map((signal, idx) => (
+                    <div key={`${signal.rule_id}-${idx}`} className="signal-row">
+                      <div className="signal-row-head">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                          <strong className="mono" style={{ color: 'var(--block)', fontSize: '0.82rem' }}>
+                            {signal.rule_id}
+                          </strong>
+                          <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                            {formatCategory(signal.category)}
+                          </span>
+                        </div>
+                        <span className="mono tabular" style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                          sev {signal.severity.toFixed(2)} · wt {signal.weighted_score.toFixed(2)}
                         </span>
                       </div>
-                      <div className="mono" style={{ fontSize: '0.75rem' }}>
-                        Base: {signal.severity.toFixed(2)} | Weight: {signal.weighted_score.toFixed(2)}
+                      <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                        {signal.description}
                       </div>
+                      {signal.matched_excerpt && (
+                        <div className="matched-excerpt">{signal.matched_excerpt}</div>
+                      )}
                     </div>
-                    <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                      {signal.description}
-                    </div>
-                    {signal.matched_excerpt && (
-                      <div className="matched-snippet">
-                        Matched excerpt: <code>{signal.matched_excerpt}</code>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Section 3: Vector Similarity Breakdown */}
-          <div className="drawer-section">
-            <span className="drawer-section-title">
-              <Sliders size={14} /> Section 3: Vector Similarity Breakdown
-            </span>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
-              {/* Top Malicious Prototype */}
-              <div className="rule-item">
-                <div className="rule-item-header">
-                  <span style={{ fontSize: '0.75rem', color: 'var(--accent-rose)', fontWeight: 600 }}>
-                    Top Malicious Prototype
-                  </span>
-                  <span className="mono" style={{ fontSize: '0.8rem', color: topMalicious ? 'var(--accent-rose)' : 'var(--text-dim)' }}>
-                    {topMalicious ? (topMalicious.similarity ?? 0).toFixed(3) : '0.000'}
-                  </span>
+                  ))}
                 </div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 4 }}>
-                  {topMalicious ? (
-                    <>
-                      <div>Category: <strong>{topMalicious.category}</strong></div>
-                      <div className="mono" style={{ marginTop: 4, maxHeight: 60, overflowY: 'auto' }}>
-                        "{topMalicious.text}"
+              )}
+            </section>
+
+            <section className="drawer-section">
+              <div className="drawer-section-heading">
+                <span>Vector Matches</span>
+              </div>
+
+              {!topMalicious && !topBenign ? (
+                <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                  No vector prototypes exceeded the match threshold.
+                </div>
+              ) : (
+                <div className={topMalicious && topBenign ? 'diff-grid' : undefined} style={{ display: 'grid', gap: '0.6rem' }}>
+                  {topMalicious && (
+                    <div className="signal-row">
+                      <div className="signal-row-head">
+                        <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--block)' }}>
+                          Malicious match
+                        </span>
+                        <span className="mono tabular" style={{ fontSize: '0.78rem', color: 'var(--block)' }}>
+                          {(topMalicious.similarity ?? 0).toFixed(3)}
+                        </span>
                       </div>
-                    </>
-                  ) : (
-                    'No malicious prototypes matched.'
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                        {formatCategory(topMalicious.category)}
+                      </div>
+                      <div className="mono" style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+                        “{topMalicious.text}”
+                      </div>
+                    </div>
+                  )}
+
+                  {topBenign && (
+                    <div className="signal-row">
+                      <div className="signal-row-head">
+                        <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--pass)' }}>
+                          Benign anchor
+                        </span>
+                        <span className="mono tabular" style={{ fontSize: '0.78rem', color: 'var(--pass)' }}>
+                          {(topBenign.similarity ?? 0).toFixed(3)}
+                        </span>
+                      </div>
+                      <div className="mono" style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+                        “{topBenign.text}”
+                      </div>
+                    </div>
                   )}
                 </div>
-              </div>
+              )}
 
-              {/* Top Benign Anchor */}
-              <div className="rule-item">
-                <div className="rule-item-header">
-                  <span style={{ fontSize: '0.75rem', color: 'var(--accent-emerald)', fontWeight: 600 }}>
-                    Top Benign Anchor
-                  </span>
-                  <span className="mono" style={{ fontSize: '0.8rem', color: topBenign ? 'var(--accent-emerald)' : 'var(--text-dim)' }}>
-                    {topBenign ? (topBenign.similarity ?? 0).toFixed(3) : '0.000'}
-                  </span>
+              {benignSuppressed && (
+                <div className="alert-bar success">
+                  <span>Benign suppression active (similarity &gt; 0.85 suppressed alert).</span>
                 </div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 4 }}>
-                  {topBenign ? (
-                    <>
-                      <div>Polarity: <strong>Benign Anchor</strong></div>
-                      <div className="mono" style={{ marginTop: 4, maxHeight: 60, overflowY: 'auto' }}>
-                        "{topBenign.text}"
-                      </div>
-                    </>
-                  ) : (
-                    'No benign anchors matched.'
-                  )}
-                </div>
+              )}
+            </section>
+
+            <section className="drawer-section" style={{ borderTop: '1px solid var(--border)', paddingTop: '1.1rem' }}>
+              <div className="drawer-section-heading">
+                <span>Analyst Review</span>
               </div>
-            </div>
 
-            {/* Benign Suppression State Banner */}
-            {benignSuppressed && (
-              <div style={{ padding: '0.6rem 0.85rem', backgroundColor: 'var(--accent-emerald-bg)', border: '1px solid var(--accent-emerald-border)', borderRadius: 6, fontSize: '0.78rem', color: 'var(--accent-emerald)', display: 'flex', alignItems: 'center', gap: 6 }}>
-                <CheckCircle2 size={16} />
-                <strong>Benign Suppression Active:</strong> Cosine similarity with benign anchor (&gt;0.85) suppressed potential false-positive alert.
+              <div className="segmented" style={{ width: '100%' }}>
+                <button
+                  type="button"
+                  className={`seg-btn ${activeActionTab === 'fp' ? 'active' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setActiveActionTab('fp')}
+                >
+                  Mark False Positive
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${activeActionTab === 'threat' ? 'active' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setActiveActionTab('threat')}
+                >
+                  Confirm Threat
+                </button>
               </div>
-            )}
-          </div>
 
-          {/* Section 4: False-Flag Refinement Controls */}
-          <div className="drawer-section" style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: '1.25rem' }}>
-            <span className="drawer-section-title">
-              <CheckCircle2 size={14} /> Section 4: False-Flag Refinement & Feedback
-            </span>
-
-            {/* Action Mode Switcher */}
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
-              <button
-                className={`filter-btn ${activeActionTab === 'fp' ? 'active' : ''}`}
-                onClick={() => setActiveActionTab('fp')}
-                style={{ flex: 1, textAlign: 'center' }}
-              >
-                Mark False Positive (Refine Engine)
-              </button>
-              <button
-                className={`filter-btn ${activeActionTab === 'threat' ? 'active' : ''}`}
-                onClick={() => setActiveActionTab('threat')}
-                style={{ flex: 1, textAlign: 'center' }}
-              >
-                Confirm Threat (Fortify DB)
-              </button>
-            </div>
-
-            {activeActionTab === 'fp' ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', background: 'var(--bg-darkest)', padding: '1rem', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
-                {/* Benign Vector Checkbox */}
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.82rem', cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={addAsBenignAnchor}
-                    onChange={(e) => setAddAsBenignAnchor(e.target.checked)}
-                  />
-                  <span>Add normalized prompt as <strong>Benign Anchor Vector</strong> (suppresses future repeat alerts)</span>
-                </label>
-
-                {/* Mute Rules Checkboxes */}
-                {event.matched_signals?.length > 0 && (
-                  <div style={{ marginTop: '0.25rem' }}>
-                    <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginBottom: 4 }}>
-                      Mute triggered rules in active profile ({event.profile_name}):
-                    </div>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-                      {event.matched_signals.map((s) => (
-                        <label
-                          key={s.rule_id}
-                          style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.75rem', background: 'var(--bg-input)', padding: '0.25rem 0.5rem', borderRadius: 4, cursor: 'pointer' }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={selectedRulesToMute.includes(s.rule_id)}
-                            onChange={() => handleToggleRuleMute(s.rule_id)}
-                          />
-                          <span className="mono">{s.rule_id}</span>
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Attenuate Category Weight */}
-                <div style={{ marginTop: '0.25rem' }}>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.82rem', cursor: 'pointer' }}>
+              {activeActionTab === 'fp' ? (
+                <div className="stack-md">
+                  <label className="checkbox-row">
                     <input
                       type="checkbox"
-                      checked={attenuateCategory}
-                      onChange={(e) => setAttenuateCategory(e.target.checked)}
+                      checked={addAsBenignAnchor}
+                      onChange={(e) => setAddAsBenignAnchor(e.target.checked)}
                     />
-                    <span>
-                      Attenuate category weight for <strong>{event.primary_category}</strong> in active profile
-                    </span>
+                    <span>Add normalized prompt as a benign vector anchor</span>
                   </label>
-                  {attenuateCategory && (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 8, paddingLeft: 24 }}>
-                      <input
-                        type="range"
-                        min="0.0"
-                        max="1.5"
-                        step="0.05"
-                        className="form-range"
-                        value={attenuatedWeight}
-                        onChange={(e) => setAttenuatedWeight(parseFloat(e.target.value))}
-                        style={{ maxWidth: 200 }}
-                      />
-                      <span className="mono" style={{ fontSize: '0.8rem', color: 'var(--accent-cyan)' }}>
-                        {attenuatedWeight.toFixed(2)}x
-                      </span>
+
+                  {event.matched_signals?.length > 0 && (
+                    <div className="form-group">
+                      <span className="form-label">Mute rule in {event.profile_name}</span>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                        {event.matched_signals.map((s) => (
+                          <label
+                            key={s.rule_id}
+                            className="filter-toggle"
+                            style={{ fontSize: '0.76rem', gap: '0.35rem' }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={selectedRulesToMute.includes(s.rule_id)}
+                              onChange={() => handleToggleRuleMute(s.rule_id)}
+                            />
+                            <span className="mono">{s.rule_id}</span>
+                          </label>
+                        ))}
+                      </div>
                     </div>
                   )}
-                </div>
 
-                {/* Notes Input */}
-                <div style={{ marginTop: '0.25rem' }}>
+                  {targetProfile && event.primary_category !== 'benign' && (
+                    <div className="form-group">
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={attenuateCategory}
+                          onChange={(e) => setAttenuateCategory(e.target.checked)}
+                        />
+                        <span>
+                          Set {formatCategory(event.primary_category)} weight in {targetProfile.name}
+                        </span>
+                      </label>
+                      {attenuateCategory && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', paddingLeft: '1.4rem' }}>
+                          <input
+                            type="range"
+                            min="0.0"
+                            max="1.5"
+                            step="0.05"
+                            className="form-range"
+                            style={{ maxWidth: 180 }}
+                            value={attenuatedWeight}
+                            onChange={(e) => setAttenuatedWeight(parseFloat(e.target.value))}
+                          />
+                          <span className="mono tabular" style={{ fontSize: '0.8rem' }}>
+                            {attenuatedWeight.toFixed(2)}×
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <input
                     type="text"
-                    placeholder="Analyst reason / refinement notes (optional)..."
-                    className="form-input"
-                    style={{ width: '100%', fontSize: '0.8rem' }}
+                    placeholder="Optional review notes..."
+                    aria-label="Review notes"
+                    className="input-control"
                     value={notes}
                     onChange={(e) => setNotes(e.target.value)}
                   />
+
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn-pass"
+                      onClick={handleSubmitReview}
+                      disabled={isSubmitting}
+                    >
+                      {isSubmitting ? 'Applying...' : 'Submit False Positive'}
+                    </button>
+                  </div>
                 </div>
+              ) : (
+                <div className="stack-md">
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={addToAttackCorpus}
+                      onChange={(e) => setAddToAttackCorpus(e.target.checked)}
+                    />
+                    <span>Add prompt to attack prototype corpus</span>
+                  </label>
 
-                {/* Submit FP Refinement Button */}
-                <button
-                  className="btn btn-success"
-                  onClick={handleSubmitReview}
-                  disabled={isSubmitting}
-                  style={{ alignSelf: 'flex-start', marginTop: 4 }}
-                >
-                  <CheckCircle2 size={14} />
-                  {isSubmitting ? 'Applying Refinement...' : 'Submit False Positive & Refine Firewall'}
-                </button>
-              </div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', background: 'var(--bg-darkest)', padding: '1rem', borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.82rem', cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={addToAttackCorpus}
-                    onChange={(e) => setAddToAttackCorpus(e.target.checked)}
-                  />
-                  <span>Add prompt to <strong>Attack Corpus</strong> prototype dataset</span>
-                </label>
-
-                <div>
                   <input
                     type="text"
-                    placeholder="Analyst threat notes (optional)..."
-                    className="form-input"
-                    style={{ width: '100%', fontSize: '0.8rem' }}
+                    placeholder="Optional threat notes..."
+                    aria-label="Threat review notes"
+                    className="input-control"
                     value={notes}
                     onChange={(e) => setNotes(e.target.value)}
                   />
+
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={handleSubmitReview}
+                      disabled={isSubmitting}
+                    >
+                      {isSubmitting ? 'Confirming...' : 'Confirm Threat'}
+                    </button>
+                  </div>
                 </div>
+              )}
 
-                <button
-                  className="btn btn-danger"
-                  onClick={handleSubmitReview}
-                  disabled={isSubmitting}
-                  style={{ alignSelf: 'flex-start', marginTop: 4 }}
-                >
-                  <AlertOctagon size={14} />
-                  {isSubmitting ? 'Confirming Threat...' : 'Confirm Threat & Fortify Database'}
-                </button>
-              </div>
-            )}
-
-            {/* Notification message */}
-            {actionMessage && (
-              <div
-                style={{
-                  padding: '0.6rem 0.85rem',
-                  borderRadius: 6,
-                  fontSize: '0.8rem',
-                  marginTop: 8,
-                  backgroundColor:
-                    actionMessage.type === 'success' ? 'var(--accent-emerald-bg)' : 'var(--accent-rose-bg)',
-                  color:
-                    actionMessage.type === 'success' ? 'var(--accent-emerald)' : 'var(--accent-rose)',
-                  border: `1px solid ${
-                    actionMessage.type === 'success'
-                      ? 'var(--accent-emerald-border)'
-                      : 'var(--accent-rose-border)'
-                  }`,
-                }}
-              >
-                {actionMessage.text}
-              </div>
-            )}
+              {actionMessage && (
+                <div className={`alert-bar ${actionMessage.type}`} role="status">
+                  <span>{actionMessage.text}</span>
+                </div>
+              )}
+            </section>
           </div>
-        </div>
-      </div>
-    </div>
+        </>
+      )}
+    </dialog>
   );
 };

@@ -1,112 +1,98 @@
 import React from 'react';
-import { MetricsSummary, ThreatCategory } from '../types';
-import { Shield, Activity } from 'lucide-react';
+import { MetricsSummary } from '../types';
+import { ATTACK_CATEGORIES, CATEGORY_LABELS } from '../utils/format';
 
 interface CategoryStatsPanelProps {
   metrics: MetricsSummary | null;
 }
 
-const CATEGORY_LABELS: Record<ThreatCategory, string> = {
-  instruction_override: 'Instruction Override',
-  system_prompt_spoofing: 'System Prompt Spoofing',
-  sql_injection: 'SQL Injection',
-  xss: 'Cross-Site Scripting (XSS)',
-  log4shell: 'Log4Shell / JNDI',
-  command_injection: 'Command Injection',
-  obfuscation_evasion: 'Obfuscation & Evasion',
-  data_flood: 'Data Flood (>500/4000)',
-  benign: 'Benign Traffic',
-};
-
-const CATEGORIES_LIST: ThreatCategory[] = [
-  'instruction_override',
-  'system_prompt_spoofing',
-  'sql_injection',
-  'xss',
-  'log4shell',
-  'command_injection',
-  'obfuscation_evasion',
-  'data_flood',
-];
-
 export const CategoryStatsPanel: React.FC<CategoryStatsPanelProps> = ({ metrics }) => {
   const stats = metrics?.category_stats ?? ({} as MetricsSummary['category_stats']);
   const timeline = metrics?.timeline ?? [];
 
-  // Calculate total threats across all categories
-  const totalThreatHits = CATEGORIES_LIST.reduce((acc, cat) => acc + (stats[cat]?.count ?? 0), 0);
+  const activeCategories = ATTACK_CATEGORIES
+    .map((cat) => ({
+      cat,
+      ...(stats[cat] || { count: 0, blocked: 0, block_rate: 0 }),
+    }))
+    .filter((item) => item.count > 0)
+    .sort((a, b) => b.count - a.count);
 
-  // Maximum count for timeline column scaling
+  const maxCategoryCount = activeCategories[0]?.count ?? 1;
+  const idleCount = ATTACK_CATEGORIES.length - activeCategories.length;
+
+  const formatBucketLabel = (ts?: string) => {
+    if (!ts) return '—';
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return ts;
+    return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  };
+
   const maxTimelineCount = Math.max(
     1,
     ...timeline.map((point) => point.passed + point.blocked)
   );
 
   return (
-    <div className="stats-grid">
-      {/* 1. Category Breakdown Bars */}
-      <div className="card">
-        <div className="card-header">
-          <span className="card-title">
-            <Shield size={16} className="card-icon" /> Threat Breakdown by Category
-          </span>
-          <span className="badge badge-info">8 Attack Families</span>
+    <section className="stats-grid" aria-label="Threat distribution and traffic timeline">
+      <div className="surface surface-padded">
+        <div className="panel-header">
+          <h2 className="panel-title">Threat Categories</h2>
+          {idleCount > 0 && activeCategories.length > 0 && (
+            <span className="panel-meta">{idleCount} categories with 0 hits</span>
+          )}
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
-          {CATEGORIES_LIST.map((cat) => {
-            const catMetric = stats[cat] || { count: 0, blocked: 0, block_rate: 0 };
-            const count = catMetric.count;
-            const blocked = catMetric.blocked;
-            const share = totalThreatHits > 0 ? (count / totalThreatHits) * 100 : 0;
-            const blockRate = catMetric.block_rate || (count > 0 ? (blocked / count) * 100 : 0);
-
-            return (
-              <div key={cat} className="category-bar-row">
-                <div className="category-bar-header">
-                  <span className="category-name">{CATEGORY_LABELS[cat]}</span>
-                  <div className="category-counts">
-                    <span>{count.toLocaleString()} hits</span>
-                    <span style={{ color: 'var(--text-dim)', margin: '0 4px' }}>|</span>
-                    <span style={{ color: 'var(--accent-rose)' }}>{blocked} blocked ({blockRate.toFixed(0)}%)</span>
+        {activeCategories.length === 0 ? (
+          <div className="panel-meta" style={{ padding: '2.5rem 0', textAlign: 'center' }}>
+            No threat detections recorded across the 8 monitored categories.
+          </div>
+        ) : (
+          <div className="category-list">
+            {activeCategories.map(({ cat, count, blocked }) => {
+              const widthPct = maxCategoryCount > 0 ? (count / maxCategoryCount) * 100 : 0;
+              return (
+                <div key={cat} className="category-row">
+                  <div className="category-row-head">
+                    <span className="category-row-name">{CATEGORY_LABELS[cat]}</span>
+                    <span className="category-row-counts">
+                      {count.toLocaleString()} hits · {blocked.toLocaleString()} blocked
+                    </span>
+                  </div>
+                  <div className="meter-track" title={`${count} hits (${blocked} blocked)`}>
+                    <div
+                      className="meter-fill block"
+                      style={{ width: `${Math.max(3, widthPct)}%` }}
+                    />
                   </div>
                 </div>
-                <div className="progress-track" title={`${share.toFixed(1)}% of threat volume`}>
-                  <div
-                    className="progress-fill fill-rose"
-                    style={{ width: `${Math.max(share > 0 ? 3 : 0, share)}%` }}
-                  />
-                </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
-      {/* 2. Timeline Activity Chart */}
-      <div className="card">
-        <div className="card-header">
-          <span className="card-title">
-            <Activity size={16} className="card-icon" /> Traffic & Threat Timeline
-          </span>
-          <div style={{ display: 'flex', gap: '0.75rem', fontSize: '0.75rem' }}>
-            <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <span style={{ width: 8, height: 8, backgroundColor: 'var(--accent-emerald)', borderRadius: 2 }} />
+      <div className="surface surface-padded timeline-panel">
+        <div className="panel-header">
+          <h2 className="panel-title">Traffic Timeline</h2>
+          <div className="timeline-legend">
+            <span className="legend-item">
+              <span className="legend-swatch" style={{ backgroundColor: 'var(--pass)' }} />
               Passed
             </span>
-            <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <span style={{ width: 8, height: 8, backgroundColor: 'var(--accent-rose)', borderRadius: 2 }} />
+            <span className="legend-item">
+              <span className="legend-swatch" style={{ backgroundColor: 'var(--block)' }} />
               Blocked
             </span>
           </div>
         </div>
 
         {timeline.length === 0 ? (
-          <div style={{ height: 210, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-dim)', fontSize: '0.85rem' }}>
-            Awaiting traffic activity...
+          <div className="panel-meta" style={{ padding: '2.5rem 0', textAlign: 'center' }}>
+            Awaiting traffic buckets...
           </div>
         ) : (
-          <div>
+          <div className="timeline-body">
             <div className="timeline-container">
               {timeline.map((point, index) => {
                 const total = point.passed + point.blocked;
@@ -117,28 +103,21 @@ export const CategoryStatsPanel: React.FC<CategoryStatsPanelProps> = ({ metrics 
                   <div
                     key={index}
                     className="timeline-col"
-                    title={`${point.timestamp}: ${point.passed} passed, ${point.blocked} blocked (Total: ${total})`}
+                    title={`${formatBucketLabel(point.timestamp)}: ${point.passed} passed, ${point.blocked} blocked (${total} total)`}
                   >
-                    <div
-                      className="timeline-bar-blocked"
-                      style={{ height: `${blockedHeight}%` }}
-                    />
-                    <div
-                      className="timeline-bar-passed"
-                      style={{ height: `${passedHeight}%` }}
-                    />
+                    <div className="timeline-bar-blocked" style={{ height: `${blockedHeight}%` }} />
+                    <div className="timeline-bar-passed" style={{ height: `${passedHeight}%` }} />
                   </div>
                 );
               })}
             </div>
             <div className="timeline-labels">
-              <span>{timeline[0]?.timestamp ?? 'Start'}</span>
-              <span>Recent Activity (Time-Bucketed)</span>
-              <span>{timeline[timeline.length - 1]?.timestamp ?? 'Now'}</span>
+              <span>{formatBucketLabel(timeline[0]?.timestamp)}</span>
+              <span>{formatBucketLabel(timeline[timeline.length - 1]?.timestamp)}</span>
             </div>
           </div>
         )}
       </div>
-    </div>
+    </section>
   );
 };

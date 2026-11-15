@@ -34,7 +34,35 @@ export const api = {
     fetchJson<{ status: string; active_profile: string; vector_count: number }>('/v1/health'),
 
   // Metrics
-  getMetrics: () => fetchJson<MetricsSummary>('/api/metrics'),
+  getMetrics: async (): Promise<MetricsSummary> => {
+    const raw = await fetchJson<{
+      total_requests: number;
+      blocked_requests: number;
+      block_rate: number;
+      flagged_for_review_count: number;
+      avg_latency_ms: number;
+      p95_latency_ms: number;
+      category_stats: Record<string, { count: number; blocked: number; block_rate: number }>;
+      timeline: Array<{ timestamp: string; passed: number; blocked: number }>;
+    }>('/api/metrics');
+    const category_stats = Object.fromEntries(
+      Object.entries(raw.category_stats ?? {}).map(([cat, m]) => [
+        cat,
+        { count: m.count, blocked: m.blocked, block_rate: m.block_rate * 100 },
+      ])
+    ) as MetricsSummary['category_stats'];
+    return {
+      total_inspections: raw.total_requests,
+      passed_count: raw.total_requests - raw.blocked_requests,
+      blocked_count: raw.blocked_requests,
+      block_rate_pct: raw.block_rate * 100,
+      review_queue_count: raw.flagged_for_review_count,
+      avg_latency_ms: raw.avg_latency_ms,
+      p95_latency_ms: raw.p95_latency_ms,
+      category_stats,
+      timeline: raw.timeline ?? [],
+    };
+  },
 
   // Events
   getEvents: (params?: {
@@ -44,14 +72,28 @@ export const api = {
     category?: string;
     flagged?: boolean;
     search?: string;
+    review_status?: string;
+    start_time?: string;
+    end_time?: string;
+    rule_id?: string;
+    severity?: string;
+    sort_by?: string;
+    sort_dir?: string;
   }) => {
     const q = new URLSearchParams();
-    if (params?.limit) q.set('limit', String(params.limit));
-    if (params?.offset) q.set('offset', String(params.offset));
+    if (params?.limit !== undefined) q.set('limit', String(params.limit));
+    if (params?.offset !== undefined) q.set('offset', String(params.offset));
     if (params?.verdict) q.set('verdict', params.verdict);
     if (params?.category) q.set('category', params.category);
     if (params?.flagged !== undefined) q.set('flagged', String(params.flagged));
     if (params?.search) q.set('search', params.search);
+    if (params?.review_status) q.set('review_status', params.review_status);
+    if (params?.start_time) q.set('start_time', params.start_time);
+    if (params?.end_time) q.set('end_time', params.end_time);
+    if (params?.rule_id) q.set('rule_id', params.rule_id);
+    if (params?.severity) q.set('severity', params.severity);
+    if (params?.sort_by) q.set('sort_by', params.sort_by);
+    if (params?.sort_dir) q.set('sort_dir', params.sort_dir);
     return fetchJson<{ events: SecurityEvent[]; total: number }>(`/api/events?${q.toString()}`);
   },
 

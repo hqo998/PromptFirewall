@@ -1331,10 +1331,17 @@ def test_f24_boundary_metrics_endpoint_numeric_ranges(live_client: FirewallClien
 
 @pytest.mark.tier2
 def test_f24_corner_category_stats_covers_all_threat_categories(live_client: FirewallClient) -> None:
-    """F24: Corner - GET /api/metrics contains category_stats dictionary for dashboard chart."""
+    """F24: Corner - GET /api/metrics contains category_stats with count/blocked/block_rate and timeline."""
     metrics = live_client.get_metrics()
     category_stats = metrics.get("category_stats", {})
     assert isinstance(category_stats, dict)
+    for cat_metric in category_stats.values():
+        assert isinstance(cat_metric, dict)
+        assert cat_metric.get("count", -1) >= 0
+        assert cat_metric.get("blocked", -1) >= 0
+        assert 0.0 <= cat_metric.get("block_rate", -1.0) <= 1.0
+    timeline = metrics.get("timeline")
+    assert isinstance(timeline, list)
 
 
 @pytest.mark.tier2

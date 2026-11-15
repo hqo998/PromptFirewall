@@ -1,0 +1,214 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-15T15:59:30+11:00",
+  "title": "Design System: Baffle",
+  "extensions": {
+    "colorMeta": {
+      "signal-cobalt": {
+        "role": "primary",
+        "displayName": "Signal Cobalt",
+        "canonical": "#3b82f6",
+        "tonalRamp": ["#0f172a", "#172554", "#1e3a8a", "#1d4ed8", "#3b82f6", "#60a5fa", "#93c5fd", "#dbeafe"]
+      },
+      "signal-cobalt-text": {
+        "role": "primary",
+        "displayName": "Cobalt Ice",
+        "canonical": "#93c5fd",
+        "tonalRamp": ["#0f172a", "#172554", "#1e3a8a", "#2563eb", "#3b82f6", "#60a5fa", "#93c5fd", "#eff6ff"]
+      },
+      "obsidian-canvas": {
+        "role": "neutral",
+        "displayName": "Obsidian Canvas",
+        "canonical": "#0b0e14",
+        "tonalRamp": ["#06080c", "#0b0e14", "#111620", "#161c28", "#202836", "#313d52", "#667389", "#eef2f7"]
+      },
+      "slate-surface": {
+        "role": "neutral",
+        "displayName": "Slate Surface",
+        "canonical": "#111620",
+        "tonalRamp": ["#0b0e14", "#111620", "#161c28", "#1b2232", "#202836", "#313d52", "#667389", "#eef2f7"]
+      },
+      "slate-elevated": {
+        "role": "neutral",
+        "displayName": "Slate Elevated",
+        "canonical": "#161c28",
+        "tonalRamp": ["#0b0e14", "#111620", "#161c28", "#1b2232", "#263042", "#3b4963", "#7c8ba3", "#eef2f7"]
+      },
+      "hairline-border": {
+        "role": "neutral",
+        "displayName": "Hairline Border",
+        "canonical": "#202836",
+        "tonalRamp": ["#0b0e14", "#141a24", "#202836", "#313d52", "#475569", "#64748b", "#94a3b8", "#e2e8f0"]
+      },
+      "frost-ink": {
+        "role": "neutral",
+        "displayName": "Frost Ink",
+        "canonical": "#eef2f7",
+        "tonalRamp": ["#0b0e14", "#1e293b", "#334155", "#64748b", "#94a3b8", "#cbd5e1", "#e2e8f0", "#eef2f7"]
+      },
+      "emerald-pass": {
+        "role": "semantic",
+        "displayName": "Emerald Pass",
+        "canonical": "#34d399",
+        "tonalRamp": ["#022c22", "#064e3b", "#047857", "#10b981", "#34d399", "#6ee7b7", "#a7f3d0", "#ecfdf5"]
+      },
+      "amber-warn": {
+        "role": "semantic",
+        "displayName": "Amber Warn",
+        "canonical": "#fbbf24",
+        "tonalRamp": ["#451a03", "#78350f", "#b45309", "#d97706", "#f59e0b", "#fbbf24", "#fde68a", "#fffbeb"]
+      },
+      "rose-block": {
+        "role": "semantic",
+        "displayName": "Rose Block",
+        "canonical": "#fb7185",
+        "tonalRamp": ["#4c0519", "#881337", "#be123c", "#e11d48", "#f43f5e", "#fb7185", "#fda4af", "#fff1f2"]
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "KPI Metric",
+        "purpose": "Top-level numerical readouts in the 4-column KPI strip using tabular numerals."
+      },
+      "title": {
+        "displayName": "Panel Title",
+        "purpose": "Brand wordmark and section panel headings."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Standard interface text, descriptions, and dense table rows."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "KPI labels, table column headers, form labels, and compact controls."
+      },
+      "mono": {
+        "displayName": "Mono Data",
+        "purpose": "Prompt previews, timestamps, risk scores, rule IDs, and code blocks."
+      }
+    },
+    "shadows": [
+      {
+        "name": "drawer-overlay",
+        "value": "-12px 0 32px rgba(0, 0, 0, 0.55)",
+        "purpose": "Separates the top-layer modal slide-over inspector drawer from the dimmed backdrop."
+      }
+    ],
+    "motion": [
+      {
+        "name": "control-transition",
+        "value": "0.15s ease",
+        "purpose": "Subtle color and border feedback on hover, tab selection, and buttons."
+      },
+      {
+        "name": "drawer-enter",
+        "value": "0.18s cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Crisp slide-in entrance for the Event Inspector dialog (disabled under reduced motion)."
+      }
+    ],
+    "breakpoints": [
+      { "name": "tablet", "value": "1024px" },
+      { "name": "mobile", "value": "720px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Primary inspection and save action.",
+      "html": "<button type=\"button\" class=\"ds-btn-primary\">Inspect</button>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; gap: 0.38rem; padding: 0.42rem 0.8rem; font-size: 0.82rem; font-weight: 500; border-radius: var(--radius-md, 6px); border: 1px solid transparent; background: var(--accent, #3b82f6); color: #ffffff; cursor: pointer; transition: background-color 0.15s ease; } .ds-btn-primary:hover { background: #2563eb; } .ds-btn-primary:focus-visible { outline: 2px solid var(--accent-text, #93c5fd); outline-offset: 2px; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Neutral utility and pagination control.",
+      "html": "<button type=\"button\" class=\"ds-btn-secondary\">Clone Selected</button>",
+      "css": ".ds-btn-secondary { display: inline-flex; align-items: center; justify-content: center; gap: 0.38rem; padding: 0.42rem 0.8rem; font-size: 0.82rem; font-weight: 500; border-radius: var(--radius-md, 6px); border: 1px solid var(--border, #202836); background: var(--bg-elevated, #161c28); color: var(--text-primary, #eef2f7); cursor: pointer; transition: background-color 0.15s ease, border-color 0.15s ease; } .ds-btn-secondary:hover { background: var(--bg-hover, #1b2232); border-color: var(--border-strong, #313d52); } .ds-btn-secondary:focus-visible { outline: 2px solid var(--accent-text, #93c5fd); outline-offset: 2px; }"
+    },
+    {
+      "name": "Search Input",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "Recessed single-line text and search input.",
+      "html": "<input type=\"search\" class=\"ds-input\" placeholder=\"Search prompt, rule, ID...\" />",
+      "css": ".ds-input { width: 220px; padding: 0.38rem 0.65rem; background: var(--bg-input, #0d1119); border: 1px solid var(--border, #202836); border-radius: var(--radius-md, 6px); color: var(--text-primary, #eef2f7); font-size: 0.82rem; transition: border-color 0.15s ease; } .ds-input::placeholder { color: var(--text-muted, #667389); } .ds-input:focus { outline: none; border-color: var(--accent, #3b82f6); }"
+    },
+    {
+      "name": "Top Navigation Bar",
+      "kind": "nav",
+      "description": "Sticky console header with bottom-bordered active tab and pending queue badge.",
+      "html": "<nav class=\"ds-nav\"><button type=\"button\" class=\"ds-tab active\">Dashboard</button><button type=\"button\" class=\"ds-tab\">Review Queue <span class=\"ds-tab-count\">12</span></button><button type=\"button\" class=\"ds-tab\">Playground</button></nav>",
+      "css": ".ds-nav { display: flex; align-items: center; gap: 0.25rem; height: 52px; padding: 0 1rem; background: var(--bg-canvas, #0b0e14); border-bottom: 1px solid var(--border, #202836); } .ds-tab { display: inline-flex; align-items: center; gap: 0.4rem; height: 100%; padding: 0 0.75rem; background: transparent; border: none; border-bottom: 2px solid transparent; color: var(--text-secondary, #98a4b8); font-size: 0.85rem; font-weight: 500; cursor: pointer; transition: color 0.15s ease, border-color 0.15s ease; } .ds-tab:hover { color: var(--text-primary, #eef2f7); } .ds-tab.active { color: var(--text-primary, #eef2f7); border-bottom-color: var(--accent, #3b82f6); } .ds-tab:focus-visible { outline: 2px solid var(--accent-text, #93c5fd); outline-offset: -2px; } .ds-tab-count { font-family: var(--font-mono, monospace); font-size: 0.72rem; padding: 0.05rem 0.35rem; border-radius: 4px; background: var(--warn-bg, rgba(251, 191, 36, 0.1)); color: var(--warn, #fbbf24); }"
+    },
+    {
+      "name": "Segmented Verdict Control",
+      "kind": "chip",
+      "description": "Recessed segmented filter group for binary or ternary filtering.",
+      "html": "<div class=\"ds-segmented\"><button type=\"button\" class=\"ds-seg active\">All</button><button type=\"button\" class=\"ds-seg\">Passed</button><button type=\"button\" class=\"ds-seg\">Blocked</button></div>",
+      "css": ".ds-segmented { display: inline-flex; background: var(--bg-input, #0d1119); border: 1px solid var(--border, #202836); border-radius: var(--radius-md, 6px); padding: 2px; gap: 2px; } .ds-seg { padding: 0.3rem 0.65rem; font-size: 0.78rem; font-weight: 500; background: transparent; border: none; border-radius: 4px; color: var(--text-secondary, #98a4b8); cursor: pointer; transition: background-color 0.15s ease, color 0.15s ease; } .ds-seg:hover { color: var(--text-primary, #eef2f7); } .ds-seg.active { background: var(--bg-elevated, #161c28); color: var(--text-primary, #eef2f7); }"
+    },
+    {
+      "name": "Verdict Tags",
+      "kind": "chip",
+      "refersTo": "tag-pass",
+      "description": "Compact monospace semantic tags for inspection verdicts and review state.",
+      "html": "<div style=\"display:flex;gap:6px;\"><span class=\"ds-tag ds-tag-pass\">PASSED</span><span class=\"ds-tag ds-tag-warn\">Needs review</span><span class=\"ds-tag ds-tag-block\">BLOCKED</span></div>",
+      "css": ".ds-tag { display: inline-flex; align-items: center; padding: 0.12rem 0.45rem; font-family: var(--font-mono, monospace); font-size: 0.72rem; font-weight: 500; border-radius: var(--radius-sm, 4px); } .ds-tag-pass { background: var(--pass-bg, rgba(52, 211, 153, 0.1)); color: var(--pass, #34d399); } .ds-tag-warn { background: var(--warn-bg, rgba(251, 191, 36, 0.1)); color: var(--warn, #fbbf24); } .ds-tag-block { background: var(--block-bg, rgba(251, 113, 133, 0.1)); color: var(--block, #fb7185); }"
+    },
+    {
+      "name": "Hairline KPI Strip",
+      "kind": "card",
+      "refersTo": "surface-panel",
+      "description": "Unified 4-column metric strip separated internally by 1px borders.",
+      "html": "<div class=\"ds-kpi-strip\"><div class=\"ds-kpi-cell\"><span class=\"ds-kpi-label\">Inspections</span><span class=\"ds-kpi-val\">303</span><span class=\"ds-kpi-sub\">167 passed · 136 blocked</span></div><div class=\"ds-kpi-cell\"><span class=\"ds-kpi-label\">Block Rate</span><span class=\"ds-kpi-val\" style=\"color:var(--block,#fb7185)\">44.9%</span><span class=\"ds-kpi-sub\">Share of traffic rejected</span></div></div>",
+      "css": ".ds-kpi-strip { display: grid; grid-template-columns: repeat(2, 1fr); background: var(--bg-surface, #111620); border: 1px solid var(--border, #202836); border-radius: var(--radius-lg, 8px); overflow: hidden; } .ds-kpi-cell { padding: 1rem 1.25rem; display: flex; flex-direction: column; gap: 0.3rem; border-right: 1px solid var(--border, #202836); } .ds-kpi-cell:last-child { border-right: none; } .ds-kpi-label { font-size: 0.75rem; font-weight: 500; color: var(--text-secondary, #98a4b8); } .ds-kpi-val { font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums; font-size: 1.5rem; font-weight: 600; color: var(--text-primary, #eef2f7); line-height: 1.15; } .ds-kpi-sub { font-size: 0.78rem; color: var(--text-muted, #667389); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Control Tower",
+    "overview": "Baffle is built for calm situational awareness during sustained engineering and security operations. The interface stays quiet across neutral dark surfaces so that verdicts, risk spikes, and flagged prompts register immediately without competing with decorative chrome.\n\nVisual hierarchy relies on crisp 1px hairline divisions, tabular numeric alignment, and a single interactive accent rather than glowing shadows, gradient fills, or multi-hue badge clutter. Every surface is flat by default and disappears into the inspection task.",
+    "keyCharacteristics": [
+      "Neutral obsidian-slate surfaces (#0b0e14 to #161c28) bounded by quiet 1px hairlines (#202836)",
+      "Signal Cobalt (#3b82f6) reserved strictly for primary actions, active navigation, and focus states",
+      "Semantic pass, warn, and block hues (#34d399, #fbbf24, #fb7185) applied only to traffic verdicts, risk thresholds, and triage outcomes",
+      "Dense, scannable tabular telemetry paired with progressive disclosure in a native modal slide-over drawer"
+    ],
+    "rules": [
+      {
+        "name": "The Quiet Chrome Rule",
+        "body": "Never use semantic traffic colors (pass, warn, block) or glowing box-shadows as decoration on neutral navigation, headings, or healthy baseline labels.",
+        "section": "colors"
+      },
+      {
+        "name": "The Single Accent Rule",
+        "body": "Reserve Signal Cobalt (#3b82f6) for interactive controls, active view indicators, and keyboard focus; never stack indigo, cyan, and purple accents together.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Numerals Rule",
+        "body": "Every numerical column, KPI value, character count, and slider multiplier must render with font-variant-numeric: tabular-nums so live SSE updates never shift adjacent columns.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat-By-Default Rule",
+        "body": "Surfaces and controls carry zero resting shadows and zero backdrop-filter blur; only the top-layer inspector drawer casts a directional shadow.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do separate grouped metrics or pipeline stages with internal 1px solid hairlines (#202836) inside one container instead of wrapping every metric in a separate shadowed card.",
+      "Do apply tabular-nums to all numeric KPIs, timestamps, risk scores, character counts, and multipliers.",
+      "Do use native <dialog> for modal drawers and semantic <th scope=\"col\" aria-sort><button> for sortable columns.",
+      "Do hide zero-hit categories and empty vector cards by default so only active signals occupy operator attention."
+    ],
+    "donts": [
+      "Don't add thick border-left / border-right side-tab accent stripes (> 1px) to cards, alerts, or code snippets.",
+      "Don't use gradient fills, neon box-shadow halos, or backdrop-filter blur on buttons, status dots, or overlays.",
+      "Don't stack redundant status badges (Real-time, Nominal, Fast, SOC Console) or numbered Section 1/2/3 scaffolding onto headings.",
+      "Don't block operator workflows with window.alert() / window.confirm() dialogs or unnecessary modals when an inline toggle or confirmation suffices."
+    ]
+  }
+}
