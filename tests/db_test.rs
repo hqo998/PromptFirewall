@@ -1,6 +1,6 @@
 use ai_firewall::db::Database;
 use ai_firewall::models::{
-    EventFilter, MatchedSignal, RiskProfile, SecurityEvent, ThreatCategory, VectorEntry,
+    DlpMode, EventFilter, MatchedSignal, RiskProfile, SecurityEvent, ThreatCategory, VectorEntry,
     VectorMatch, Verdict,
 };
 
@@ -420,4 +420,57 @@ fn test_vector_entries_crud() {
 
     let re_fetch = db.get_vector_entry("vec-001").expect("get");
     assert!(re_fetch.is_none());
+}
+
+#[test]
+fn test_phase4_presets_and_legacy_dlp_migration() {
+    let db = create_temp_db();
+
+    let default_prof = db.get_profile("default").unwrap().unwrap();
+    assert_eq!(default_prof.dlp_mode, DlpMode::Off);
+    assert!(!default_prof.is_guards_off());
+
+    let coding_prof = db.get_profile("coding_assistant").unwrap().unwrap();
+    assert_eq!(coding_prof.dlp_mode, DlpMode::Off);
+
+    let strict_prof = db.get_profile("strict_enterprise").unwrap().unwrap();
+    assert_eq!(strict_prof.dlp_mode, DlpMode::Redact);
+
+    let guards_off = db.get_profile("guards_off").unwrap().unwrap();
+    assert_eq!(guards_off.id, "profile-guards-off");
+    assert!(guards_off.is_builtin);
+    assert!(guards_off.is_guards_off());
+    assert_eq!(guards_off.dlp_mode, DlpMode::Flag);
+
+    // Verify idempotent ALTER TABLE migration on legacy SQLite schema missing dlp_mode
+    let legacy_path = std::env::temp_dir().join(format!("legacy_fw_{}.db", uuid::Uuid::new_v4()));
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).expect("open legacy sqlite");
+        conn.execute_batch(
+            "CREATE TABLE profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                is_active INTEGER NOT NULL DEFAULT 0,
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                soft_char_limit INTEGER NOT NULL DEFAULT 500,
+                hard_char_limit INTEGER NOT NULL DEFAULT 4000,
+                block_threshold REAL NOT NULL DEFAULT 0.70,
+                vector_block_threshold REAL NOT NULL DEFAULT 0.65,
+                vector_flag_threshold REAL NOT NULL DEFAULT 0.50,
+                benign_suppression_threshold REAL NOT NULL DEFAULT 0.72,
+                category_weights TEXT NOT NULL,
+                muted_rule_ids TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .expect("create legacy profiles table");
+    }
+
+    let migrated_db = Database::new(legacy_path.to_str().unwrap()).expect("migrate legacy db");
+    let migrated_strict = migrated_db.get_profile("strict_enterprise").unwrap().unwrap();
+    assert_eq!(migrated_strict.dlp_mode, DlpMode::Redact);
+    assert!(migrated_db.get_profile("guards_off").unwrap().is_some());
+    let _ = std::fs::remove_file(&legacy_path);
 }

@@ -2,7 +2,9 @@ use ai_firewall::api::{create_router, AppState};
 use ai_firewall::config::Config;
 use ai_firewall::db::Database;
 use ai_firewall::engine::blacklist::BlacklistEngine;
+use ai_firewall::engine::classifier::{OnnxPromptClassifier, PromptClassifier};
 use ai_firewall::engine::pipeline::InspectionPipeline;
+use ai_firewall::engine::session::SessionTracker;
 use ai_firewall::engine::vector_store::VectorStore;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,13 +18,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let config = Config::from_env();
-    tracing::info!("Loaded firewall configuration: host={}, port={}, SLA timeout={}ms", config.host, config.port, config.inspect_timeout_ms);
+    let env_config = Config::from_env();
+    tracing::info!(
+        "Loaded boot environment configuration: host={}, port={}, SLA timeout={}ms",
+        env_config.host,
+        env_config.port,
+        env_config.inspect_timeout_ms
+    );
 
     // 1. Initialize SQLite Database (WAL mode)
-    let db = Database::new(&config.database_path)
-        .map_err(|e| format!("Database initialization failed at '{}': {}", config.database_path, e))?;
-    tracing::info!("Database initialized successfully at '{}'", config.database_path);
+    let db = Database::new(&env_config.database_path).map_err(|e| {
+        format!(
+            "Database initialization failed at '{}': {}",
+            env_config.database_path, e
+        )
+    })?;
+    tracing::info!(
+        "Database initialized successfully at '{}'",
+        env_config.database_path
+    );
+
+    let mut config = env_config.clone();
+    match db.get_settings_map() {
+        Ok(overrides) if !overrides.is_empty() => {
+            config.apply_overrides(&overrides);
+            tracing::info!(
+                "Applied {} persisted runtime setting override(s) from database",
+                overrides.len()
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!("Failed reading runtime settings overrides from database: {}", e);
+        }
+    }
 
     // 2. Initialize Vector Store & FastEmbed ONNX Model (Pre-warmed at boot)
     let cache_dir = if !config.fastembed_cache_dir.is_empty() {
@@ -32,10 +61,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let vector_store = Arc::new(
-        VectorStore::new(cache_dir)
+        VectorStore::new_with_pool(cache_dir, config.embedding_pool_size)
             .map_err(|e| format!("VectorStore initialization failed: {}", e))?,
     );
-    tracing::info!("VectorStore initialized with AllMiniLML6V2 ONNX model pre-warmed");
+    tracing::info!(
+        "VectorStore initialized with AllMiniLML6V2 ONNX pool_size={} pre-warmed",
+        vector_store.pool_size()
+    );
 
     // 3. Load Seed Attack Corpus from JSONL
     if Path::new(&config.corpus_path).is_file() {
@@ -71,24 +103,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 6. Real-time SSE Broadcast Channel
     let (sse_tx, _) = tokio::sync::broadcast::channel(1000);
 
-    // 7. Initialize Real-Time Inspection Pipeline
-    let pipeline = Arc::new(InspectionPipeline::new(
+    // 7. Initialize Real-Time Inspection Pipeline (and optional Stage 3 sequence classifier + Session Tracker)
+    let session_tracker = config
+        .enable_session_tracking
+        .then(|| Arc::new(SessionTracker::new(config.session_window_secs, 4096)));
+
+    let mut pipeline = InspectionPipeline::new(
         db.clone(),
         blacklist.clone(),
         vector_store.clone(),
         sse_tx.clone(),
         config.inspect_timeout_ms,
-    ));
+    )
+    .with_session_tracker(session_tracker);
+
+    if config.enable_classifier {
+        let clf_cache = (!config.classifier_cache_dir.is_empty())
+            .then(|| PathBuf::from(&config.classifier_cache_dir));
+        let clf_local = config.classifier_model_path.as_deref().map(Path::new);
+        match OnnxPromptClassifier::from_hf_or_dir(
+            &config.classifier_model_id,
+            clf_local,
+            clf_cache.as_deref(),
+        ) {
+            Ok(clf) => {
+                let clf_arc: Arc<dyn PromptClassifier> = Arc::new(clf);
+                tracing::info!(
+                    "Stage 3 ONNX PromptClassifier '{}' initialized and pre-warmed (threshold={:.2}, uncertainty_min={:.2})",
+                    config.classifier_model_id,
+                    config.classifier_threshold,
+                    config.classifier_uncertainty_min
+                );
+                pipeline = pipeline.with_classifier(
+                    clf_arc,
+                    config.classifier_threshold,
+                    config.classifier_uncertainty_min,
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Stage 3 ONNX PromptClassifier '{}' disabled due to initialization error: {}",
+                    config.classifier_model_id,
+                    e
+                );
+            }
+        }
+    }
+
+    let pipeline = Arc::new(pipeline);
+    pipeline.update_runtime_config(&config);
 
     // 8. Assemble Application State and Axum Router
-    let state = AppState {
-        db,
-        vector_store,
-        blacklist,
-        pipeline,
-        sse_tx,
-        config: config.clone(),
-    };
+    let state = AppState::new(db, vector_store, blacklist, pipeline, sse_tx, env_config)
+        .with_effective_config(config.clone());
 
     let router = create_router(state);
 

@@ -1,4 +1,4 @@
-import { SecurityEvent, ThreatCategory } from '../types';
+import { SecurityEvent, ThreatCategory, Verdict } from '../types';
 
 export const ATTACK_CATEGORIES: ThreatCategory[] = [
   'instruction_override',
@@ -9,6 +9,10 @@ export const ATTACK_CATEGORIES: ThreatCategory[] = [
   'command_injection',
   'obfuscation_evasion',
   'data_flood',
+  'mcp_tool_abuse',
+  'memory_poisoning',
+  'data_exfiltration',
+  'pii_secrets',
 ];
 
 export const ALL_CATEGORIES: ThreatCategory[] = [...ATTACK_CATEGORIES, 'benign'];
@@ -22,8 +26,18 @@ export const CATEGORY_LABELS: Record<ThreatCategory, string> = {
   command_injection: 'Command Injection',
   obfuscation_evasion: 'Obfuscation & Evasion',
   data_flood: 'Data Flood',
+  mcp_tool_abuse: 'MCP / Tool Abuse',
+  memory_poisoning: 'Memory Poisoning',
+  data_exfiltration: 'Data Exfiltration',
+  pii_secrets: 'PII & Secrets (DLP)',
   benign: 'Benign',
 };
+
+export function verdictTagClass(verdict: Verdict | string): string {
+  if (verdict === 'PASSED') return 'tag-pass';
+  if (verdict === 'REDACTED') return 'tag-warn';
+  return 'tag-block';
+}
 
 export function formatCategory(cat: ThreatCategory | string): string {
   return CATEGORY_LABELS[cat as ThreatCategory] ?? cat.replace(/_/g, ' ');

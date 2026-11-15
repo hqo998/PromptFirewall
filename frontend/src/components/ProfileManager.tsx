@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { RiskProfile, ThreatCategory } from '../types';
+import { DlpMode, RiskProfile, ThreatCategory } from '../types';
 import { api } from '../api/client';
 import { ATTACK_CATEGORIES, CATEGORY_LABELS } from '../utils/format';
+import { ConfirmBar } from './ConfirmBar';
 import { Copy, Plus, RotateCcw, Save, Trash2, X } from 'lucide-react';
 
 interface ProfileManagerProps {
@@ -20,6 +21,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [confirmingDelete, setConfirmingDelete] = useState<boolean>(false);
+  const [confirmingAction, setConfirmingAction] = useState<null | 'save' | 'clone'>(null);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const fetchProfiles = async () => {
@@ -47,6 +49,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
     setSelectedProfile(p);
     setEditedProfile(JSON.parse(JSON.stringify(p)));
     setConfirmingDelete(false);
+    setConfirmingAction(null);
     setMessage(null);
   };
 
@@ -58,11 +61,13 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   const handleReset = () => {
     if (!selectedProfile) return;
     setEditedProfile(JSON.parse(JSON.stringify(selectedProfile)));
+    setConfirmingAction(null);
     setMessage(null);
   };
 
   const handleWeightChange = (cat: ThreatCategory, val: number) => {
     if (!editedProfile) return;
+    setConfirmingAction(null);
     setEditedProfile({
       ...editedProfile,
       category_weights: {
@@ -74,9 +79,19 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
 
   const handleFieldChange = (field: keyof RiskProfile, val: number) => {
     if (!editedProfile) return;
+    setConfirmingAction(null);
     setEditedProfile({
       ...editedProfile,
       [field]: val,
+    });
+  };
+
+  const handleDlpModeChange = (mode: DlpMode) => {
+    if (!editedProfile) return;
+    setConfirmingAction(null);
+    setEditedProfile({
+      ...editedProfile,
+      dlp_mode: mode,
     });
   };
 
@@ -84,6 +99,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
     if (!editedProfile || !newRuleInput.trim()) return;
     const rule = newRuleInput.trim().toUpperCase();
     if (!editedProfile.muted_rule_ids.includes(rule)) {
+      setConfirmingAction(null);
       setEditedProfile({
         ...editedProfile,
         muted_rule_ids: [...editedProfile.muted_rule_ids, rule],
@@ -94,6 +110,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
 
   const handleRemoveMutedRule = (rule: string) => {
     if (!editedProfile) return;
+    setConfirmingAction(null);
     setEditedProfile({
       ...editedProfile,
       muted_rule_ids: editedProfile.muted_rule_ids.filter((r) => r !== rule),
@@ -114,6 +131,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
 
   const handleSave = async () => {
     if (!editedProfile) return;
+    setConfirmingAction(null);
     setIsSaving(true);
     setMessage(null);
     try {
@@ -129,6 +147,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
 
   const handleClone = async () => {
     if (!editedProfile) return;
+    setConfirmingAction(null);
     const cloneName = `${editedProfile.name} (Copy)`;
     try {
       const cloned = await api.createProfile({
@@ -145,6 +164,12 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
       setMessage({ type: 'error', text: `Failed to clone profile: ${String(err)}` });
     }
   };
+
+  const addedMutedRules = useMemo(() => {
+    if (!selectedProfile || !editedProfile) return [];
+    const existing = new Set(selectedProfile.muted_rule_ids || []);
+    return (editedProfile.muted_rule_ids || []).filter((r) => !existing.has(r));
+  }, [selectedProfile, editedProfile]);
 
   const handleDelete = async () => {
     if (!editedProfile || editedProfile.is_builtin) return;
@@ -168,7 +193,12 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
               Risk Profiles {isLoading && <span className="panel-meta">(loading...)</span>}
             </h2>
           </div>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={handleClone}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => setConfirmingAction('clone')}
+            disabled={!editedProfile}
+          >
             <Copy size={13} aria-hidden="true" /> Clone Selected
           </button>
         </div>
@@ -192,6 +222,18 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
             );
           })}
         </div>
+
+        {confirmingAction === 'clone' && editedProfile && (
+          <div style={{ marginTop: '0.75rem' }}>
+            <ConfirmBar
+              prompt={`Create new database profile "${editedProfile.name} (Copy)" cloned from ${editedProfile.name}?`}
+              confirmLabel="Confirm Clone"
+              confirmVariant="primary"
+              onConfirm={handleClone}
+              onCancel={() => setConfirmingAction(null)}
+            />
+          </div>
+        )}
       </section>
 
       {message && (
@@ -250,6 +292,32 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
             <section className="surface surface-padded stack-md" aria-label="Thresholds and character limits">
               <h3 className="panel-title">Thresholds &amp; Limits</h3>
 
+              {editedProfile.name === 'guards_off' && (
+                <div className="alert-bar" style={{ borderColor: 'var(--warn)', backgroundColor: 'rgba(245, 158, 11, 0.08)' }} role="status">
+                  <span>
+                    <strong>Audit / Testing Preset:</strong> <code>guards_off</code> disables blocking and redaction across all detectors while flagging detections for review.
+                  </span>
+                </div>
+              )}
+
+              <div className="form-group">
+                <label className="form-label" htmlFor="dlp-mode-select">
+                  <span>DLP Posture (PII &amp; Secrets)</span>
+                  <span className="panel-meta">Applies to inputs &amp; assistant outputs</span>
+                </label>
+                <select
+                  id="dlp-mode-select"
+                  className="select-control"
+                  value={editedProfile.dlp_mode ?? 'off'}
+                  onChange={(e) => handleDlpModeChange(e.target.value as DlpMode)}
+                >
+                  <option value="off">Off — Ignore PII &amp; secrets</option>
+                  <option value="flag">Flag — Pass &amp; flag for review (audit only)</option>
+                  <option value="redact">Redact — Replace secrets with typed placeholders</option>
+                  <option value="block">Block — Reject any request/output with secrets</option>
+                </select>
+              </div>
+
               <div className="form-grid-2">
                 <div className="form-group">
                   <label className="form-label" htmlFor="soft-limit">
@@ -288,8 +356,8 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                   id="block-thresh"
                   type="range"
                   min="0.1"
-                  max="1.0"
-                  step="0.02"
+                  max="1.01"
+                  step="0.01"
                   className="form-range"
                   value={editedProfile.block_threshold}
                   onChange={(e) => handleFieldChange('block_threshold', parseFloat(e.target.value))}
@@ -373,6 +441,21 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
               </div>
             </section>
 
+            {confirmingAction === 'save' && (
+              <ConfirmBar
+                prompt={
+                  addedMutedRules.length > 0
+                    ? `Save changes to "${editedProfile.name}" and mute ${addedMutedRules.join(', ')}?`
+                    : `Save modified settings for "${editedProfile.name}" to database?`
+                }
+                confirmLabel="Confirm Save"
+                confirmVariant="primary"
+                busy={isSaving}
+                onConfirm={handleSave}
+                onCancel={() => setConfirmingAction(null)}
+              />
+            )}
+
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                 {!editedProfile.is_active && (
@@ -380,7 +463,12 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                     Activate Profile
                   </button>
                 )}
-                <button type="button" className="btn btn-primary" onClick={handleSave} disabled={!isDirty || isSaving}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setConfirmingAction('save')}
+                  disabled={!isDirty || isSaving || confirmingAction === 'save'}
+                >
                   <Save size={14} aria-hidden="true" /> {isSaving ? 'Saving...' : 'Save Changes'}
                 </button>
                 {isDirty && (

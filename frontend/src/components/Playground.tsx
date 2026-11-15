@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { InspectResponse, RiskProfile } from '../types';
+import { DlpMode, InspectResponse, OutputInspectResponse, RiskProfile } from '../types';
 import { api } from '../api/client';
-import { formatCategory } from '../utils/format';
+import { formatCategory, verdictTagClass } from '../utils/format';
+import { ConfirmBar } from './ConfirmBar';
 import { Play } from 'lucide-react';
 
 interface PlaygroundProps {
@@ -51,14 +52,26 @@ export function CodeDisplay({ code, language }: { code: string; language: string
 ];
 
 export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profiles }) => {
+  const [guardMode, setGuardMode] = useState<'input' | 'output'>('input');
   const [prompt, setPrompt] = useState<string>(PRESETS[0].prompt);
+  const [systemPromptInput, setSystemPromptInput] = useState<string>('');
+  const [canaryInput, setCanaryInput] = useState<string>('');
+  const [dlpOverride, setDlpOverride] = useState<'inherit' | DlpMode>('inherit');
   const [selectedProfile, setSelectedProfile] = useState<string>(activeProfileId || 'default');
   const [hasChosenProfile, setHasChosenProfile] = useState<boolean>(false);
   const [isInspecting, setIsInspecting] = useState<boolean>(false);
   const [isRefining, setIsRefining] = useState<boolean>(false);
+  const [pendingConfirm, setPendingConfirm] = useState<
+    null | { kind: 'benign' | 'malicious' } | { kind: 'mute'; ruleIds: string[] }
+  >(null);
   const [refineMessage, setRefineMessage] = useState<string | null>(null);
   const [result, setResult] = useState<InspectResponse | null>(null);
+  const [outputResult, setOutputResult] = useState<OutputInspectResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPendingConfirm(null);
+  }, [prompt, selectedProfile, guardMode, dlpOverride]);
 
   useEffect(() => {
     if (!hasChosenProfile && activeProfileId) {
@@ -78,9 +91,32 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
     setIsInspecting(true);
     setError(null);
     setRefineMessage(null);
+    setPendingConfirm(null);
+    const dlpParam = dlpOverride === 'inherit' ? undefined : dlpOverride;
     try {
-      const res = await api.inspect({ prompt, profile: selectedProfile });
-      setResult(res);
+      if (guardMode === 'output') {
+        const canaries = canaryInput
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const res = await api.inspectOutput({
+          text: prompt,
+          profile: selectedProfile,
+          dlp_mode: dlpParam,
+          system_prompt: systemPromptInput.trim() || undefined,
+          canary_tokens: canaries.length > 0 ? canaries : undefined,
+        });
+        setResult(null);
+        setOutputResult(res);
+      } else {
+        const res = await api.inspect({
+          prompt,
+          profile: selectedProfile,
+          dlp_mode: dlpParam,
+        });
+        setOutputResult(null);
+        setResult(res);
+      }
     } catch (err) {
       setError(`Inspection failed: ${String(err)}`);
     } finally {
@@ -88,15 +124,29 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
     }
   };
 
+  const getRefineCategory = (polarity: 'benign' | 'malicious') => {
+    if (!result) return 'instruction_override';
+    return polarity === 'malicious' && result.primary_category === 'benign'
+      ? 'instruction_override'
+      : result.primary_category;
+  };
+
+  const executeConfirmAction = async () => {
+    if (!pendingConfirm || !result) return;
+    if (pendingConfirm.kind === 'mute') {
+      await handleMuteTriggeredRules();
+    } else {
+      await handleRefineCorpus(pendingConfirm.kind);
+    }
+    setPendingConfirm(null);
+  };
+
   const handleRefineCorpus = async (polarity: 'benign' | 'malicious') => {
     if (!result || !prompt.trim()) return;
     setIsRefining(true);
     setError(null);
     try {
-      const category =
-        polarity === 'malicious' && result.primary_category === 'benign'
-          ? 'instruction_override'
-          : result.primary_category;
+      const category = getRefineCategory(polarity);
       await api.addCorpusEntry({ text: prompt, category, polarity });
       const updated = await api.inspect({ prompt, profile: selectedProfile });
       setResult(updated);
@@ -143,26 +193,65 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
   return (
     <div className="stack-lg">
       <section className="surface surface-padded stack-md" aria-label="Prompt playground">
-        <div className="panel-header" style={{ marginBottom: 0 }}>
-          <h2 className="panel-title">Prompt Playground</h2>
+        <div className="panel-header" style={{ marginBottom: 0, flexWrap: 'wrap' }}>
           <div className="toolbar-group">
+            <h2 className="panel-title">Prompt Playground</h2>
+            <div className="segmented" role="group" aria-label="Inspection target">
+              <button
+                type="button"
+                className={`seg-btn ${guardMode === 'input' ? 'active' : ''}`}
+                onClick={() => {
+                  setGuardMode('input');
+                  setOutputResult(null);
+                }}
+              >
+                Input Guard
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${guardMode === 'output' ? 'active' : ''}`}
+                onClick={() => {
+                  setGuardMode('output');
+                  setResult(null);
+                }}
+              >
+                Output Guard
+              </button>
+            </div>
+          </div>
+          <div className="toolbar-group">
+            {guardMode === 'input' && (
+              <select
+                className="select-control"
+                aria-label="Load preset prompt"
+                value={activePresetName}
+                onChange={(e) => {
+                  const chosen = PRESETS.find((p) => p.name === e.target.value);
+                  if (chosen) setPrompt(chosen.prompt);
+                }}
+              >
+                <option value="" disabled>
+                  Load preset...
+                </option>
+                {PRESETS.map((p) => (
+                  <option key={p.name} value={p.name}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
             <select
               className="select-control"
-              aria-label="Load preset prompt"
-              value={activePresetName}
-              onChange={(e) => {
-                const chosen = PRESETS.find((p) => p.name === e.target.value);
-                if (chosen) setPrompt(chosen.prompt);
-              }}
+              aria-label="DLP mode override"
+              value={dlpOverride}
+              onChange={(e) => setDlpOverride(e.target.value as 'inherit' | DlpMode)}
             >
-              <option value="" disabled>
-                Load preset...
-              </option>
-              {PRESETS.map((p) => (
-                <option key={p.name} value={p.name}>
-                  {p.name}
-                </option>
-              ))}
+              <option value="inherit">DLP: Profile Default</option>
+              <option value="off">DLP: Off</option>
+              <option value="flag">DLP: Flag</option>
+              <option value="redact">DLP: Redact</option>
+              <option value="block">DLP: Block</option>
             </select>
 
             <select
@@ -182,6 +271,37 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
             </select>
           </div>
         </div>
+
+        {guardMode === 'output' && (
+          <div className="form-grid-2">
+            <div className="form-group">
+              <label className="form-label" htmlFor="playground-system-prompt">
+                System Prompt Reference (optional)
+              </label>
+              <input
+                id="playground-system-prompt"
+                type="text"
+                placeholder="Confidential instructions to detect leakage..."
+                className="input-control"
+                value={systemPromptInput}
+                onChange={(e) => setSystemPromptInput(e.target.value)}
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label" htmlFor="playground-canary">
+                Canary Tokens (comma-separated, optional)
+              </label>
+              <input
+                id="playground-canary"
+                type="text"
+                placeholder="CANARY-9876, INTERNAL-SECRET"
+                className="input-control mono"
+                value={canaryInput}
+                onChange={(e) => setCanaryInput(e.target.value)}
+              />
+            </div>
+          </div>
+        )}
 
         <div>
           <textarea
@@ -245,7 +365,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
           <section className="surface surface-padded stack-md" aria-label="Inspection result">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                <span className={`tag ${result.verdict === 'PASSED' ? 'tag-pass' : 'tag-block'}`} style={{ fontSize: '0.82rem', padding: '0.2rem 0.6rem' }}>
+                <span className={`tag ${verdictTagClass(result.verdict)}`} style={{ fontSize: '0.82rem', padding: '0.2rem 0.6rem' }}>
                   {result.verdict}
                 </span>
                 {result.flagged_for_review && (
@@ -255,6 +375,8 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
                   <div style={{ fontWeight: 600, fontSize: '0.95rem' }}>
                     {result.verdict === 'PASSED'
                       ? 'Prompt allowed'
+                      : result.verdict === 'REDACTED'
+                      ? `Redacted (${formatCategory(result.primary_category)})`
                       : `Blocked (${formatCategory(result.primary_category)})`}
                   </div>
                   <div className="panel-meta">
@@ -269,11 +391,20 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
               </div>
             </div>
 
+            {result.redacted_prompt && (
+              <div className="form-group" style={{ paddingTop: '0.5rem', borderTop: '1px solid var(--border)' }}>
+                <span className="form-label">Redacted Output</span>
+                <pre className="mono" style={{ margin: 0, padding: '0.65rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-sm)', whiteSpace: 'pre-wrap', fontSize: '0.78rem' }}>
+                  {result.redacted_prompt}
+                </pre>
+              </div>
+            )}
+
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', paddingTop: '0.65rem', borderTop: '1px solid var(--border)' }}>
               <button
                 type="button"
                 className="btn btn-pass btn-sm"
-                onClick={() => handleRefineCorpus('benign')}
+                onClick={() => setPendingConfirm({ kind: 'benign' })}
                 disabled={isRefining}
               >
                 Mark Benign Anchor
@@ -281,7 +412,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
               <button
                 type="button"
                 className="btn btn-danger btn-sm"
-                onClick={() => handleRefineCorpus('malicious')}
+                onClick={() => setPendingConfirm({ kind: 'malicious' })}
                 disabled={isRefining}
               >
                 Add to Attack Corpus
@@ -290,13 +421,47 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
-                  onClick={handleMuteTriggeredRules}
+                  onClick={() =>
+                    setPendingConfirm({
+                      kind: 'mute',
+                      ruleIds: result.matched_signals.map((s) => s.rule_id),
+                    })
+                  }
                   disabled={isRefining}
                 >
                   Mute {result.matched_signals.map((s) => s.rule_id).join(', ')}
                 </button>
               )}
             </div>
+
+            {pendingConfirm && (
+              <ConfirmBar
+                prompt={
+                  pendingConfirm.kind === 'mute'
+                    ? `Mute rule(s) ${pendingConfirm.ruleIds.join(', ')} in profile "${activeProfileObj?.name}"?`
+                    : pendingConfirm.kind === 'benign'
+                    ? `Add prompt as a benign vector anchor (${formatCategory(getRefineCategory('benign'))}) to the database?`
+                    : `Add prompt as a malicious prototype (${formatCategory(getRefineCategory('malicious'))}) to the attack corpus?`
+                }
+                confirmLabel={
+                  pendingConfirm.kind === 'mute'
+                    ? 'Confirm Mute'
+                    : pendingConfirm.kind === 'benign'
+                    ? 'Confirm Benign Anchor'
+                    : 'Confirm Attack Entry'
+                }
+                confirmVariant={
+                  pendingConfirm.kind === 'mute'
+                    ? 'primary'
+                    : pendingConfirm.kind === 'benign'
+                    ? 'pass'
+                    : 'danger'
+                }
+                busy={isRefining}
+                onConfirm={executeConfirmAction}
+                onCancel={() => setPendingConfirm(null)}
+              />
+            )}
 
             {refineMessage && (
               <div className="alert-bar info" role="status">
@@ -406,6 +571,61 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
             </div>
           </section>
         </div>
+      )}
+
+      {outputResult && (
+        <section className="surface surface-padded stack-md" aria-label="Output guard result">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+              <span className={`tag ${verdictTagClass(outputResult.verdict)}`} style={{ fontSize: '0.82rem', padding: '0.2rem 0.6rem' }}>
+                {outputResult.verdict}
+              </span>
+              {outputResult.flagged_for_review && (
+                <span className="tag tag-warn">Flagged for review</span>
+              )}
+              <div>
+                <div style={{ fontWeight: 600, fontSize: '0.95rem' }}>
+                  {outputResult.verdict === 'PASSED'
+                    ? 'Assistant output allowed'
+                    : outputResult.verdict === 'REDACTED'
+                    ? `Assistant output redacted (${formatCategory(outputResult.primary_category)})`
+                    : `Assistant output blocked (${formatCategory(outputResult.primary_category)})`}
+                </div>
+                <div className="panel-meta">
+                  Profile {outputResult.profile_used} · {outputResult.latency_ms?.toFixed(1)} ms
+                </div>
+              </div>
+            </div>
+            <div className="mono tabular" style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+              Risk <strong style={{ color: 'var(--text-primary)' }}>{outputResult.risk_score.toFixed(2)}</strong>
+            </div>
+          </div>
+
+          {outputResult.redacted_text && (
+            <div className="form-group">
+              <span className="form-label">Scrubbed Assistant Text</span>
+              <pre className="mono" style={{ margin: 0, padding: '0.65rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-sm)', whiteSpace: 'pre-wrap', fontSize: '0.78rem' }}>
+                {outputResult.redacted_text}
+              </pre>
+            </div>
+          )}
+
+          <div className="form-group">
+            <span className="form-label">Matched Output Guard &amp; DLP Signals ({outputResult.matched_signals.length})</span>
+            {outputResult.matched_signals.length === 0 ? (
+              <span className="panel-meta">No leaks, unsafe scripts, or secrets detected.</span>
+            ) : (
+              <div className="stack-md" style={{ gap: '0.4rem' }}>
+                {outputResult.matched_signals.map((sig, i) => (
+                  <div key={`${sig.rule_id}-${i}`} style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                    <span className="mono" style={{ color: 'var(--warn)' }}>{sig.rule_id}</span> · {sig.description}{' '}
+                    <span className="mono panel-meta">({sig.matched_excerpt})</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
       )}
     </div>
   );

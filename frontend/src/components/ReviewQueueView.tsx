@@ -7,6 +7,7 @@ import {
   formatTime,
   isEventFlagged,
   isEventPendingReview,
+  verdictTagClass,
 } from '../utils/format';
 import {
   Search,
@@ -63,6 +64,9 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
   const [ruleStats, setRuleStats] = useState<RuleStat[]>([]);
   const [isLoadingRules, setIsLoadingRules] = useState<boolean>(false);
   const [processingId, setProcessingId] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<
+    null | { type: 'fp'; event: SecurityEvent } | { type: 'mute'; ruleId: string }
+  >(null);
   const [feedback, setFeedback] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
 
   const fetchPendingEvents = async () => {
@@ -250,6 +254,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
   };
 
   const handleQuickTriage = async (event: SecurityEvent, status: 'false_positive' | 'confirmed_threat') => {
+    setConfirmAction(null);
     setProcessingId(event.id);
     try {
       const res = await api.reviewEvent(event.id, {
@@ -270,6 +275,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
   };
 
   const handleMuteRule = async (ruleId: string) => {
+    setConfirmAction(null);
     if (!activeProfileId) {
       showToast('error', 'No active profile selected to mute this rule.');
       return;
@@ -364,6 +370,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
               <option value="ALL">All verdicts</option>
               <option value="PASSED">Passed</option>
               <option value="BLOCKED">Blocked</option>
+              <option value="REDACTED">Redacted</option>
             </select>
 
             <select
@@ -495,7 +502,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
                         {formatTime(ev.created_at)}
                       </td>
                       <td>
-                        <span className={`tag ${ev.verdict === 'PASSED' ? 'tag-pass' : 'tag-block'}`}>
+                        <span className={`tag ${verdictTagClass(ev.verdict)}`}>
                           {ev.verdict}
                         </span>
                       </td>
@@ -536,24 +543,46 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
                       </td>
                       {statusFilter === 'pending' && (
                         <td onClick={(e) => e.stopPropagation()} style={{ textAlign: 'right' }}>
-                          <div style={{ display: 'inline-flex', gap: '0.35rem' }}>
-                            <button
-                              type="button"
-                              className="btn btn-pass btn-sm"
-                              onClick={() => handleQuickTriage(ev, 'false_positive')}
-                              disabled={isProcessing}
-                            >
-                              Mark FP
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-danger btn-sm"
-                              onClick={() => handleQuickTriage(ev, 'confirmed_threat')}
-                              disabled={isProcessing}
-                            >
-                              Confirm
-                            </button>
-                          </div>
+                          {confirmAction?.type === 'fp' && confirmAction.event.id === ev.id ? (
+                            <div style={{ display: 'inline-flex', gap: '0.35rem' }}>
+                              <button
+                                type="button"
+                                className="btn btn-pass btn-sm"
+                                aria-label={`Confirm marking event ${ev.id.slice(0, 8)} as false positive and adding benign anchor`}
+                                onClick={() => handleQuickTriage(ev, 'false_positive')}
+                                disabled={isProcessing}
+                              >
+                                Confirm FP + Anchor
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => setConfirmAction(null)}
+                                disabled={isProcessing}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div style={{ display: 'inline-flex', gap: '0.35rem' }}>
+                              <button
+                                type="button"
+                                className="btn btn-pass btn-sm"
+                                onClick={() => setConfirmAction({ type: 'fp', event: ev })}
+                                disabled={isProcessing}
+                              >
+                                Mark FP
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                onClick={() => handleQuickTriage(ev, 'confirmed_threat')}
+                                disabled={isProcessing}
+                              >
+                                Confirm
+                              </button>
+                            </div>
+                          )}
                         </td>
                       )}
                     </tr>
@@ -659,13 +688,33 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
                         {stat.last_triggered_at ? formatTime(stat.last_triggered_at) : '—'}
                       </td>
                       <td style={{ textAlign: 'right' }}>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => handleMuteRule(stat.rule_id)}
-                        >
-                          Mute
-                        </button>
+                        {confirmAction?.type === 'mute' && confirmAction.ruleId === stat.rule_id ? (
+                          <div style={{ display: 'inline-flex', gap: '0.35rem' }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              aria-label={`Confirm muting rule ${stat.rule_id} in active profile`}
+                              onClick={() => handleMuteRule(stat.rule_id)}
+                            >
+                              Confirm Mute
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => setConfirmAction(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => setConfirmAction({ type: 'mute', ruleId: stat.rule_id })}
+                          >
+                            Mute
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );

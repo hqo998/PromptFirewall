@@ -12,11 +12,12 @@ import { ReviewQueueView } from './components/ReviewQueueView';
 import { ProfileManager } from './components/ProfileManager';
 import { Playground } from './components/Playground';
 import { CorpusManager } from './components/CorpusManager';
+import { SettingsPanel } from './components/SettingsPanel';
 import { BrandMark } from './components/BrandMark';
 
 import { RefreshCw } from 'lucide-react';
 
-type TabKey = 'dashboard' | 'review' | 'playground' | 'profiles' | 'corpus';
+type TabKey = 'dashboard' | 'review' | 'playground' | 'profiles' | 'corpus' | 'settings';
 
 const TAB_ROUTES: Record<TabKey, string> = {
   dashboard: '/dashboard',
@@ -24,6 +25,7 @@ const TAB_ROUTES: Record<TabKey, string> = {
   playground: '/playground',
   profiles: '/profiles',
   corpus: '/corpus',
+  settings: '/settings',
 };
 
 function getInitialTab(): TabKey {
@@ -32,6 +34,7 @@ function getInitialTab(): TabKey {
   if (path.startsWith('/playground')) return 'playground';
   if (path.startsWith('/profiles')) return 'profiles';
   if (path.startsWith('/corpus')) return 'corpus';
+  if (path.startsWith('/settings')) return 'settings';
   return 'dashboard';
 }
 
@@ -189,7 +192,7 @@ export const App: React.FC = () => {
           <span className="brand-icon" aria-hidden="true">
             <BrandMark size={18} />
           </span>
-          <h1>Baffle</h1>
+          <h1>Prompt Firewall</h1>
         </div>
 
         <nav className="nav-tabs" aria-label="Primary navigation">
@@ -230,6 +233,13 @@ export const App: React.FC = () => {
             onClick={() => navigateTab('corpus')}
           >
             Vector Corpus
+          </button>
+          <button
+            type="button"
+            className={`nav-tab-btn ${activeTab === 'settings' ? 'active' : ''}`}
+            onClick={() => navigateTab('settings')}
+          >
+            Settings
           </button>
         </nav>
 
@@ -314,6 +324,8 @@ export const App: React.FC = () => {
         )}
 
         {activeTab === 'corpus' && <CorpusManager />}
+
+        {activeTab === 'settings' && <SettingsPanel />}
       </main>
 
       <EventInspectorDrawer

@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { SecurityEvent, ReviewEventRequest, RiskProfile } from '../types';
 import { api } from '../api/client';
-import { formatCategory } from '../utils/format';
+import { formatCategory, verdictTagClass } from '../utils/format';
+import { ConfirmBar } from './ConfirmBar';
 import { X } from 'lucide-react';
 
 interface EventInspectorDrawerProps {
@@ -29,6 +30,7 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
   const [attenuateCategory, setAttenuateCategory] = useState<boolean>(false);
   const [attenuatedWeight, setAttenuatedWeight] = useState<number>(0.5);
   const [notes, setNotes] = useState<string>('');
+  const [confirmingSubmit, setConfirmingSubmit] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -100,6 +102,7 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
     const currentWeight = event ? targetProfile?.category_weights?.[event.primary_category] : undefined;
     setAttenuatedWeight(currentWeight !== undefined ? Math.max(0, Number((currentWeight * 0.5).toFixed(2))) : 0.5);
     setActionMessage(null);
+    setConfirmingSubmit(false);
     setNotes(event?.review_notes ?? '');
     return () => {
       if (closeTimerRef.current !== null) {
@@ -115,8 +118,36 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
     );
   };
 
+  const pendingDbChanges: string[] = [];
+  if (event) {
+    if (activeActionTab === 'fp') {
+      if (addAsBenignAnchor) pendingDbChanges.push('add benign anchor to corpus');
+      if (selectedRulesToMute.length > 0) {
+        pendingDbChanges.push(
+          `mute ${selectedRulesToMute.join(', ')} in ${targetProfile?.name ?? event.profile_name}`
+        );
+      }
+      if (attenuateCategory && targetProfile && event.primary_category !== 'benign') {
+        pendingDbChanges.push(
+          `set ${formatCategory(event.primary_category)} weight to ${attenuatedWeight.toFixed(2)}× in ${targetProfile.name}`
+        );
+      }
+    } else if (addToAttackCorpus) {
+      pendingDbChanges.push('add prompt to attack corpus');
+    }
+  }
+
+  const handleReviewTrigger = () => {
+    if (pendingDbChanges.length > 0) {
+      setConfirmingSubmit(true);
+      return;
+    }
+    handleSubmitReview();
+  };
+
   const handleSubmitReview = async () => {
     if (!event) return;
+    setConfirmingSubmit(false);
     setIsSubmitting(true);
     setActionMessage(null);
 
@@ -186,7 +217,6 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
     }
   };
 
-  const isPassed = event?.verdict === 'PASSED';
   const rawPrompt = event?.raw_prompt ?? '';
   const normalizedPrompt = event?.normalized_prompt ?? '';
   const promptChanged = rawPrompt !== normalizedPrompt;
@@ -213,7 +243,7 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
         <>
           <header className="drawer-header">
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', minWidth: 0 }}>
-              <span className={`tag ${isPassed ? 'tag-pass' : 'tag-block'}`}>
+              <span className={`tag ${verdictTagClass(event.verdict)}`}>
                 {event.verdict}
               </span>
               <div style={{ minWidth: 0 }}>
@@ -395,7 +425,10 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
                   type="button"
                   className={`seg-btn ${activeActionTab === 'fp' ? 'active' : ''}`}
                   style={{ flex: 1 }}
-                  onClick={() => setActiveActionTab('fp')}
+                  onClick={() => {
+                    setActiveActionTab('fp');
+                    setConfirmingSubmit(false);
+                  }}
                 >
                   Mark False Positive
                 </button>
@@ -403,7 +436,10 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
                   type="button"
                   className={`seg-btn ${activeActionTab === 'threat' ? 'active' : ''}`}
                   style={{ flex: 1 }}
-                  onClick={() => setActiveActionTab('threat')}
+                  onClick={() => {
+                    setActiveActionTab('threat');
+                    setConfirmingSubmit(false);
+                  }}
                 >
                   Confirm Threat
                 </button>
@@ -483,16 +519,27 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
                     onChange={(e) => setNotes(e.target.value)}
                   />
 
-                  <div>
-                    <button
-                      type="button"
-                      className="btn btn-pass"
-                      onClick={handleSubmitReview}
-                      disabled={isSubmitting}
-                    >
-                      {isSubmitting ? 'Applying...' : 'Submit False Positive'}
-                    </button>
-                  </div>
+                  {confirmingSubmit && activeActionTab === 'fp' && pendingDbChanges.length > 0 ? (
+                    <ConfirmBar
+                      prompt={`Apply database changes: ${pendingDbChanges.join('; ')}?`}
+                      confirmLabel="Confirm & Apply"
+                      confirmVariant="pass"
+                      busy={isSubmitting}
+                      onConfirm={handleSubmitReview}
+                      onCancel={() => setConfirmingSubmit(false)}
+                    />
+                  ) : (
+                    <div>
+                      <button
+                        type="button"
+                        className="btn btn-pass"
+                        onClick={handleReviewTrigger}
+                        disabled={isSubmitting}
+                      >
+                        {isSubmitting ? 'Applying...' : 'Submit False Positive'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="stack-md">
@@ -514,16 +561,27 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
                     onChange={(e) => setNotes(e.target.value)}
                   />
 
-                  <div>
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      onClick={handleSubmitReview}
-                      disabled={isSubmitting}
-                    >
-                      {isSubmitting ? 'Confirming...' : 'Confirm Threat'}
-                    </button>
-                  </div>
+                  {confirmingSubmit && activeActionTab === 'threat' && pendingDbChanges.length > 0 ? (
+                    <ConfirmBar
+                      prompt={`Apply database changes: ${pendingDbChanges.join('; ')}?`}
+                      confirmLabel="Confirm & Apply"
+                      confirmVariant="danger"
+                      busy={isSubmitting}
+                      onConfirm={handleSubmitReview}
+                      onCancel={() => setConfirmingSubmit(false)}
+                    />
+                  ) : (
+                    <div>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={handleReviewTrigger}
+                        disabled={isSubmitting}
+                      >
+                        {isSubmitting ? 'Confirming...' : 'Confirm Threat'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 

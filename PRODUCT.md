@@ -38,7 +38,7 @@ Local-first, deterministic + semantic prompt inspection with zero external LLM-a
 
 ## Brand Commitments
 
-- **Product Name:** `Baffle` (AI Firewall operator console)
+- **Product Name:** `Prompt Firewall` (AI Firewall operator console)
 
 ## Evidence on Hand
 

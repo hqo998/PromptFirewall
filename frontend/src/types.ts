@@ -7,9 +7,15 @@ export type ThreatCategory =
   | 'command_injection'
   | 'obfuscation_evasion'
   | 'data_flood'
+  | 'mcp_tool_abuse'
+  | 'memory_poisoning'
+  | 'data_exfiltration'
+  | 'pii_secrets'
   | 'benign';
 
-export type Verdict = 'PASSED' | 'BLOCKED';
+export type Verdict = 'PASSED' | 'BLOCKED' | 'REDACTED';
+
+export type DlpMode = 'off' | 'flag' | 'redact' | 'block';
 
 export type ReviewStatus = 'pending' | 'unreviewed' | 'false_positive' | 'confirmed_threat';
 
@@ -72,6 +78,7 @@ export interface RiskProfile {
   benign_suppression_threshold: number;
   category_weights: Record<ThreatCategory, number>;
   muted_rule_ids: string[];
+  dlp_mode?: DlpMode;
 }
 
 export interface CategoryMetric {
@@ -120,6 +127,7 @@ export interface InspectRequest {
   prompt?: string;
   messages?: Array<{ role: string; content: string }>;
   profile?: string;
+  dlp_mode?: DlpMode;
 }
 
 export interface InspectResponse {
@@ -134,6 +142,74 @@ export interface InspectResponse {
   normalization: NormalizationTelemetry;
   matched_signals: MatchedSignal[];
   vector_matches: VectorMatch[];
+  redacted_prompt?: string | null;
+  redacted_messages?: Array<{ role: string; content: string }> | null;
+}
+
+export interface OutputInspectRequest {
+  text: string;
+  profile?: string;
+  dlp_mode?: DlpMode;
+  system_prompt?: string;
+  canary_tokens?: string[];
+}
+
+export interface OutputInspectResponse {
+  event_id: string;
+  verdict: Verdict;
+  risk_score: number;
+  primary_category: ThreatCategory;
+  flagged_for_review: boolean;
+  profile_used: string;
+  latency_ms: number;
+  redacted_text?: string | null;
+  matched_signals: MatchedSignal[];
+}
+
+export interface ReadOnlySystemInfo {
+  host: string;
+  port: number;
+  database_path: string;
+  corpus_path: string;
+  classifier_model_id: string;
+  embedding_pool_size: number;
+  firewall_auth_configured: boolean;
+}
+
+export interface RuntimeSettingsView {
+  inspect_timeout_ms: number;
+  enable_session_tracking: boolean;
+  session_window_secs: number;
+  classifier_enabled: boolean;
+  classifier_warmed: boolean;
+  classifier_threshold: number;
+  classifier_uncertainty_min: number;
+  upstream_llm_url: string | null;
+  has_upstream_api_key: boolean;
+  upstream_llm_api_key_masked: string | null;
+  upstream_timeout_ms: number;
+  has_overrides: boolean;
+  read_only: ReadOnlySystemInfo;
+}
+
+export interface RuntimeSettingsPatch {
+  inspect_timeout_ms?: number;
+  enable_session_tracking?: boolean;
+  session_window_secs?: number;
+  classifier_threshold?: number;
+  classifier_uncertainty_min?: number;
+  upstream_llm_url?: string;
+  upstream_llm_api_key?: string;
+  clear_upstream_api_key?: boolean;
+  upstream_timeout_ms?: number;
+}
+
+export interface UpstreamProbeResult {
+  ok: boolean;
+  status_code?: number;
+  target_url?: string;
+  latency_ms?: number;
+  message: string;
 }
 
 export interface ReviewEventRequest {

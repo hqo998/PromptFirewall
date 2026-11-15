@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "generatedAt": "2026-11-15T15:59:30+11:00",
-  "title": "Design System: Baffle",
+  "title": "Design System: Prompt Firewall",
   "extensions": {
     "colorMeta": {
       "signal-cobalt": {
@@ -169,7 +169,7 @@
   ],
   "narrative": {
     "northStar": "The Control Tower",
-    "overview": "Baffle is built for calm situational awareness during sustained engineering and security operations. The interface stays quiet across neutral dark surfaces so that verdicts, risk spikes, and flagged prompts register immediately without competing with decorative chrome.\n\nVisual hierarchy relies on crisp 1px hairline divisions, tabular numeric alignment, and a single interactive accent rather than glowing shadows, gradient fills, or multi-hue badge clutter. Every surface is flat by default and disappears into the inspection task.",
+    "overview": "Prompt Firewall is built for calm situational awareness during sustained engineering and security operations. The interface stays quiet across neutral dark surfaces so that verdicts, risk spikes, and flagged prompts register immediately without competing with decorative chrome.\n\nVisual hierarchy relies on crisp 1px hairline divisions, tabular numeric alignment, and a single interactive accent rather than glowing shadows, gradient fills, or multi-hue badge clutter. Every surface is flat by default and disappears into the inspection task.",
     "keyCharacteristics": [
       "Neutral obsidian-slate surfaces (#0b0e14 to #161c28) bounded by quiet 1px hairlines (#202836)",
       "Signal Cobalt (#3b82f6) reserved strictly for primary actions, active navigation, and focus states",

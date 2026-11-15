@@ -5,7 +5,7 @@ interface BrandMarkProps {
 }
 
 /**
- * Geometric 3-pass lamellar gate mark for Baffle, echoing normalizer,
+ * Geometric 3-pass lamellar gate mark for Prompt Firewall, echoing normalizer,
  * regex rule matching, and dual-polarity vector threshold stages.
  */
 export const BrandMark: React.FC<BrandMarkProps> = ({ size = 18 }) => (

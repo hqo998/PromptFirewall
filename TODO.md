@@ -24,7 +24,6 @@ For now, `getMetrics` in [frontend/src/api/client.ts](frontend/src/api/client.ts
 # Review Queue
 - [ ] Make it so that prompt messages are truncated in the review queue table so it doesnt cause horizontal scrolling.
 - [ ] It should show the last 10 results by default, and you can go through pages of results in the queue, should be able to filter by categories, date range, policy rule IDs triggered, severity level, verdict (pass/block), verdict counts, and search by any of the fields.
-- [ ] Error pressing mark as FP (Error updating event: TypeError: Cannot read properties of undefined (reading 'id'))
 
 # Dashboard Tables
 - [ ] Headers should be clickable to sort by column for sortable metrics.

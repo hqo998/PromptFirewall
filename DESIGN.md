@@ -1,6 +1,6 @@
 ---
-name: Baffle
-description: Calm, hairline-divided dark operator console for the AI Firewall with sharp semantic signals for real-time LLM prompt inspection.
+name: Prompt Firewall
+description: Calm, hairline-divided dark operator console with sharp semantic signals for real-time LLM prompt inspection.
 colors:
   signal-cobalt: "#3b82f6"
   signal-cobalt-text: "#93c5fd"
@@ -111,13 +111,13 @@ components:
     padding: "0.12rem 0.45rem"
 ---
 
-# Design System: Baffle
+# Design System: Prompt Firewall
 
 ## Overview
 
 **Creative North Star: "The Control Tower"**
 
-Baffle is built for calm situational awareness during sustained engineering and security operations. The interface stays quiet across neutral dark surfaces so that verdicts, risk spikes, and flagged prompts register immediately without competing with decorative chrome.
+Prompt Firewall is built for calm situational awareness during sustained engineering and security operations. The interface stays quiet across neutral dark surfaces so that verdicts, risk spikes, and flagged prompts register immediately without competing with decorative chrome.
 
 Visual hierarchy relies on crisp 1px hairline divisions, tabular numeric alignment, and a single interactive accent rather than glowing shadows, gradient fills, or multi-hue badge clutter. Every surface is flat by default and disappears into the inspection task.
 

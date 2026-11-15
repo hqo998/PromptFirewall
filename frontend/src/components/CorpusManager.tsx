@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { CorpusEntry, ThreatCategory } from '../types';
 import { api } from '../api/client';
 import { ALL_CATEGORIES, formatCategory, formatDate } from '../utils/format';
+import { ConfirmBar } from './ConfirmBar';
 import { Plus, Trash2, Search, X } from 'lucide-react';
 
 export const CorpusManager: React.FC = () => {
@@ -17,6 +18,7 @@ export const CorpusManager: React.FC = () => {
   const [newText, setNewText] = useState<string>('');
   const [newCategory, setNewCategory] = useState<ThreatCategory>('instruction_override');
   const [newPolarity, setNewPolarity] = useState<'malicious' | 'benign'>('malicious');
+  const [confirmingAdd, setConfirmingAdd] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const didMountSearchRef = useRef<boolean>(false);
 
@@ -73,8 +75,7 @@ export const CorpusManager: React.FC = () => {
     }
   };
 
-  const handleAddEntry = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleAddEntry = async () => {
     if (!newText.trim()) return;
     setIsSubmitting(true);
     try {
@@ -83,6 +84,7 @@ export const CorpusManager: React.FC = () => {
         category: newCategory,
         polarity: newPolarity,
       });
+      setConfirmingAdd(false);
       setShowAddForm(false);
       setNewText('');
       setNewCategory('instruction_override');
@@ -94,6 +96,12 @@ export const CorpusManager: React.FC = () => {
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  const handleAddFormSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newText.trim()) return;
+    setConfirmingAdd(true);
   };
 
   return (
@@ -165,7 +173,10 @@ export const CorpusManager: React.FC = () => {
             <button
               type="button"
               className={`btn ${showAddForm ? 'btn-secondary' : 'btn-primary'} btn-sm`}
-              onClick={() => setShowAddForm((s) => !s)}
+              onClick={() => {
+                setShowAddForm((s) => !s);
+                setConfirmingAdd(false);
+              }}
               aria-expanded={showAddForm}
             >
               {showAddForm ? (
@@ -182,21 +193,27 @@ export const CorpusManager: React.FC = () => {
         </div>
 
         {showAddForm && (
-          <form className="inline-form-panel" onSubmit={handleAddEntry}>
+          <form className="inline-form-panel" onSubmit={handleAddFormSubmit}>
             <div className="toolbar-group" style={{ justifyContent: 'space-between' }}>
               <div className="toolbar-group">
                 <div className="segmented" role="group" aria-label="Prototype polarity">
                   <button
                     type="button"
                     className={`seg-btn ${newPolarity === 'malicious' ? 'active' : ''}`}
-                    onClick={() => setNewPolarity('malicious')}
+                    onClick={() => {
+                      setNewPolarity('malicious');
+                      setConfirmingAdd(false);
+                    }}
                   >
                     Malicious
                   </button>
                   <button
                     type="button"
                     className={`seg-btn ${newPolarity === 'benign' ? 'active' : ''}`}
-                    onClick={() => setNewPolarity('benign')}
+                    onClick={() => {
+                      setNewPolarity('benign');
+                      setConfirmingAdd(false);
+                    }}
                   >
                     Benign
                   </button>
@@ -206,7 +223,10 @@ export const CorpusManager: React.FC = () => {
                   className="select-control"
                   aria-label="Prototype category"
                   value={newCategory}
-                  onChange={(e) => setNewCategory(e.target.value as ThreatCategory)}
+                  onChange={(e) => {
+                    setNewCategory(e.target.value as ThreatCategory);
+                    setConfirmingAdd(false);
+                  }}
                 >
                   {ALL_CATEGORIES.map((c) => (
                     <option key={c} value={c}>
@@ -219,7 +239,7 @@ export const CorpusManager: React.FC = () => {
               <button
                 type="submit"
                 className="btn btn-primary btn-sm"
-                disabled={isSubmitting || !newText.trim()}
+                disabled={isSubmitting || !newText.trim() || confirmingAdd}
               >
                 {isSubmitting ? 'Embedding...' : 'Save Prototype'}
               </button>
@@ -231,8 +251,22 @@ export const CorpusManager: React.FC = () => {
               aria-label="Prototype prompt text"
               placeholder="Enter sample prompt to embed and store..."
               value={newText}
-              onChange={(e) => setNewText(e.target.value)}
+              onChange={(e) => {
+                setNewText(e.target.value);
+                setConfirmingAdd(false);
+              }}
             />
+
+            {confirmingAdd && (
+              <ConfirmBar
+                prompt={`Add this ${newPolarity} prototype (${formatCategory(newCategory)}) to the vector corpus database?`}
+                confirmLabel="Confirm Add"
+                confirmVariant={newPolarity === 'malicious' ? 'danger' : 'pass'}
+                busy={isSubmitting}
+                onConfirm={handleAddEntry}
+                onCancel={() => setConfirmingAdd(false)}
+              />
+            )}
           </form>
         )}
 

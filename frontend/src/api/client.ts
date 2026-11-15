@@ -3,10 +3,15 @@ import {
   InspectRequest,
   InspectResponse,
   MetricsSummary,
+  OutputInspectRequest,
+  OutputInspectResponse,
   ReviewEventRequest,
   RiskProfile,
   RuleStat,
+  RuntimeSettingsPatch,
+  RuntimeSettingsView,
   SecurityEvent,
+  UpstreamProbeResult,
 } from '../types';
 
 async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
@@ -25,6 +30,11 @@ export const api = {
   // Inspect
   inspect: (req: InspectRequest) =>
     fetchJson<InspectResponse>('/v1/inspect', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+  inspectOutput: (req: OutputInspectRequest) =>
+    fetchJson<OutputInspectResponse>('/v1/inspect/output', {
       method: 'POST',
       body: JSON.stringify(req),
     }),
@@ -148,4 +158,20 @@ export const api = {
 
   // Rule Stats
   getRuleStats: () => fetchJson<RuleStat[]>('/api/rule-stats'),
+
+  // Runtime Settings
+  getSettings: () => fetchJson<RuntimeSettingsView>('/api/settings'),
+  updateSettings: (patch: RuntimeSettingsPatch) =>
+    fetchJson<RuntimeSettingsView>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  resetSettings: () =>
+    fetchJson<RuntimeSettingsView>('/api/settings/reset', {
+      method: 'POST',
+    }),
+  testUpstream: () =>
+    fetchJson<UpstreamProbeResult>('/api/settings/test-upstream', {
+      method: 'POST',
+    }),
 };

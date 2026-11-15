@@ -1,0 +1,63 @@
+name: AI Firewall CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_heavy_classifier:
+        description: "Run heavyweight HuggingFace ONNX classifier download & inference tests"
+        required: false
+        default: false
+        type: boolean
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fast-ci:
+    name: Fast CI (Clippy & Unit/API Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache FastEmbed MiniLM ONNX model
+        uses: actions/cache@v4
+        with:
+          path: .fastembed_cache
+          key: ${{ runner.os }}-fastembed-minilm-v1
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Fast Test Suite (skips #[ignore] heavyweight classifier tests)
+        run: cargo test
+
+  heavy-classifier:
+    name: Heavyweight ONNX Classifier Integration
+    if: github.event_name == 'workflow_dispatch' && inputs.run_heavy_classifier == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache Classifier ONNX weights
+        uses: actions/cache@v4
+        with:
+          path: |
+            .fastembed_cache
+            .classifier_cache
+          key: ${{ runner.os }}-onnx-classifier-v1
+
+      - name: Run Heavyweight Classifier Tests
+        run: cargo test --test classifier_heavy_test -- --ignored --nocapture

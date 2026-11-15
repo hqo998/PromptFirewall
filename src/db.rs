@@ -1,5 +1,5 @@
 use crate::models::{
-    CategoryMetric, EventFilter, MetricsSummary, ReviewResult, RiskProfile, RuleStat,
+    CategoryMetric, DlpMode, EventFilter, MetricsSummary, ReviewResult, RiskProfile, RuleStat,
     SecurityEvent, ThreatCategory, TimelinePoint, VectorEntry, Verdict,
 };
 use chrono::Utc;
@@ -107,6 +107,7 @@ impl Database {
                 benign_suppression_threshold REAL NOT NULL,
                 category_weights TEXT NOT NULL,
                 muted_rule_ids TEXT NOT NULL,
+                dlp_mode TEXT NOT NULL DEFAULT 'off',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -149,6 +150,12 @@ impl Database {
                 last_triggered_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_events_created_at ON security_events (created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_events_verdict ON security_events (verdict);
             CREATE INDEX IF NOT EXISTS idx_events_primary_category ON security_events (primary_category);
@@ -157,15 +164,35 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_vector_entries_category ON vector_entries (category);",
         )?;
 
+        // Idempotent schema migration for pre-Phase-4 SQLite files missing `dlp_mode`
+        let has_dlp_mode: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(profiles)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            cols.iter().any(|c| c == "dlp_mode")
+        };
+        if !has_dlp_mode {
+            conn.execute(
+                "ALTER TABLE profiles ADD COLUMN dlp_mode TEXT NOT NULL DEFAULT 'off'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE profiles SET dlp_mode = 'redact' WHERE name = 'strict_enterprise'",
+                [],
+            )?;
+        }
+
         Ok(())
     }
 
-    /// Seeds built-in default presets (`default`, `coding_assistant`, `strict_enterprise`) if absent.
+    /// Seeds built-in presets (`default`, `coding_assistant`, `strict_enterprise`, `guards_off`) if absent.
     fn seed_default_profiles(&self) -> Result<()> {
         let presets = [
             RiskProfile::default_preset(),
             RiskProfile::coding_assistant_preset(),
             RiskProfile::strict_enterprise_preset(),
+            RiskProfile::guards_off_preset(),
         ];
 
         for preset in &presets {
@@ -184,6 +211,49 @@ impl Database {
         Ok(())
     }
 
+    fn row_to_risk_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<RiskProfile> {
+        let id: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let description: String = row.get(2)?;
+        let is_active: i64 = row.get(3)?;
+        let is_builtin: i64 = row.get(4)?;
+        let soft_char_limit: i64 = row.get(5)?;
+        let hard_char_limit: i64 = row.get(6)?;
+        let block_threshold: f64 = row.get(7)?;
+        let vector_block_threshold: f64 = row.get(8)?;
+        let vector_flag_threshold: f64 = row.get(9)?;
+        let benign_suppression_threshold: f64 = row.get(10)?;
+        let weights_str: String = row.get(11)?;
+        let muted_str: String = row.get(12)?;
+        let dlp_mode_str: String = row.get(13)?;
+        let created_at: String = row.get(14)?;
+        let updated_at: String = row.get(15)?;
+
+        let category_weights: HashMap<ThreatCategory, f32> =
+            serde_json::from_str(&weights_str).unwrap_or_default();
+        let muted_rule_ids: Vec<String> = serde_json::from_str(&muted_str).unwrap_or_default();
+        let dlp_mode = DlpMode::from_mode_str(&dlp_mode_str).unwrap_or_default();
+
+        Ok(RiskProfile {
+            id,
+            name,
+            description,
+            is_active: is_active != 0,
+            is_builtin: is_builtin != 0,
+            soft_char_limit: soft_char_limit as usize,
+            hard_char_limit: hard_char_limit as usize,
+            block_threshold: block_threshold as f32,
+            vector_block_threshold: vector_block_threshold as f32,
+            vector_flag_threshold: vector_flag_threshold as f32,
+            benign_suppression_threshold: benign_suppression_threshold as f32,
+            dlp_mode,
+            category_weights,
+            muted_rule_ids,
+            created_at,
+            updated_at,
+        })
+    }
+
     fn insert_profile_internal(&self, profile: &RiskProfile) -> Result<()> {
         let conn = self.lock_conn()?;
         let weights_json = serde_json::to_string(&profile.category_weights)?;
@@ -194,8 +264,8 @@ impl Database {
                 id, name, description, is_active, is_builtin,
                 soft_char_limit, hard_char_limit, block_threshold,
                 vector_block_threshold, vector_flag_threshold, benign_suppression_threshold,
-                category_weights, muted_rule_ids, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                category_weights, muted_rule_ids, dlp_mode, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 profile.id,
                 profile.name,
@@ -210,6 +280,7 @@ impl Database {
                 profile.benign_suppression_threshold as f64,
                 weights_json,
                 muted_json,
+                profile.dlp_mode.as_str(),
                 profile.created_at,
                 profile.updated_at,
             ],
@@ -228,53 +299,14 @@ impl Database {
             "SELECT id, name, description, is_active, is_builtin,
                     soft_char_limit, hard_char_limit, block_threshold,
                     vector_block_threshold, vector_flag_threshold, benign_suppression_threshold,
-                    category_weights, muted_rule_ids, created_at, updated_at
+                    category_weights, muted_rule_ids, dlp_mode, created_at, updated_at
              FROM profiles
              WHERE id = ?1 OR name = ?1
              LIMIT 1",
         )?;
 
         let profile = stmt
-            .query_row(params![id_or_name], |row| {
-                let id: String = row.get(0)?;
-                let name: String = row.get(1)?;
-                let description: String = row.get(2)?;
-                let is_active: i64 = row.get(3)?;
-                let is_builtin: i64 = row.get(4)?;
-                let soft_char_limit: i64 = row.get(5)?;
-                let hard_char_limit: i64 = row.get(6)?;
-                let block_threshold: f64 = row.get(7)?;
-                let vector_block_threshold: f64 = row.get(8)?;
-                let vector_flag_threshold: f64 = row.get(9)?;
-                let benign_suppression_threshold: f64 = row.get(10)?;
-                let weights_str: String = row.get(11)?;
-                let muted_str: String = row.get(12)?;
-                let created_at: String = row.get(13)?;
-                let updated_at: String = row.get(14)?;
-
-                let category_weights: HashMap<ThreatCategory, f32> =
-                    serde_json::from_str(&weights_str).unwrap_or_default();
-                let muted_rule_ids: Vec<String> =
-                    serde_json::from_str(&muted_str).unwrap_or_default();
-
-                Ok(RiskProfile {
-                    id,
-                    name,
-                    description,
-                    is_active: is_active != 0,
-                    is_builtin: is_builtin != 0,
-                    soft_char_limit: soft_char_limit as usize,
-                    hard_char_limit: hard_char_limit as usize,
-                    block_threshold: block_threshold as f32,
-                    vector_block_threshold: vector_block_threshold as f32,
-                    vector_flag_threshold: vector_flag_threshold as f32,
-                    benign_suppression_threshold: benign_suppression_threshold as f32,
-                    category_weights,
-                    muted_rule_ids,
-                    created_at,
-                    updated_at,
-                })
-            })
+            .query_row(params![id_or_name], Self::row_to_risk_profile)
             .optional()?;
 
         Ok(profile)
@@ -286,54 +318,13 @@ impl Database {
             "SELECT id, name, description, is_active, is_builtin,
                     soft_char_limit, hard_char_limit, block_threshold,
                     vector_block_threshold, vector_flag_threshold, benign_suppression_threshold,
-                    category_weights, muted_rule_ids, created_at, updated_at
+                    category_weights, muted_rule_ids, dlp_mode, created_at, updated_at
              FROM profiles
              WHERE is_active = 1
              LIMIT 1",
         )?;
 
-        let profile = stmt
-            .query_row([], |row| {
-                let id: String = row.get(0)?;
-                let name: String = row.get(1)?;
-                let description: String = row.get(2)?;
-                let is_active: i64 = row.get(3)?;
-                let is_builtin: i64 = row.get(4)?;
-                let soft_char_limit: i64 = row.get(5)?;
-                let hard_char_limit: i64 = row.get(6)?;
-                let block_threshold: f64 = row.get(7)?;
-                let vector_block_threshold: f64 = row.get(8)?;
-                let vector_flag_threshold: f64 = row.get(9)?;
-                let benign_suppression_threshold: f64 = row.get(10)?;
-                let weights_str: String = row.get(11)?;
-                let muted_str: String = row.get(12)?;
-                let created_at: String = row.get(13)?;
-                let updated_at: String = row.get(14)?;
-
-                let category_weights: HashMap<ThreatCategory, f32> =
-                    serde_json::from_str(&weights_str).unwrap_or_default();
-                let muted_rule_ids: Vec<String> =
-                    serde_json::from_str(&muted_str).unwrap_or_default();
-
-                Ok(RiskProfile {
-                    id,
-                    name,
-                    description,
-                    is_active: is_active != 0,
-                    is_builtin: is_builtin != 0,
-                    soft_char_limit: soft_char_limit as usize,
-                    hard_char_limit: hard_char_limit as usize,
-                    block_threshold: block_threshold as f32,
-                    vector_block_threshold: vector_block_threshold as f32,
-                    vector_flag_threshold: vector_flag_threshold as f32,
-                    benign_suppression_threshold: benign_suppression_threshold as f32,
-                    category_weights,
-                    muted_rule_ids,
-                    created_at,
-                    updated_at,
-                })
-            })
-            .optional()?;
+        let profile = stmt.query_row([], Self::row_to_risk_profile).optional()?;
 
         profile.ok_or_else(|| DbError::NotFound("No active profile configured".to_string()))
     }
@@ -344,51 +335,12 @@ impl Database {
             "SELECT id, name, description, is_active, is_builtin,
                     soft_char_limit, hard_char_limit, block_threshold,
                     vector_block_threshold, vector_flag_threshold, benign_suppression_threshold,
-                    category_weights, muted_rule_ids, created_at, updated_at
+                    category_weights, muted_rule_ids, dlp_mode, created_at, updated_at
              FROM profiles
              ORDER BY is_active DESC, is_builtin DESC, name ASC",
         )?;
 
-        let profile_iter = stmt.query_map([], |row| {
-            let id: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let description: String = row.get(2)?;
-            let is_active: i64 = row.get(3)?;
-            let is_builtin: i64 = row.get(4)?;
-            let soft_char_limit: i64 = row.get(5)?;
-            let hard_char_limit: i64 = row.get(6)?;
-            let block_threshold: f64 = row.get(7)?;
-            let vector_block_threshold: f64 = row.get(8)?;
-            let vector_flag_threshold: f64 = row.get(9)?;
-            let benign_suppression_threshold: f64 = row.get(10)?;
-            let weights_str: String = row.get(11)?;
-            let muted_str: String = row.get(12)?;
-            let created_at: String = row.get(13)?;
-            let updated_at: String = row.get(14)?;
-
-            let category_weights: HashMap<ThreatCategory, f32> =
-                serde_json::from_str(&weights_str).unwrap_or_default();
-            let muted_rule_ids: Vec<String> =
-                serde_json::from_str(&muted_str).unwrap_or_default();
-
-            Ok(RiskProfile {
-                id,
-                name,
-                description,
-                is_active: is_active != 0,
-                is_builtin: is_builtin != 0,
-                soft_char_limit: soft_char_limit as usize,
-                hard_char_limit: hard_char_limit as usize,
-                block_threshold: block_threshold as f32,
-                vector_block_threshold: vector_block_threshold as f32,
-                vector_flag_threshold: vector_flag_threshold as f32,
-                benign_suppression_threshold: benign_suppression_threshold as f32,
-                category_weights,
-                muted_rule_ids,
-                created_at,
-                updated_at,
-            })
-        })?;
+        let profile_iter = stmt.query_map([], Self::row_to_risk_profile)?;
 
         let mut result = Vec::new();
         for p in profile_iter {
@@ -443,8 +395,9 @@ impl Database {
                 benign_suppression_threshold = ?8,
                 category_weights = ?9,
                 muted_rule_ids = ?10,
-                updated_at = ?11
-             WHERE id = ?12 OR name = ?12",
+                dlp_mode = ?11,
+                updated_at = ?12
+             WHERE id = ?13 OR name = ?13",
             params![
                 profile.name,
                 profile.description,
@@ -456,6 +409,7 @@ impl Database {
                 profile.benign_suppression_threshold as f64,
                 weights_json,
                 muted_json,
+                profile.dlp_mode.as_str(),
                 now,
                 id,
             ],
@@ -606,11 +560,7 @@ impl Database {
                 let latency_ms: f64 = row.get(14)?;
                 let created_at: String = row.get(15)?;
 
-                let verdict = if verdict_str == "BLOCKED" {
-                    Verdict::Blocked
-                } else {
-                    Verdict::Passed
-                };
+                let verdict = Verdict::from_verdict_str(&verdict_str);
                 let primary_category = ThreatCategory::from_category_str(&primary_cat_str)
                     .unwrap_or(ThreatCategory::Benign);
                 let matched_signals = serde_json::from_str(&matched_signals_str).unwrap_or_default();
@@ -776,11 +726,7 @@ impl Database {
             let latency_ms: f64 = row.get(14)?;
             let created_at: String = row.get(15)?;
 
-            let verdict = if verdict_str == "BLOCKED" {
-                Verdict::Blocked
-            } else {
-                Verdict::Passed
-            };
+            let verdict = Verdict::from_verdict_str(&verdict_str);
             let primary_category = ThreatCategory::from_category_str(&primary_cat_str)
                 .unwrap_or(ThreatCategory::Benign);
             let matched_signals = serde_json::from_str(&matched_signals_str).unwrap_or_default();
@@ -846,6 +792,7 @@ impl Database {
         )?;
 
         let mut vector_anchor_added = false;
+        let mut vector_entry_id = None;
 
         if action == "false_positive" {
             // Insert benign vector anchor
@@ -861,6 +808,7 @@ impl Database {
                 ],
             )?;
             vector_anchor_added = true;
+            vector_entry_id = Some(vector_id);
 
             // Increment false positive counts for triggered rules
             for sig in &event.matched_signals {
@@ -903,6 +851,7 @@ impl Database {
             notes: notes.map(String::from),
             muted_rule_id,
             vector_anchor_added,
+            vector_entry_id,
         })
     }
 
@@ -1000,6 +949,17 @@ impl Database {
             ],
         )?;
 
+        Ok(())
+    }
+
+    /// Persist a computed embedding vector onto an existing `vector_entries` row.
+    pub fn update_vector_embedding(&self, id: &str, embedding: &[f32]) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let embedding_json = serde_json::to_string(embedding)?;
+        conn.execute(
+            "UPDATE vector_entries SET embedding = ?1 WHERE id = ?2",
+            params![embedding_json, id],
+        )?;
         Ok(())
     }
 
@@ -1244,5 +1204,39 @@ impl Database {
             rule_stats,
             timeline,
         })
+    }
+
+    // -------------------------------------------------------------------------
+    // Runtime Settings Key/Value Persistence
+    // -------------------------------------------------------------------------
+
+    pub fn get_settings_map(&self) -> Result<HashMap<String, String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
+        let iter = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut map = HashMap::new();
+        for item in iter {
+            let (k, v) = item?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    pub fn upsert_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_all_settings(&self) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM settings", [])?;
+        Ok(())
     }
 }

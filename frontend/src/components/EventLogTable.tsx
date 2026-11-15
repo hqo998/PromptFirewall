@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { SecurityEvent, Verdict } from '../types';
-import { ALL_CATEGORIES, formatCategory, formatTime, isEventFlagged } from '../utils/format';
+import { ALL_CATEGORIES, formatCategory, formatTime, isEventFlagged, verdictTagClass } from '../utils/format';
 import { Search, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
 
 type SortField = 'created_at' | 'verdict' | 'risk_score' | 'primary_category' | 'review_status';
@@ -109,6 +109,13 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
             >
               Blocked
             </button>
+            <button
+              type="button"
+              className={`seg-btn ${verdictFilter === 'REDACTED' ? 'active' : ''}`}
+              onClick={() => setVerdictFilter('REDACTED')}
+            >
+              Redacted
+            </button>
           </div>
 
           <select
@@ -202,7 +209,6 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
               </tr>
             ) : (
               filteredEvents.map((ev) => {
-                const isPassed = ev.verdict === 'PASSED';
                 const flagged = isEventFlagged(ev);
                 const pendingReview =
                   flagged && (ev.review_status === 'pending' || ev.review_status === 'unreviewed');
@@ -219,7 +225,7 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
                     </td>
 
                     <td>
-                      <span className={`tag ${isPassed ? 'tag-pass' : 'tag-block'}`}>
+                      <span className={`tag ${verdictTagClass(ev.verdict)}`}>
                         {ev.verdict}
                       </span>
                     </td>
@@ -247,7 +253,14 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
 
                     <td
                       className="mono tabular"
-                      style={{ color: isPassed ? 'var(--text-secondary)' : 'var(--block)' }}
+                      style={{
+                        color:
+                          ev.verdict === 'PASSED'
+                            ? 'var(--text-secondary)'
+                            : ev.verdict === 'REDACTED'
+                            ? 'var(--warn)'
+                            : 'var(--block)',
+                      }}
                     >
                       {(ev.risk_score ?? 0).toFixed(2)}
                     </td>

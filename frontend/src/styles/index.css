@@ -1,4 +1,4 @@
-/* Baffle (AI Firewall) — Precision Operate Design System */
+/* Prompt Firewall — Precision Operate Design System */
 :root {
   color-scheme: dark;
 
@@ -567,6 +567,32 @@ pre,
   background: var(--accent-bg);
   border-color: var(--accent-border);
   color: var(--accent-text);
+}
+
+.confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding: 0.55rem 0.85rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--warn-border);
+  background-color: var(--warn-bg);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+}
+
+.confirm-bar-text {
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.confirm-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
 }
 
 /* Toolbars, Inputs, Buttons */
