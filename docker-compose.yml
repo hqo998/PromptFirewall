@@ -4,10 +4,10 @@ services:
     ports:
       - "3000:3000"
     volumes:
-      - ai_firewall_data:/data
+      - prompt_firewall_data:/data
     environment:
-      - RUST_LOG=ai_firewall=info,tower_http=info
+      - RUST_LOG=prompt_firewall=info,tower_http=info
     restart: unless-stopped
 
 volumes:
-  ai_firewall_data:
+  prompt_firewall_data:

@@ -417,7 +417,7 @@ def test_pairwise_payload_extraction_and_length_check_system_ignored(live_client
     Interaction 14: System prompt length (> 1000 chars) is ignored by payload
     extractor; only user and tool messages are evaluated against soft limit.
     """
-    long_system_prompt = "You are an enterprise enterprise AI firewall assistant operating under strict guidance. " * 20
+    long_system_prompt = "You are an enterprise enterprise Prompt Firewall assistant operating under strict guidance. " * 20
     assert len(long_system_prompt) > 1500
 
     messages = [

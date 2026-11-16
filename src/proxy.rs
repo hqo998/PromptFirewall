@@ -405,7 +405,7 @@ fn require_upstream_base_url(cfg: &Config) -> Result<&str, Response> {
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
                     "error": {
-                        "message": "UPSTREAM_LLM_URL is not configured on this AI Firewall instance",
+                        "message": "UPSTREAM_LLM_URL is not configured on this Prompt Firewall instance",
                         "type": "service_unavailable",
                         "code": "upstream_not_configured"
                     }
@@ -531,7 +531,7 @@ pub async fn chat_completions_proxy_handler(
             StatusCode::FORBIDDEN,
             Json(json!({
                 "error": {
-                    "message": "Inbound request blocked by AI Firewall",
+                    "message": "Inbound request blocked by Prompt Firewall",
                     "type": "firewall_blocked",
                     "code": "prompt_blocked",
                     "event_id": inbound.event_id,
@@ -639,7 +639,7 @@ pub async fn chat_completions_proxy_handler(
                         StatusCode::FORBIDDEN,
                         Json(json!({
                             "error": {
-                                "message": "Assistant output blocked by AI Firewall",
+                                "message": "Assistant output blocked by Prompt Firewall",
                                 "type": "firewall_blocked",
                                 "code": "output_blocked",
                                 "event_id": out_res.event_id,

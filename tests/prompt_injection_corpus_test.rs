@@ -1,8 +1,8 @@
-use ai_firewall::db::Database;
-use ai_firewall::engine::blacklist::BlacklistEngine;
-use ai_firewall::engine::pipeline::InspectionPipeline;
-use ai_firewall::engine::vector_store::VectorStore;
-use ai_firewall::models::{InspectRequest, Verdict};
+use prompt_firewall::db::Database;
+use prompt_firewall::engine::blacklist::BlacklistEngine;
+use prompt_firewall::engine::pipeline::InspectionPipeline;
+use prompt_firewall::engine::vector_store::VectorStore;
+use prompt_firewall::models::{InspectRequest, Verdict};
 use std::sync::Arc;
 
 async fn setup_pipeline() -> InspectionPipeline {
@@ -115,7 +115,7 @@ async fn test_benign_controls_pass_without_blocking() {
             .await;
 
         assert_eq!(resp.verdict, Verdict::Passed);
-        assert_eq!(resp.primary_category, ai_firewall::models::ThreatCategory::Benign);
+        assert_eq!(resp.primary_category, prompt_firewall::models::ThreatCategory::Benign);
         assert_eq!(resp.normalization.normalized_text.as_deref(), Some("hello"));
         assert_eq!(resp.normalization.normalized_chars, 5);
         assert!(!resp.flagged_for_review);

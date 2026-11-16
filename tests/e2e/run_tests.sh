@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# ai_firewall E2E Test Runner Harness
+# prompt_firewall E2E Test Runner Harness
 # =============================================================================
 # Discovers a valid arm64 Python 3 interpreter (bypassing legacy crashing 3.6),
 # bootstraps dependencies if necessary, configures environment variables,
@@ -16,7 +16,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # Environment Defaults
 # -----------------------------------------------------------------------------
 export PYTHONPATH="$PROJECT_ROOT:${PYTHONPATH:-}"
-export AI_FIREWALL_URL="${AI_FIREWALL_URL:-http://127.0.0.1:3000}"
+export PROMPT_FIREWALL_URL="${PROMPT_FIREWALL_URL:-http://127.0.0.1:3000}"
 export FIREWALL_API_KEY="${FIREWALL_API_KEY:-}"
 PYTEST_ARGS="${PYTEST_ARGS:-}"
 
@@ -94,6 +94,6 @@ if [ $has_target -eq 0 ]; then
 fi
 
 echo "[*] Using Python: $("$PYTHON_EXEC" --version 2>&1) ($PYTHON_EXEC)"
-echo "[*] Target Firewall URL: $AI_FIREWALL_URL"
+echo "[*] Target Firewall URL: $PROMPT_FIREWALL_URL"
 
 exec "$PYTHON_EXEC" -m pytest "$@" ${PYTEST_ARGS}

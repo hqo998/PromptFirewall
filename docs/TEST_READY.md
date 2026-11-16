@@ -2,7 +2,7 @@
 
 ## Test Runner
 - Command: `./tests/e2e/run_tests.sh` (or `python3 -m pytest tests/e2e/ -v`)
-- Expected: All tests pass with exit code 0 (live integration tests safely skip when backend server is offline; execute 100% live when `AI_FIREWALL_URL` or server binary is active).
+- Expected: All tests pass with exit code 0 (live integration tests safely skip when backend server is offline; execute 100% live when `PROMPT_FIREWALL_URL` or server binary is active).
 
 ## Coverage Summary
 | Tier | Count | Description |

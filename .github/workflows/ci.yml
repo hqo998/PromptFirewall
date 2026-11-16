@@ -1,4 +1,4 @@
-name: AI Firewall CI
+name: Prompt Firewall CI
 
 on:
   push:

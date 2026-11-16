@@ -925,11 +925,11 @@ async fn spa_fallback_handler(
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AI Firewall Dashboard</title>
+    <title>Prompt Firewall Dashboard</title>
 </head>
 <body>
     <div id="root">
-        <h1>AI Firewall Dashboard</h1>
+        <h1>Prompt Firewall Dashboard</h1>
     </div>
 </body>
 </html>"#;

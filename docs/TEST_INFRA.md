@@ -1,4 +1,4 @@
-# E2E Test Infra: ai_firewall
+# E2E Test Infra: prompt_firewall
 
 ## Test Philosophy
 - Opaque-box, requirement-driven. No dependency on implementation internals or private crate structures.
@@ -37,7 +37,7 @@
 ## Test Architecture
 - Test runner: `pytest` test suite located in `tests/e2e/`, runnable via `./tests/e2e/run_tests.sh` or `python3 -m pytest tests/e2e/ -v`.
 - Invocations & Environment:
-  - `AI_FIREWALL_URL`: Target base URL (default: `http://127.0.0.1:3000`).
+  - `PROMPT_FIREWALL_URL`: Target base URL (default: `http://127.0.0.1:3000`).
   - Auto-spawning test runner option: Can run against an existing running server or automatically launch the binary if built.
 - Directory Layout:
   ```

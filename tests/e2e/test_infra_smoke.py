@@ -1,5 +1,5 @@
 """
-Smoke and infrastructure tests for ai_firewall E2E testing framework.
+Smoke and infrastructure tests for prompt_firewall E2E testing framework.
 
 Verifies:
 - FirewallClient request serialization (prompt vs chat messages, role filtering).
@@ -491,7 +491,7 @@ def test_mock_server_static_serving(mock_client: FirewallClient) -> None:
     resp_root = mock_client.check_static("/")
     assert resp_root.status_code == 200
     assert "text/html" in resp_root.headers.get("Content-Type", "")
-    assert "AI Firewall Dashboard" in resp_root.text
+    assert "Prompt Firewall Dashboard" in resp_root.text
 
     # 2. SPA client-side route fallback
     resp_spa = mock_client.check_static("/dashboard")

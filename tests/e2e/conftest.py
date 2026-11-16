@@ -1,8 +1,8 @@
 """
-Pytest configuration and shared fixtures for ai_firewall E2E tests.
+Pytest configuration and shared fixtures for prompt_firewall E2E tests.
 
 Provides:
-- Command-line and environment variable options (AI_FIREWALL_URL, FIREWALL_API_KEY).
+- Command-line and environment variable options (PROMPT_FIREWALL_URL, FIREWALL_API_KEY).
 - Dynamic pytest markers (tier1, tier2, tier3, tier4, smoke, live).
 - `client` and `live_client` fixtures with graceful offline skipping.
 - `EventCollector` helper for background SSE stream assertions.
@@ -39,14 +39,14 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--firewall-url",
         "--url",
         action="store",
-        default=os.environ.get("AI_FIREWALL_URL", "http://127.0.0.1:3000"),
-        help="Base URL for the running ai_firewall instance (default: http://127.0.0.1:3000)",
+        default=os.environ.get("PROMPT_FIREWALL_URL", "http://127.0.0.1:3000"),
+        help="Base URL for the running prompt_firewall instance (default: http://127.0.0.1:3000)",
     )
     parser.addoption(
         "--api-key",
         action="store",
         default=os.environ.get("FIREWALL_API_KEY", None),
-        help="Bearer API key for ai_firewall authentication if required",
+        help="Bearer API key for prompt_firewall authentication if required",
     )
 
 
@@ -56,7 +56,7 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "tier3: Vector similarity and benign suppression tests")
     config.addinivalue_line("markers", "tier4: Profiles and false-flag refinement tests")
     config.addinivalue_line("markers", "smoke: Test infrastructure and client verification tests")
-    config.addinivalue_line("markers", "live: Tests requiring an active, running ai_firewall server")
+    config.addinivalue_line("markers", "live: Tests requiring an active, running prompt_firewall server")
 
 
 # -----------------------------------------------------------------------------
@@ -65,7 +65,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.fixture(scope="session")
 def base_url(request: pytest.FixtureRequest) -> str:
-    url = request.config.getoption("--firewall-url") or os.environ.get("AI_FIREWALL_URL", "http://127.0.0.1:3000")
+    url = request.config.getoption("--firewall-url") or os.environ.get("PROMPT_FIREWALL_URL", "http://127.0.0.1:3000")
     return url.rstrip("/")
 
 
@@ -118,7 +118,7 @@ def _probe_health(url: str, timeout: float = 1.0) -> Optional[Dict[str, Any]]:
 @pytest.fixture(scope="session")
 def live_server(base_url: str) -> Generator[ServerInfo, None, None]:
     """
-    Checks if an ai_firewall instance is running at base_url.
+    Checks if an prompt_firewall instance is running at base_url.
     If not running, checks if compiled binary exists and auto-spawns it if enabled.
     Yields ServerInfo indicating whether the server is available.
     """
@@ -133,9 +133,9 @@ def live_server(base_url: str) -> Generator[ServerInfo, None, None]:
     # 2. Check if auto-spawning is permitted and binary exists
     auto_spawn = os.environ.get("AUTO_SPAWN_SERVER", "1") != "0"
     binary_candidates = [
-        os.environ.get("AI_FIREWALL_BIN", ""),
-        "target/release/ai_firewall",
-        "target/debug/ai_firewall",
+        os.environ.get("PROMPT_FIREWALL_BIN", ""),
+        "target/release/prompt_firewall",
+        "target/debug/prompt_firewall",
     ]
     spawned_proc: Optional[subprocess.Popen] = None
 
@@ -200,7 +200,7 @@ def live_client(client: FirewallClient, live_server: ServerInfo) -> FirewallClie
     """
     if not live_server.available:
         pytest.skip(
-            f"Live ai_firewall server is not reachable at {live_server.base_url}; skipping live integration test"
+            f"Live prompt_firewall server is not reachable at {live_server.base_url}; skipping live integration test"
         )
     return client
 
@@ -311,7 +311,7 @@ def test_profile(live_client: FirewallClient) -> Generator[Dict[str, Any], None,
 
 class MockFirewallRequestHandler(BaseHTTPRequestHandler):
     """
-    Standard-library HTTP mock request handler simulating all ai_firewall endpoints.
+    Standard-library HTTP mock request handler simulating all prompt_firewall endpoints.
     Allows full offline testing of serialization, response parsing, and error wrapping.
     """
 
@@ -446,7 +446,7 @@ class MockFirewallRequestHandler(BaseHTTPRequestHandler):
                 "primary_category": "benign",
             })
         elif path in ("/", "/index.html", "/dashboard", "/playground"):
-            content = b"<!DOCTYPE html><html><head><title>AI Firewall</title></head><body>AI Firewall Dashboard</body></html>"
+            content = b"<!DOCTYPE html><html><head><title>Prompt Firewall</title></head><body>Prompt Firewall Dashboard</body></html>"
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(content)))
@@ -623,7 +623,7 @@ class MockFirewallServer:
 
 @pytest.fixture(scope="session")
 def mock_server() -> Generator[MockFirewallServer, None, None]:
-    """Yields an in-process mock HTTP server simulating ai_firewall endpoints."""
+    """Yields an in-process mock HTTP server simulating prompt_firewall endpoints."""
     srv = MockFirewallServer().start()
     try:
         yield srv

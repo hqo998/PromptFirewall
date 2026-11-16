@@ -1,9 +1,9 @@
 """
-Tier 2 Boundary & Corner Cases Test Suite for ai_firewall.
+Tier 2 Boundary & Corner Cases Test Suite for prompt_firewall.
 
 Methodology:
 - Category-Partition + Boundary Value Analysis (BVA) + Robustness & Corner Testing.
-- Exercises the public boundaries of the ai_firewall service opaque-box via HTTP and SSE clients.
+- Exercises the public boundaries of the prompt_firewall service opaque-box via HTTP and SSE clients.
 - Covers features F01 through F25 with >=5 boundary/corner test cases each (126 tests total).
 - All tests are marked with `@pytest.mark.tier2`.
 """

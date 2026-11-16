@@ -1,4 +1,4 @@
-use ai_firewall::engine::normalizer::{normalize, MAX_PASSES};
+use prompt_firewall::engine::normalizer::{normalize, MAX_PASSES};
 
 #[test]
 fn test_unicode_nfkc_normalization() {

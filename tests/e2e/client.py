@@ -1,5 +1,5 @@
 """
-FirewallClient - Opaque-box HTTP & SSE client for ai_firewall.
+FirewallClient - Opaque-box HTTP & SSE client for prompt_firewall.
 
 Provides full coverage for public REST endpoints, Server-Sent Events (SSE) streaming,
 and static file serving with structured responses and an expressive error hierarchy.
@@ -152,7 +152,7 @@ class InspectResponse:
 
 class FirewallClient:
     """
-    Opaque-box HTTP/SSE client for interacting with ai_firewall.
+    Opaque-box HTTP/SSE client for interacting with prompt_firewall.
 
     Handles connection pooling, authentication header injection, timeout defaults,
     error mapping, and SSE event streaming.

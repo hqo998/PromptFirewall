@@ -30,7 +30,7 @@ impl Default for Config {
         Self {
             host: "127.0.0.1".to_string(),
             port: 3000,
-            database_path: "ai_firewall.db".to_string(),
+            database_path: "prompt_firewall.db".to_string(),
             corpus_path: "data/attack_corpus.jsonl".to_string(),
             frontend_dist_dir: "frontend/dist".to_string(),
             inspect_timeout_ms: 500,
@@ -254,7 +254,7 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.host, "127.0.0.1");
         assert_eq!(config.port, 3000);
-        assert_eq!(config.database_path, "ai_firewall.db");
+        assert_eq!(config.database_path, "prompt_firewall.db");
         assert_eq!(config.corpus_path, "data/attack_corpus.jsonl");
         assert_eq!(config.frontend_dist_dir, "frontend/dist");
         assert_eq!(config.inspect_timeout_ms, 500);

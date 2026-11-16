@@ -3,5 +3,5 @@
 .pytest_cache/
 .venv/
 frontend/node_modules/
-ai_firewall.db*
+prompt_firewall.db*
 graphify-out/

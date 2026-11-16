@@ -5,5 +5,5 @@ frontend/dist/
 .venv/
 .pytest_cache/
 .git/
-ai_firewall.db*
+prompt_firewall.db*
 tests/

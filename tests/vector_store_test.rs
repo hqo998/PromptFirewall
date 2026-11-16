@@ -1,6 +1,6 @@
-use ai_firewall::db::Database;
-use ai_firewall::engine::vector_store::{chunk_text, VectorStore};
-use ai_firewall::models::{RiskProfile, ThreatCategory, VectorEntry};
+use prompt_firewall::db::Database;
+use prompt_firewall::engine::vector_store::{chunk_text, VectorStore};
+use prompt_firewall::models::{RiskProfile, ThreatCategory, VectorEntry};
 
 #[test]
 fn test_model_prewarming_and_embedding_dimension() {

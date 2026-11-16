@@ -1,11 +1,11 @@
-use ai_firewall::api::{create_router, AppState};
-use ai_firewall::config::Config;
-use ai_firewall::db::Database;
-use ai_firewall::engine::blacklist::BlacklistEngine;
-use ai_firewall::engine::classifier::{OnnxPromptClassifier, PromptClassifier};
-use ai_firewall::engine::pipeline::InspectionPipeline;
-use ai_firewall::engine::session::SessionTracker;
-use ai_firewall::engine::vector_store::VectorStore;
+use prompt_firewall::api::{create_router, AppState};
+use prompt_firewall::config::Config;
+use prompt_firewall::db::Database;
+use prompt_firewall::engine::blacklist::BlacklistEngine;
+use prompt_firewall::engine::classifier::{OnnxPromptClassifier, PromptClassifier};
+use prompt_firewall::engine::pipeline::InspectionPipeline;
+use prompt_firewall::engine::session::SessionTracker;
+use prompt_firewall::engine::vector_store::VectorStore;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "ai_firewall=info,tower_http=info".into()),
+                .unwrap_or_else(|_| "prompt_firewall=info,tower_http=info".into()),
         )
         .init();
 
@@ -162,13 +162,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 9. Bind TCP listener and serve
     let addr = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("AI Firewall listening on http://{}", addr);
+    tracing::info!("Prompt Firewall listening on http://{}", addr);
 
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
-    tracing::info!("AI Firewall shutdown cleanly");
+    tracing::info!("Prompt Firewall shutdown cleanly");
     Ok(())
 }
 

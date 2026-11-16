@@ -1,6 +1,6 @@
-use ai_firewall::engine::blacklist::BlacklistEngine;
-use ai_firewall::engine::normalizer::normalize;
-use ai_firewall::models::{RiskProfile, ThreatCategory};
+use prompt_firewall::engine::blacklist::BlacklistEngine;
+use prompt_firewall::engine::normalizer::normalize;
+use prompt_firewall::models::{RiskProfile, ThreatCategory};
 use std::time::Instant;
 
 #[test]

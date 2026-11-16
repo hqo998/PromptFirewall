@@ -1,5 +1,5 @@
 """
-Tier 1: Feature Coverage Test Suite for ai_firewall.
+Tier 1: Feature Coverage Test Suite for prompt_firewall.
 
 Covers all 25 system features (F01 through F25) as enumerated in docs/TEST_INFRA.md:
 - F01: Payload Extraction
@@ -1172,4 +1172,4 @@ class TestF25AxumStaticServing:
         resp = mock_client.check_static("/")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("Content-Type", "")
-        assert "AI Firewall Dashboard" in resp.text
+        assert "Prompt Firewall Dashboard" in resp.text

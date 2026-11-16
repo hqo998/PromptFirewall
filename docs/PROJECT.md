@@ -1,4 +1,4 @@
-# Project: ai_firewall
+# Project: prompt_firewall
 
 ## Architecture
 Real-time prompt inspection engine and security dashboard that evaluates untrusted AI prompts before they reach language models.
@@ -102,7 +102,7 @@ Weighted Risk Fusion & Confidence Calibration -> Verdict (PASSED / BLOCKED)
 
 ## Code Layout
 ```
-ai_firewall/
+prompt_firewall/
 ├── Cargo.toml
 ├── Cargo.lock
 ├── data/

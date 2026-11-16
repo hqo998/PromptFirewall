@@ -1,5 +1,5 @@
 [package]
-name = "ai_firewall"
+name = "prompt_firewall"
 version = "0.1.0"
 edition = "2024"
 
@@ -7,11 +7,11 @@ edition = "2024"
 unused_dependencies = "allow"
 
 [lib]
-name = "ai_firewall"
+name = "prompt_firewall"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ai_firewall"
+name = "prompt_firewall"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,5 +1,5 @@
-use ai_firewall::db::Database;
-use ai_firewall::models::{
+use prompt_firewall::db::Database;
+use prompt_firewall::models::{
     DlpMode, EventFilter, MatchedSignal, RiskProfile, SecurityEvent, ThreatCategory, VectorEntry,
     VectorMatch, Verdict,
 };

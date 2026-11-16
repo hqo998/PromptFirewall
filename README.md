@@ -178,7 +178,7 @@ Settings can be configured via environment variables at startup or updated live 
 |---|---|---|
 | `HOST` | `127.0.0.1` | Server bind address (`0.0.0.0` in Docker) |
 | `PORT` | `3000` | HTTP port |
-| `DATABASE_PATH` | `ai_firewall.db` | Local SQLite database file |
+| `DATABASE_PATH` | `prompt_firewall.db` | Local SQLite database file |
 | `CORPUS_PATH` | `data/attack_corpus.jsonl` | Seed attack examples loaded on startup |
 | `FRONTEND_DIST_DIR` | `frontend/dist` | Path to built frontend assets |
 | `INSPECT_TIMEOUT_MS` | `500` | Max inspection time in milliseconds before failing safe (`BLOCKED`) |

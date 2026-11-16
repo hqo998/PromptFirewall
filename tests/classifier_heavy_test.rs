@@ -5,13 +5,13 @@
 //! Run manually with:
 //! `cargo test --test classifier_heavy_test -- --ignored --nocapture`
 
-use ai_firewall::config::Config;
-use ai_firewall::db::Database;
-use ai_firewall::engine::blacklist::BlacklistEngine;
-use ai_firewall::engine::classifier::{OnnxPromptClassifier, PromptClassifier};
-use ai_firewall::engine::pipeline::InspectionPipeline;
-use ai_firewall::engine::vector_store::VectorStore;
-use ai_firewall::models::{InspectRequest, Verdict};
+use prompt_firewall::config::Config;
+use prompt_firewall::db::Database;
+use prompt_firewall::engine::blacklist::BlacklistEngine;
+use prompt_firewall::engine::classifier::{OnnxPromptClassifier, PromptClassifier};
+use prompt_firewall::engine::pipeline::InspectionPipeline;
+use prompt_firewall::engine::vector_store::VectorStore;
+use prompt_firewall::models::{InspectRequest, Verdict};
 use std::path::Path;
 use std::sync::Arc;
 

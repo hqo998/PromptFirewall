@@ -13,7 +13,7 @@ web
 
 ## Product Purpose
 
-AI Firewall evaluates untrusted user and tool prompts in real time before they reach language models, and gives engineering and security operators a shared console to inspect verdicts, triage edge cases, and tune detection policies. Success means stopping prompt injection and payload attacks with minimal latency and low false-positive friction.
+Prompt Firewall evaluates untrusted user and tool prompts in real time before they reach language models, and gives engineering and security operators a shared console to inspect verdicts, triage edge cases, and tune detection policies. Success means stopping prompt injection and payload attacks with minimal latency and low false-positive friction.
 
 ## Positioning
 
@@ -38,7 +38,7 @@ Local-first, deterministic + semantic prompt inspection with zero external LLM-a
 
 ## Brand Commitments
 
-- **Product Name:** `Prompt Firewall` (AI Firewall operator console)
+- **Product Name:** `Prompt Firewall` (Prompt Firewall operator console)
 
 ## Evidence on Hand
 
