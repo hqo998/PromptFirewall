@@ -394,29 +394,60 @@ impl SseProxyState {
     }
 }
 
+/// Returns the trimmed upstream base URL or a 503 OpenAI-style error response if unset.
+fn require_upstream_base_url(cfg: &Config) -> Result<&str, Response> {
+    cfg.upstream_llm_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": {
+                        "message": "UPSTREAM_LLM_URL is not configured on this AI Firewall instance",
+                        "type": "service_unavailable",
+                        "code": "upstream_not_configured"
+                    }
+                })),
+            )
+                .into_response()
+        })
+}
+
+fn upstream_unreachable_response(err: impl std::fmt::Display) -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({
+            "error": {
+                "message": format!("Upstream LLM request failed: {}", err),
+                "type": "upstream_error",
+                "code": "upstream_unreachable"
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn relay_upstream_error(upstream_resp: reqwest::Response) -> Response {
+    let status =
+        StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let body_text = upstream_resp.text().await.unwrap_or_default();
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body_text) {
+        return (status, Json(parsed)).into_response();
+    }
+    (status, body_text).into_response()
+}
+
 pub async fn chat_completions_proxy_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(mut payload): Json<serde_json::Value>,
 ) -> Response {
     let live_cfg = state.current_config();
-    let Some(raw_base_url) = live_cfg
-        .upstream_llm_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": {
-                    "message": "UPSTREAM_LLM_URL is not configured on this AI Firewall instance",
-                    "type": "service_unavailable",
-                    "code": "upstream_not_configured"
-                }
-            })),
-        )
-            .into_response();
+    let raw_base_url = match require_upstream_base_url(&live_cfg) {
+        Ok(url) => url,
+        Err(resp) => return resp,
     };
 
     let profile_header = header_str(&headers, "x-firewall-profile");
@@ -535,30 +566,12 @@ pub async fn chat_completions_proxy_handler(
 
     let upstream_resp = match req_builder.send().await {
         Ok(resp) => resp,
-        Err(err) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "error": {
-                        "message": format!("Upstream LLM request failed: {}", err),
-                        "type": "upstream_error",
-                        "code": "upstream_unreachable"
-                    }
-                })),
-            )
-                .into_response();
-        }
+        Err(err) => return upstream_unreachable_response(err),
     };
 
     let upstream_status = upstream_resp.status();
     if !upstream_status.is_success() {
-        let status =
-            StatusCode::from_u16(upstream_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let body_text = upstream_resp.text().await.unwrap_or_default();
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body_text) {
-            return (status, Json(parsed)).into_response();
-        }
-        return (status, body_text).into_response();
+        return relay_upstream_error(upstream_resp).await;
     }
 
     let resolved_profile = profile_header
@@ -760,5 +773,50 @@ pub async fn test_upstream_handler(
                 "message": format!("Connection failed: {}", err),
             }))
         }
+    }
+}
+
+/// Proxies `GET /v1/models` (and `/models`) to the configured upstream LLM provider so OpenAI-compatible UIs can discover models.
+pub async fn models_proxy_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let live_cfg = state.current_config();
+    let raw_base_url = match require_upstream_base_url(&live_cfg) {
+        Ok(url) => url,
+        Err(resp) => return resp,
+    };
+
+    let upstream_url = build_upstream_endpoint(raw_base_url, "models");
+    let mut req_builder = proxy_http_client()
+        .get(&upstream_url)
+        .timeout(Duration::from_millis(live_cfg.upstream_timeout_ms));
+
+    if let Some(auth_val) = resolve_upstream_auth(&headers, &live_cfg) {
+        req_builder = req_builder.header(header::AUTHORIZATION, auth_val);
+    }
+
+    let upstream_resp = match req_builder.send().await {
+        Ok(resp) => resp,
+        Err(err) => return upstream_unreachable_response(err),
+    };
+
+    if !upstream_resp.status().is_success() {
+        return relay_upstream_error(upstream_resp).await;
+    }
+
+    match upstream_resp.json::<serde_json::Value>().await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": {
+                    "message": format!("Invalid JSON response from upstream LLM: {}", err),
+                    "type": "upstream_error",
+                    "code": "invalid_upstream_response"
+                }
+            })),
+        )
+            .into_response(),
     }
 }

@@ -9,7 +9,7 @@ use crate::models::{
     DlpMode, EventFilter, InspectRequest, InspectResponse, MetricsSummary, OutputInspectRequest,
     OutputInspectResponse, RiskProfile, RuleStat, SecurityEvent, ThreatCategory,
 };
-use crate::proxy::{chat_completions_proxy_handler, test_upstream_handler};
+use crate::proxy::{chat_completions_proxy_handler, models_proxy_handler, test_upstream_handler};
 use axum::{
     extract::{Path, Query, Request, State},
     http::{header, StatusCode},
@@ -950,6 +950,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/v1/inspect", post(inspect_handler))
         .route("/v1/inspect/output", post(inspect_output_handler))
         .route("/v1/chat/completions", post(chat_completions_proxy_handler))
+        .route("/v1/models", get(models_proxy_handler))
+        .route("/models", get(models_proxy_handler))
         .route("/v1/health", get(health_handler))
         .route("/v1/corpus", post(add_corpus_handler))
         .route("/api/events/stream", get(sse_handler))

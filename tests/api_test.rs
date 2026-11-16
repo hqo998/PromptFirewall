@@ -1471,6 +1471,14 @@ async fn test_openai_chat_completions_proxy_json_and_streaming() {
             .to_string(),
         ))
         .unwrap();
+    let models_req_503 = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .body(Body::empty())
+        .unwrap();
+    let models_resp_503 = unconfigured_app.clone().oneshot(models_req_503).await.unwrap();
+    assert_eq!(models_resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
     let resp_503 = unconfigured_app.oneshot(req_503).await.unwrap();
     assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
 
@@ -1823,6 +1831,28 @@ async fn test_runtime_settings_crud_persistence_masking_and_live_proxy() {
         serde_json::from_slice(&to_bytes(probe_resp.into_body(), usize::MAX).await.unwrap())
             .unwrap();
     assert_eq!(probe_body["ok"], true);
+
+    // 6b. GET /v1/models proxies upstream model list for OpenAI-compatible UIs
+    let models_req = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .body(Body::empty())
+        .unwrap();
+    let models_resp = app.clone().oneshot(models_req).await.unwrap();
+    assert_eq!(models_resp.status(), StatusCode::OK);
+    let models_body: Value =
+        serde_json::from_slice(&to_bytes(models_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(models_body["data"][0]["id"], "mock-gpt");
+
+    // Also verify /models alias works for clients omitting /v1
+    let models_alias_req = Request::builder()
+        .method("GET")
+        .uri("/models")
+        .body(Body::empty())
+        .unwrap();
+    let models_alias_resp = app.clone().oneshot(models_alias_req).await.unwrap();
+    assert_eq!(models_alias_resp.status(), StatusCode::OK);
 
     // 7. POST /v1/chat/completions immediately routes to newly saved upstream URL with saved key
     let proxy_req = Request::builder()
