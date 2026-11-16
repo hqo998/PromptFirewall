@@ -1,4 +1,4 @@
-# Prompt Firewall (`ai_firewall`)
+# <img src="frontend/public/favicon.svg" width="28" height="28" align="top" alt="Prompt Firewall logo" /> Prompt Firewall
 
 A local-first, real-time AI security firewall and operator console built with Rust and React. Prompt Firewall inspects untrusted user prompts, tool calls, and AI responses before they reach or leave your language models—running entirely on your machine without calling external AI services.
 

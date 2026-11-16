@@ -1,7 +1,7 @@
 """
 Tier 1: Feature Coverage Test Suite for ai_firewall.
 
-Covers all 25 system features (F01 through F25) as enumerated in TEST_INFRA.md:
+Covers all 25 system features (F01 through F25) as enumerated in docs/TEST_INFRA.md:
 - F01: Payload Extraction
 - F02: Fail-Closed Timeout
 - F03: Unicode NFKC Normalization
