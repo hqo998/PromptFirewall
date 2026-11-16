@@ -51,6 +51,11 @@ Switch between built-in security presets (`default`, `coding_assistant`, `strict
 
 ![Risk Profiles](docs/screenshots/risk-profiles.png)
 
+### Drop-In OpenAI Proxy (Open WebUI + Ollama)
+Connect any OpenAI-compatible client (such as Open WebUI) to `/v1` in front of local Ollama or cloud models—allowing safe prompts through while intercepting prompt injections in real time.
+
+![Open WebUI + Ollama Proxy](docs/screenshots/open-webui-proxy.png)
+
 ## Quick Start
 
 ### Option 1: Docker Compose (Recommended)
