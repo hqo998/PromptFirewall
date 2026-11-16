@@ -1,10 +1,52 @@
 import React, { useState, useMemo } from 'react';
 import { SecurityEvent, Verdict } from '../types';
-import { ALL_CATEGORIES, formatCategory, formatTime, isEventFlagged, verdictTagClass } from '../utils/format';
+import {
+  ALL_CATEGORIES,
+  compareEvents,
+  EventSortField,
+  formatCategory,
+  formatTime,
+  isEventFlagged,
+  matchesEventSearch,
+  SortDir,
+  verdictTagClass,
+} from '../utils/format';
 import { Search, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
 
-type SortField = 'created_at' | 'verdict' | 'risk_score' | 'primary_category' | 'review_status';
-type SortDir = 'asc' | 'desc';
+interface SortHeaderProps {
+  field: EventSortField;
+  label: string;
+  activeField: EventSortField;
+  sortDir: SortDir;
+  onToggle: (field: EventSortField) => void;
+  width?: number;
+}
+
+export const SortableTh: React.FC<SortHeaderProps> = ({
+  field,
+  label,
+  activeField,
+  sortDir,
+  onToggle,
+  width,
+}) => {
+  const isActive = activeField === field;
+  const ariaSort = isActive ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined;
+  return (
+    <th scope="col" aria-sort={ariaSort} style={width ? { width } : undefined}>
+      <button type="button" className="th-sort-btn" onClick={() => onToggle(field)}>
+        {label}{' '}
+        {!isActive ? (
+          <ArrowUpDown size={11} aria-hidden="true" style={{ opacity: 0.4 }} />
+        ) : sortDir === 'asc' ? (
+          <ArrowUp size={11} aria-hidden="true" />
+        ) : (
+          <ArrowDown size={11} aria-hidden="true" />
+        )}
+      </button>
+    </th>
+  );
+};
 
 interface EventLogTableProps {
   events: SecurityEvent[];
@@ -21,10 +63,10 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [onlyFlagged, setOnlyFlagged] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [sortField, setSortField] = useState<SortField>('created_at');
+  const [sortField, setSortField] = useState<EventSortField>('created_at');
   const [sortDir, setSortDir] = useState<SortDir>('desc');
 
-  const toggleSort = (field: SortField) => {
+  const toggleSort = (field: EventSortField) => {
     if (sortField === field) {
       setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
     } else {
@@ -33,54 +75,17 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
     }
   };
 
-  const getAriaSort = (field: SortField): 'ascending' | 'descending' | undefined => {
-    if (sortField !== field) return undefined;
-    return sortDir === 'asc' ? 'ascending' : 'descending';
-  };
-
-  const renderSortIcon = (field: SortField) => {
-    if (sortField !== field) return <ArrowUpDown size={11} aria-hidden="true" style={{ opacity: 0.4 }} />;
-    return sortDir === 'asc'
-      ? <ArrowUp size={11} aria-hidden="true" />
-      : <ArrowDown size={11} aria-hidden="true" />;
-  };
-
   const filteredEvents = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
-
-    const filtered = events.filter((ev) => {
-      if (verdictFilter !== 'ALL' && ev.verdict !== verdictFilter) return false;
-      if (categoryFilter !== 'ALL' && ev.primary_category !== categoryFilter) return false;
-      if (onlyFlagged && !isEventFlagged(ev)) return false;
-
-      if (query) {
-        const matchesPrompt = ev.raw_prompt?.toLowerCase().includes(query);
-        const matchesId = ev.id.toLowerCase().includes(query);
-        const matchesCategory = ev.primary_category.toLowerCase().includes(query);
-        const matchesRule = ev.matched_signals?.some(
-          (s) => s.rule_id.toLowerCase().includes(query) || s.description.toLowerCase().includes(query)
-        );
-        if (!matchesPrompt && !matchesId && !matchesCategory && !matchesRule) return false;
-      }
-      return true;
-    });
-
-    const dir = sortDir === 'asc' ? 1 : -1;
-    return [...filtered].sort((a, b) => {
-      switch (sortField) {
-        case 'verdict':
-          return a.verdict.localeCompare(b.verdict) * dir;
-        case 'risk_score':
-          return ((a.risk_score ?? 0) - (b.risk_score ?? 0)) * dir;
-        case 'primary_category':
-          return a.primary_category.localeCompare(b.primary_category) * dir;
-        case 'review_status':
-          return a.review_status.localeCompare(b.review_status) * dir;
-        case 'created_at':
-        default:
-          return a.created_at.localeCompare(b.created_at) * dir;
-      }
-    });
+    return events
+      .filter(
+        (ev) =>
+          (verdictFilter === 'ALL' || ev.verdict === verdictFilter) &&
+          (categoryFilter === 'ALL' || ev.primary_category === categoryFilter) &&
+          (!onlyFlagged || isEventFlagged(ev)) &&
+          matchesEventSearch(ev, query),
+      )
+      .sort((a, b) => compareEvents(a, b, sortField, sortDir));
   }, [events, verdictFilter, categoryFilter, onlyFlagged, searchQuery, sortField, sortDir]);
 
   return (
@@ -88,34 +93,16 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
       <div className="table-toolbar">
         <div className="toolbar-group">
           <div className="segmented" role="group" aria-label="Filter by verdict">
-            <button
-              type="button"
-              className={`seg-btn ${verdictFilter === 'ALL' ? 'active' : ''}`}
-              onClick={() => setVerdictFilter('ALL')}
-            >
-              All
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${verdictFilter === 'PASSED' ? 'active' : ''}`}
-              onClick={() => setVerdictFilter('PASSED')}
-            >
-              Passed
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${verdictFilter === 'BLOCKED' ? 'active' : ''}`}
-              onClick={() => setVerdictFilter('BLOCKED')}
-            >
-              Blocked
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${verdictFilter === 'REDACTED' ? 'active' : ''}`}
-              onClick={() => setVerdictFilter('REDACTED')}
-            >
-              Redacted
-            </button>
+            {(['ALL', 'PASSED', 'BLOCKED', 'REDACTED'] as const).map((v) => (
+              <button
+                key={v}
+                type="button"
+                className={`seg-btn ${verdictFilter === v ? 'active' : ''}`}
+                onClick={() => setVerdictFilter(v)}
+              >
+                {v === 'ALL' ? 'All' : v[0] + v.slice(1).toLowerCase()}
+              </button>
+            ))}
           </div>
 
           <select
@@ -166,32 +153,12 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
         <table className="data-table">
           <thead>
             <tr>
-              <th scope="col" aria-sort={getAriaSort('created_at')} style={{ width: 96 }}>
-                <button type="button" className="th-sort-btn" onClick={() => toggleSort('created_at')}>
-                  Time {renderSortIcon('created_at')}
-                </button>
-              </th>
-              <th scope="col" aria-sort={getAriaSort('verdict')} style={{ width: 96 }}>
-                <button type="button" className="th-sort-btn" onClick={() => toggleSort('verdict')}>
-                  Verdict {renderSortIcon('verdict')}
-                </button>
-              </th>
+              <SortableTh field="created_at" label="Time" width={96} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
+              <SortableTh field="verdict" label="Verdict" width={96} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
               <th scope="col">Prompt</th>
-              <th scope="col" aria-sort={getAriaSort('primary_category')} style={{ width: 165 }}>
-                <button type="button" className="th-sort-btn" onClick={() => toggleSort('primary_category')}>
-                  Category {renderSortIcon('primary_category')}
-                </button>
-              </th>
-              <th scope="col" aria-sort={getAriaSort('risk_score')} style={{ width: 95 }}>
-                <button type="button" className="th-sort-btn" onClick={() => toggleSort('risk_score')}>
-                  Risk {renderSortIcon('risk_score')}
-                </button>
-              </th>
-              <th scope="col" aria-sort={getAriaSort('review_status')} style={{ width: 130 }}>
-                <button type="button" className="th-sort-btn" onClick={() => toggleSort('review_status')}>
-                  Status {renderSortIcon('review_status')}
-                </button>
-              </th>
+              <SortableTh field="primary_category" label="Category" width={165} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
+              <SortableTh field="risk_score" label="Risk" width={95} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
+              <SortableTh field="review_status" label="Status" width={130} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
             </tr>
           </thead>
           <tbody>

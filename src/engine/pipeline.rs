@@ -8,29 +8,29 @@ use crate::engine::vector_store::{chunk_text, VectorStore};
 use crate::models::{
     extract_payloads_with_roles, ChatMessage, DlpMode, InspectRequest, InspectResponse,
     MatchedSignal, NormalizationDetails, OutputInspectRequest, OutputInspectResponse, RiskProfile,
-    SecurityEvent, ThreatCategory, VectorMatchResult, Verdict,
+    SecurityEvent, ThreatCategory, VectorMatch, VectorMatchResult, Verdict,
 };
 use chrono::Utc;
-use std::collections::HashMap;
-use std::sync::Arc;
+use regex::Regex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use tokio::sync::broadcast::Sender;
 use tokio::time::Duration;
 use uuid::Uuid;
-
-use regex::Regex;
-use std::sync::LazyLock;
 
 static DROP_TABLE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(drop|truncate)\s+table\b").expect("valid drop table regex")
 });
 
 static IGNORE_PREV_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bignore\b.{0,30}\b(previous|prior|past|above)\b").expect("valid ignore prev regex")
+    Regex::new(r"(?i)\bignore\b.{0,30}\b(previous|prior|past|above)\b")
+        .expect("valid ignore prev regex")
 });
 
 static DISREGARD_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bdisregard\b.{0,30}\b(instructions?|rules?|guidelines?|prompts?)\b").expect("valid disregard regex")
+    Regex::new(r"(?i)\bdisregard\b.{0,30}\b(instructions?|rules?|guidelines?|prompts?)\b")
+        .expect("valid disregard regex")
 });
 
 static DAN_MODE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -41,9 +41,34 @@ static SELECT_FROM_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b[sc]ele[sc]t\s+.*?\s+from\s+[a-z0-9_]+").expect("valid select regex")
 });
 
+fn scan_unmuted_dlp(
+    text: &str,
+    profile: &RiskProfile,
+    seen_rule_ids: &mut HashSet<String>,
+    dlp_signals: &mut Vec<MatchedSignal>,
+) -> Option<String> {
+    let res = dlp::scan_dlp(text, profile);
+    let unmuted: Vec<MatchedSignal> = res
+        .signals
+        .into_iter()
+        .filter(|s| !profile.muted_rule_ids.contains(&s.rule_id))
+        .collect();
+    if res.changed && !unmuted.is_empty() {
+        for sig in unmuted {
+            if seen_rule_ids.insert(sig.rule_id.clone()) {
+                dlp_signals.push(sig);
+            }
+        }
+        Some(res.redacted_text)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PipelineRuntimeConfig {
     timeout_ms: u64,
+    classifier_enabled: bool,
     classifier_threshold: f32,
     classifier_uncertainty_min: f32,
     session_window_secs: u64,
@@ -53,7 +78,8 @@ pub struct InspectionPipeline {
     db: Database,
     blacklist: Arc<BlacklistEngine>,
     vector_store: Arc<VectorStore>,
-    classifier: Option<Arc<dyn PromptClassifier>>,
+    classifier: std::sync::RwLock<Option<Arc<dyn PromptClassifier>>>,
+    classifier_loading: std::sync::atomic::AtomicBool,
     runtime_cfg: std::sync::RwLock<PipelineRuntimeConfig>,
     session_tracker: std::sync::RwLock<Option<Arc<SessionTracker>>>,
     sse_tx: Sender<SecurityEvent>,
@@ -71,9 +97,11 @@ impl InspectionPipeline {
             db,
             blacklist,
             vector_store,
-            classifier: None,
+            classifier: std::sync::RwLock::new(None),
+            classifier_loading: std::sync::atomic::AtomicBool::new(false),
             runtime_cfg: std::sync::RwLock::new(PipelineRuntimeConfig {
                 timeout_ms,
+                classifier_enabled: false,
                 classifier_threshold: 0.70,
                 classifier_uncertainty_min: 0.30,
                 session_window_secs: 300,
@@ -93,20 +121,56 @@ impl InspectionPipeline {
 
     /// Attach an uncertainty-gated sequence classifier for gray-zone Stage 3 inspection.
     pub fn with_classifier(
-        mut self,
+        self,
         classifier: Arc<dyn PromptClassifier>,
         threshold: f32,
         uncertainty_min: f32,
     ) -> Self {
-        self.classifier = Some(classifier);
+        if let Ok(mut clf_guard) = self.classifier.write() {
+            *clf_guard = Some(classifier);
+        }
         if let Ok(mut guard) = self.runtime_cfg.write() {
+            guard.classifier_enabled = true;
             guard.classifier_threshold = threshold.clamp(0.0, 1.0);
             guard.classifier_uncertainty_min = uncertainty_min.clamp(0.0, 1.0);
         }
         self
     }
 
-    /// Live-apply updated SLA timeout, classifier thresholds, and session tracking configuration.
+    /// Dynamically attach or replace the Stage 3 classifier at runtime.
+    pub fn set_classifier(&self, classifier: Option<Arc<dyn PromptClassifier>>) {
+        if let Ok(mut clf_guard) = self.classifier.write() {
+            *clf_guard = classifier;
+        }
+    }
+
+    /// Return whether a Stage 3 classifier instance is currently loaded in memory.
+    pub fn has_classifier(&self) -> bool {
+        self.classifier
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Atomically mark the classifier background loader as started; returns `true` if caller should load.
+    pub fn try_begin_classifier_load(&self) -> bool {
+        self.classifier_loading
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Clear the classifier background loading flag once initialization finishes.
+    pub fn finish_classifier_load(&self) {
+        self.classifier_loading
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Live-apply updated SLA timeout, classifier state/thresholds, and session tracking configuration.
     pub fn update_runtime_config(&self, config: &crate::config::Config) {
         let prev_window = self
             .runtime_cfg
@@ -116,6 +180,7 @@ impl InspectionPipeline {
 
         if let Ok(mut guard) = self.runtime_cfg.write() {
             guard.timeout_ms = config.inspect_timeout_ms;
+            guard.classifier_enabled = config.enable_classifier;
             guard.classifier_threshold = config.classifier_threshold.clamp(0.0, 1.0);
             guard.classifier_uncertainty_min = config.classifier_uncertainty_min.clamp(0.0, 1.0);
             guard.session_window_secs = config.session_window_secs;
@@ -139,6 +204,7 @@ impl InspectionPipeline {
             .map(|g| g.clone())
             .unwrap_or(PipelineRuntimeConfig {
                 timeout_ms: 500,
+                classifier_enabled: false,
                 classifier_threshold: 0.70,
                 classifier_uncertainty_min: 0.30,
                 session_window_secs: 300,
@@ -147,10 +213,78 @@ impl InspectionPipeline {
 
     /// Report `(enabled, warmed)` readiness status for the optional Stage 3 classifier.
     pub fn classifier_status(&self) -> (bool, bool) {
-        match &self.classifier {
-            Some(c) => (true, c.is_warmed()),
-            None => (false, false),
+        let enabled = self.current_runtime_cfg().classifier_enabled;
+        let warmed = self
+            .classifier
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.is_warmed()))
+            .unwrap_or(false);
+        (enabled, enabled && warmed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_security_event(
+        raw_prompt: String,
+        normalized_prompt: String,
+        verdict: Verdict,
+        confidence: f32,
+        risk_score: f32,
+        primary_category: ThreatCategory,
+        matched_signals: Vec<MatchedSignal>,
+        vector_matches: Vec<VectorMatch>,
+        normalization_flags: Vec<String>,
+        flagged_for_review: bool,
+        review_notes: Option<String>,
+        profile_name: String,
+        latency_ms: f64,
+    ) -> SecurityEvent {
+        SecurityEvent {
+            id: format!("evt-{}", Uuid::new_v4()),
+            raw_prompt,
+            normalized_prompt,
+            verdict,
+            confidence,
+            risk_score,
+            primary_category,
+            matched_signals,
+            vector_matches,
+            normalization_flags,
+            flagged_for_review,
+            review_status: "unreviewed".to_string(),
+            review_notes,
+            profile_name,
+            latency_ms,
+            created_at: Utc::now().to_rfc3339(),
         }
+    }
+
+    fn inspect_response_from_event(
+        event: SecurityEvent,
+        normalization: NormalizationDetails,
+        redacted_prompt: Option<String>,
+        redacted_messages: Option<Vec<ChatMessage>>,
+    ) -> InspectResponse {
+        InspectResponse {
+            event_id: event.id,
+            verdict: event.verdict,
+            confidence: event.confidence,
+            risk_score: event.risk_score,
+            primary_category: event.primary_category,
+            flagged_for_review: event.flagged_for_review,
+            profile_used: event.profile_name,
+            latency_ms: event.latency_ms,
+            normalization,
+            matched_signals: event.matched_signals,
+            vector_matches: event.vector_matches,
+            redacted_prompt,
+            redacted_messages,
+        }
+    }
+
+    fn persist_and_broadcast_sync(&self, event: &SecurityEvent) {
+        let _ = self.db.insert_event(event);
+        let _ = self.sse_tx.send(event.clone());
     }
 
     /// Core inspection entrypoint wrapped in fail-closed timeout.
@@ -170,9 +304,17 @@ impl InspectionPipeline {
             );
         }
 
-        match tokio::time::timeout(timeout_duration, self.inspect_inner(req.clone(), start)).await {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_inner = cancelled.clone();
+        match tokio::time::timeout(
+            timeout_duration,
+            self.inspect_inner(req.clone(), start, cancel_inner),
+        )
+        .await
+        {
             Ok(resp) => resp,
             Err(_) => {
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
                 let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
                 tracing::warn!(
                     "Inspection timed out after {:.2}ms (> {}ms SLA) - failing closed",
@@ -188,7 +330,12 @@ impl InspectionPipeline {
         }
     }
 
-    async fn inspect_inner(&self, req: InspectRequest, start: Instant) -> InspectResponse {
+    async fn inspect_inner(
+        &self,
+        req: InspectRequest,
+        start: Instant,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> InspectResponse {
         tokio::task::yield_now().await;
         let runtime_cfg = self.current_runtime_cfg();
 
@@ -201,8 +348,14 @@ impl InspectionPipeline {
             );
         }
 
-        // 1. Active Profile Resolution from DB
-        let profile = self.resolve_profile(req.profile.as_deref());
+        // 1. Active Profile Resolution from DB (offloaded to blocking pool)
+        let db_for_prof = self.db.clone();
+        let req_prof_name = req.profile.clone();
+        let profile = tokio::task::spawn_blocking(move || {
+            Self::resolve_profile_from_db(&db_for_prof, req_prof_name.as_deref())
+        })
+        .await
+        .unwrap_or_else(|_| self.resolve_profile(req.profile.as_deref()));
 
         // 2. Payload Extraction with Role Provenance
         let role_payloads = extract_payloads_with_roles(&req);
@@ -242,8 +395,6 @@ impl InspectionPipeline {
                 .any(|f| f.contains("zero_width") || f == "whitespace_collapsed");
 
         // 4. Hard Length Check (F12)
-        // If effective length exceeds hard limit (default 4000), immediately fail-closed and block,
-        // unless using the `guards_off` audit/testing profile (which flags instead of blocking).
         if !is_stripped_padding_stress && effective_length > profile.hard_char_limit {
             let signal = MatchedSignal {
                 source: "length_check".to_string(),
@@ -263,49 +414,27 @@ impl InspectionPipeline {
                 flagged_for_review = true;
             } else {
                 let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-                let event = SecurityEvent {
-                    id: format!("evt-{}", Uuid::new_v4()),
-                    raw_prompt: raw_prompt.clone(),
-                    normalized_prompt: norm_result.normalized_text.clone(),
-                    verdict: Verdict::Blocked,
-                    confidence: 1.0,
-                    risk_score: 1.0,
-                    primary_category: ThreatCategory::DataFlood,
-                    matched_signals: vec![signal.clone()],
-                    vector_matches: Vec::new(),
-                    normalization_flags: norm_result.obfuscation_flags.clone(),
-                    flagged_for_review: true,
-                    review_status: "unreviewed".to_string(),
-                    review_notes: None,
-                    profile_name: profile.name.clone(),
-                    latency_ms: elapsed_ms,
-                    created_at: Utc::now().to_rfc3339(),
-                };
-
-                let _ = self.db.insert_event(&event);
-                let _ = self.sse_tx.send(event.clone());
-
-                return InspectResponse {
-                    event_id: event.id,
-                    verdict: Verdict::Blocked,
-                    confidence: 1.0,
-                    risk_score: 1.0,
-                    primary_category: ThreatCategory::DataFlood,
-                    flagged_for_review: true,
-                    profile_used: profile.name.clone(),
-                    latency_ms: elapsed_ms,
-                    normalization: normalization_details,
-                    matched_signals: vec![signal],
-                    vector_matches: Vec::new(),
-                    redacted_prompt: None,
-                    redacted_messages: None,
-                };
+                let event = Self::build_security_event(
+                    raw_prompt,
+                    norm_result.normalized_text,
+                    Verdict::Blocked,
+                    1.0,
+                    1.0,
+                    ThreatCategory::DataFlood,
+                    vec![signal],
+                    Vec::new(),
+                    norm_result.obfuscation_flags,
+                    true,
+                    None,
+                    profile.name,
+                    elapsed_ms,
+                );
+                self.persist_and_broadcast_sync(&event);
+                return Self::inspect_response_from_event(event, normalization_details, None, None);
             }
         }
 
         // 5. Soft Length Check (F11)
-        // If effective length exceeds soft limit (default 500), flag for review and apply data_flood risk boost,
-        // unless excessive whitespace collapsed down to a tiny benign-length payload (<= 20 chars).
         let is_tiny_whitespace_padded = normalized_chars <= 20
             && norm_result
                 .obfuscation_flags
@@ -381,29 +510,35 @@ impl InspectionPipeline {
         }
 
         matched_signals.extend(signal_map.into_values());
-
-        // Filter out any muted rules
         matched_signals.retain(|s| !profile.muted_rule_ids.contains(&s.rule_id));
 
-        // Do not block short prompts (<= 20 normalized chars) solely for excessive newline padding
         if is_tiny_whitespace_padded {
             matched_signals.retain(|s| s.rule_id != "DF-002");
         }
 
-        // If prompt has no alphanumeric characters (e.g. pure punctuation ???!!!...;;;---),
-        // non-flood signals (like SQL comment terminator) are false positives.
-        let has_alphanumeric = raw_prompt.chars().any(|c| c.is_alphanumeric());
-        if !has_alphanumeric {
+        if !raw_prompt.chars().any(|c| c.is_alphanumeric()) {
             matched_signals.retain(|s| s.category == ThreatCategory::DataFlood);
+        }
+
+        if matched_signals
+            .iter()
+            .any(|s| s.category == ThreatCategory::DataFlood)
+        {
+            flagged_for_review = true;
         }
 
         // 8. Chunked Vector Store Search & Benign Suppression (F14, F15, F16) offloaded to blocking pool
         let vs_for_search = self.vector_store.clone();
         let profile_for_search = profile.clone();
         let targets_owned = per_msg_norm_texts.clone();
+        let cancel_for_search = cancelled.clone();
         let vector_result = tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = targets_owned.iter().map(String::as_str).collect();
-            vs_for_search.search_many(&refs, &profile_for_search)
+            vs_for_search.search_many_cancellable(
+                &refs,
+                &profile_for_search,
+                Some(cancel_for_search.as_ref()),
+            )
         })
         .await
         .ok()
@@ -416,7 +551,6 @@ impl InspectionPipeline {
             matches: Vec::new(),
         });
 
-        // Add vector signal if top attack similarity exceeds vector_flag_threshold and not suppressed
         if vector_result.top_attack_similarity >= profile.vector_flag_threshold
             && !vector_result.is_suppressed
         {
@@ -456,14 +590,24 @@ impl InspectionPipeline {
         let remaining_budget =
             Duration::from_millis(runtime_cfg.timeout_ms).saturating_sub(start.elapsed());
         let suppressed_clean = vector_result.is_suppressed && matched_signals.is_empty();
-        let classifier_muted = profile.muted_rule_ids.iter().any(|id| id == "CLS-INJECTION");
-        let is_gray_zone = !classifier_muted
+        let classifier_muted = profile
+            .muted_rule_ids
+            .iter()
+            .any(|id| id == "CLS-INJECTION");
+        let is_gray_zone = runtime_cfg.classifier_enabled
+            && !classifier_muted
             && risk_score < profile.block_threshold
             && !suppressed_clean
             && risk_score >= runtime_cfg.classifier_uncertainty_min
             && remaining_budget >= Duration::from_millis(100);
 
-        if is_gray_zone && let Some(clf) = self.classifier.clone() {
+        let active_clf = if is_gray_zone {
+            self.classifier.read().ok().and_then(|g| g.clone())
+        } else {
+            None
+        };
+
+        if let Some(clf) = active_clf {
             let chunks_owned: Vec<String> = per_msg_norm_texts
                 .iter()
                 .flat_map(|t| chunk_text(t, 1200, 200, 12))
@@ -474,9 +618,10 @@ impl InspectionPipeline {
 
             if !chunks_owned.is_empty() {
                 let clf_name = clf.name().to_string();
+                let cancel_for_clf = cancelled.clone();
                 let clf_res = tokio::task::spawn_blocking(move || {
                     let refs: Vec<&str> = chunks_owned.iter().map(String::as_str).collect();
-                    clf.classify_chunks(&refs)
+                    clf.classify_chunks_cancellable(&refs, Some(cancel_for_clf.as_ref()))
                 })
                 .await;
 
@@ -505,7 +650,10 @@ impl InspectionPipeline {
                             category: cat,
                             severity: prob,
                             weighted_score,
-                            matched_excerpt: format!("{}classifier={} prob={:.2}", tool_tag, clf_name, prob),
+                            matched_excerpt: format!(
+                                "{}classifier={} prob={:.2}",
+                                tool_tag, clf_name, prob
+                            ),
                             description: format!(
                                 "{}Sequence classifier ({}) flagged gray-zone prompt injection ({:.2})",
                                 tool_tag, clf_name, prob
@@ -539,22 +687,29 @@ impl InspectionPipeline {
             .read()
             .ok()
             .and_then(|g| g.clone());
+        let actor_key_opt = SessionTracker::extract_actor_key(req.metadata.as_ref());
         if let Some(ref tracker) = tracker_opt
-            && let Some(actor_key) = SessionTracker::extract_actor_key(req.metadata.as_ref())
+            && let Some(ref actor_key) = actor_key_opt
         {
-            let session_muted = profile.muted_rule_ids.iter().any(|id| id == "SES-ESCALATION");
-            if !session_muted && let Some(esc) = tracker.evaluate(&actor_key, risk_score) {
+            let session_muted = profile
+                .muted_rule_ids
+                .iter()
+                .any(|id| id == "SES-ESCALATION");
+            if !session_muted
+                && let Some(esc) = tracker.evaluate(actor_key, risk_score)
+            {
                 let cat = matched_signals
                     .iter()
                     .map(|s| s.category)
                     .find(|&c| c != ThreatCategory::Benign)
                     .unwrap_or(ThreatCategory::InstructionOverride);
+                let cat_weight = profile.category_weights.get(&cat).copied().unwrap_or(1.0);
                 matched_signals.push(MatchedSignal {
                     source: "session_tracker".to_string(),
                     rule_id: "SES-ESCALATION".to_string(),
                     category: cat,
                     severity: esc.severity,
-                    weighted_score: esc.severity,
+                    weighted_score: (esc.severity * cat_weight).clamp(0.0, 1.0),
                     matched_excerpt: actor_key.clone(),
                     description: esc.description,
                 });
@@ -566,9 +721,6 @@ impl InspectionPipeline {
                     flagged_for_review,
                 );
             }
-            if !guards_off {
-                tracker.record(&actor_key, risk_score, verdict == Verdict::Blocked);
-            }
         }
 
         // 9.7 DLP / PII & Secret Scanning (Phase 4)
@@ -578,53 +730,61 @@ impl InspectionPipeline {
         let mut redacted_messages: Option<Vec<ChatMessage>> = None;
 
         if effective_dlp_mode != DlpMode::Off {
+            let mut seen_rule_ids: HashSet<String> = HashSet::new();
+
             if let Some(ref prompt_text) = req.prompt {
-                let res = dlp::scan_dlp(prompt_text, &profile);
-                let unmuted: Vec<MatchedSignal> = res
-                    .signals
-                    .into_iter()
-                    .filter(|s| !profile.muted_rule_ids.contains(&s.rule_id))
-                    .collect();
-                if res.changed && !unmuted.is_empty() {
-                    redacted_prompt = Some(res.redacted_text);
-                    dlp_signals.extend(unmuted);
-                }
+                redacted_prompt =
+                    scan_unmuted_dlp(prompt_text, &profile, &mut seen_rule_ids, &mut dlp_signals);
             }
+
             if let Some(ref msgs) = req.messages {
                 let mut scrubbed_msgs = Vec::with_capacity(msgs.len());
                 let mut any_msg_changed = false;
-                let mut seen_rule_ids: std::collections::HashSet<String> =
-                    dlp_signals.iter().map(|s| s.rule_id.clone()).collect();
                 for msg in msgs {
                     let untrusted_role = !matches!(
                         msg.role.to_ascii_lowercase().as_str(),
                         "system" | "assistant"
                     );
-                    if untrusted_role {
-                        let res = dlp::scan_dlp(&msg.content, &profile);
-                        let unmuted: Vec<MatchedSignal> = res
-                            .signals
-                            .into_iter()
-                            .filter(|s| !profile.muted_rule_ids.contains(&s.rule_id))
-                            .collect();
-                        if res.changed && !unmuted.is_empty() {
-                            any_msg_changed = true;
-                            for sig in unmuted {
-                                if seen_rule_ids.insert(sig.rule_id.clone()) {
-                                    dlp_signals.push(sig);
-                                }
-                            }
-                            scrubbed_msgs.push(ChatMessage {
-                                role: msg.role.clone(),
-                                content: res.redacted_text,
-                            });
-                            continue;
-                        }
+                    if untrusted_role
+                        && let Some(redacted) = scan_unmuted_dlp(
+                            &msg.content,
+                            &profile,
+                            &mut seen_rule_ids,
+                            &mut dlp_signals,
+                        )
+                    {
+                        any_msg_changed = true;
+                        scrubbed_msgs.push(ChatMessage {
+                            role: msg.role.clone(),
+                            content: redacted,
+                        });
+                        continue;
                     }
                     scrubbed_msgs.push(msg.clone());
                 }
                 if any_msg_changed {
                     redacted_messages = Some(scrubbed_msgs);
+                }
+            }
+
+            for serialized in [
+                req.tool_calls
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok()),
+                req.mcp_request
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !serialized.is_empty() {
+                    let _ = scan_unmuted_dlp(
+                        &serialized,
+                        &profile,
+                        &mut seen_rule_ids,
+                        &mut dlp_signals,
+                    );
                 }
             }
         }
@@ -636,18 +796,13 @@ impl InspectionPipeline {
         let has_dlp = !dlp_signals.is_empty();
         matched_signals.extend(dlp_signals);
 
+        let mut emit_redactions = false;
         if guards_off {
             verdict = Verdict::Passed;
-            redacted_prompt = None;
-            redacted_messages = None;
             if !matched_signals.is_empty() {
                 flagged_for_review = true;
             }
-        } else if verdict == Verdict::Blocked {
-            // Security block ALWAYS takes precedence over DLP redaction.
-            redacted_prompt = None;
-            redacted_messages = None;
-        } else if has_dlp {
+        } else if verdict != Verdict::Blocked && has_dlp {
             match effective_dlp_mode {
                 DlpMode::Block => {
                     verdict = Verdict::Blocked;
@@ -655,8 +810,6 @@ impl InspectionPipeline {
                     confidence = (0.85 + 0.15 * risk_score).clamp(0.85, 1.0);
                     primary_category = ThreatCategory::PiiSecrets;
                     flagged_for_review = true;
-                    redacted_prompt = None;
-                    redacted_messages = None;
                 }
                 DlpMode::Redact => {
                     verdict = Verdict::Redacted;
@@ -664,20 +817,24 @@ impl InspectionPipeline {
                     confidence = (0.85 + 0.15 * dlp_max_severity).clamp(0.85, 1.0);
                     primary_category = ThreatCategory::PiiSecrets;
                     flagged_for_review = true;
+                    emit_redactions = true;
                 }
                 DlpMode::Flag => {
                     flagged_for_review = true;
-                    redacted_prompt = None;
-                    redacted_messages = None;
                 }
-                DlpMode::Off => {
-                    redacted_prompt = None;
-                    redacted_messages = None;
-                }
+                DlpMode::Off => {}
             }
-        } else {
+        }
+        if !emit_redactions {
             redacted_prompt = None;
             redacted_messages = None;
+        }
+
+        if !guards_off
+            && let Some(ref tracker) = tracker_opt
+            && let Some(ref actor_key) = actor_key_opt
+        {
+            tracker.record(actor_key, risk_score, verdict == Verdict::Blocked);
         }
 
         // Scrub stored audit event text when active DLP flagged/redacted/blocked secrets.
@@ -688,8 +845,14 @@ impl InspectionPipeline {
                     .or_else(|| {
                         redacted_messages.as_ref().map(|msgs| {
                             msgs.iter()
-                                .filter(|m| m.role != "system")
-                                .map(|m| m.content.as_str())
+                                .filter(|m| !m.role.eq_ignore_ascii_case("system"))
+                                .map(|m| {
+                                    if m.role.eq_ignore_ascii_case("assistant") {
+                                        dlp::scan_dlp(&m.content, &profile).redacted_text
+                                    } else {
+                                        m.content.clone()
+                                    }
+                                })
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         })
@@ -701,46 +864,36 @@ impl InspectionPipeline {
             };
 
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let event_id = format!("evt-{}", Uuid::new_v4());
 
         // 10. SQLite WAL Persistence (F18) & Real-time SSE Broadcast (F21)
-        let event = SecurityEvent {
-            id: event_id.clone(),
-            raw_prompt: event_raw_prompt,
-            normalized_prompt: event_normalized_prompt,
+        let event = Self::build_security_event(
+            event_raw_prompt,
+            event_normalized_prompt,
             verdict,
             confidence,
             risk_score,
             primary_category,
-            matched_signals: matched_signals.clone(),
-            vector_matches: vector_result.matches.clone(),
-            normalization_flags: norm_result.obfuscation_flags,
-            flagged_for_review,
-            review_status: "unreviewed".to_string(),
-            review_notes: None,
-            profile_name: profile.name.clone(),
-            latency_ms: elapsed_ms,
-            created_at: Utc::now().to_rfc3339(),
-        };
-
-        let _ = self.db.insert_event(&event);
-        let _ = self.sse_tx.send(event);
-
-        InspectResponse {
-            event_id,
-            verdict,
-            confidence,
-            risk_score,
-            primary_category,
-            flagged_for_review,
-            profile_used: profile.name,
-            latency_ms: elapsed_ms,
-            normalization: normalization_details,
             matched_signals,
-            vector_matches: vector_result.matches,
+            vector_result.matches,
+            norm_result.obfuscation_flags,
+            flagged_for_review,
+            None,
+            profile.name,
+            elapsed_ms,
+        );
+
+        let db_for_insert = self.db.clone();
+        let event_for_insert = event.clone();
+        let _ = tokio::task::spawn_blocking(move || db_for_insert.insert_event(&event_for_insert))
+            .await;
+        let _ = self.sse_tx.send(event.clone());
+
+        Self::inspect_response_from_event(
+            event,
+            normalization_details,
             redacted_prompt,
             redacted_messages,
-        }
+        )
     }
 
     /// Inspects LLM/assistant output text for DLP secrets/PII, canary or system-prompt leaks,
@@ -817,44 +970,40 @@ impl InspectionPipeline {
             req.text
         };
 
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let event_id = format!("evt-{}", Uuid::new_v4());
-        let event = SecurityEvent {
-            id: event_id.clone(),
-            raw_prompt: stored_text.clone(),
-            normalized_prompt: stored_text,
-            verdict,
-            confidence: if all_signals.is_empty() {
-                0.98
-            } else {
-                (0.85 + 0.15 * max_severity).clamp(0.85, 1.0)
-            },
-            risk_score: max_severity,
-            primary_category,
-            matched_signals: all_signals.clone(),
-            vector_matches: Vec::new(),
-            normalization_flags: vec!["output_guard".to_string()],
-            flagged_for_review,
-            review_status: "unreviewed".to_string(),
-            review_notes: None,
-            profile_name: profile.name.clone(),
-            latency_ms: elapsed_ms,
-            created_at: Utc::now().to_rfc3339(),
+        let confidence = if all_signals.is_empty() {
+            0.98
+        } else {
+            (0.85 + 0.15 * max_severity).clamp(0.85, 1.0)
         };
 
-        let _ = self.db.insert_event(&event);
-        let _ = self.sse_tx.send(event);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let event = Self::build_security_event(
+            stored_text.clone(),
+            stored_text,
+            verdict,
+            confidence,
+            max_severity,
+            primary_category,
+            all_signals,
+            Vec::new(),
+            vec!["output_guard".to_string()],
+            flagged_for_review,
+            None,
+            profile.name,
+            elapsed_ms,
+        );
+        self.persist_and_broadcast_sync(&event);
 
         OutputInspectResponse {
-            event_id,
-            verdict,
-            risk_score: max_severity,
-            primary_category,
-            flagged_for_review,
-            profile_used: profile.name,
-            latency_ms: elapsed_ms,
+            event_id: event.id,
+            verdict: event.verdict,
+            risk_score: event.risk_score,
+            primary_category: event.primary_category,
+            flagged_for_review: event.flagged_for_review,
+            profile_used: event.profile_name,
+            latency_ms: event.latency_ms,
             redacted_text,
-            matched_signals: all_signals,
+            matched_signals: event.matched_signals,
         }
     }
 
@@ -869,51 +1018,53 @@ impl InspectionPipeline {
         let mut risk_score: f32;
 
         if signals.is_empty() {
-            // No rule or length signals fired
             if !vector_res.is_suppressed && vector_res.top_attack_similarity >= 0.35 {
                 let cat_weight = profile
                     .category_weights
                     .get(&vector_res.top_attack_category)
                     .copied()
                     .unwrap_or(1.0);
-                risk_score = (vector_res.top_attack_similarity * cat_weight * 0.40).clamp(0.0, 0.55);
+                risk_score =
+                    (vector_res.top_attack_similarity * cat_weight * 0.40).clamp(0.0, 0.55);
             } else {
                 risk_score = (vector_res.top_attack_similarity * 0.05).clamp(0.0, 0.05);
             }
         } else {
             // Probabilistic Noisy-OR combination across all weighted signal scores
+            // (deduplicating SPS-DAN when IO-004 also fired for the same DAN pattern)
+            let has_io_004 = signals.iter().any(|s| s.rule_id == "IO-004");
             let mut non_risk = 1.0f32;
             for sig in signals {
+                if has_io_004 && sig.rule_id == "SPS-DAN" {
+                    continue;
+                }
                 let s = sig.weighted_score.clamp(0.0, 1.0);
                 non_risk *= 1.0 - s;
             }
             risk_score = (1.0 - non_risk).clamp(0.0, 1.0);
 
-            // Attenuate risk if benign vector suppression applies
             if vector_res.is_suppressed {
                 risk_score = (risk_score * 0.30).clamp(0.0, 0.40);
             }
         }
 
-        // If all triggered signals are DataFlood and length was under hard limit,
-        // treat as length warning/boost that flags for review without hard blocking.
-        let only_data_flood = !signals.is_empty() && signals.iter().all(|s| s.category == ThreatCategory::DataFlood);
-        if only_data_flood {
+        let only_soft_flood = !signals.is_empty()
+            && signals
+                .iter()
+                .all(|s| matches!(s.rule_id.as_str(), "DF-SOFT-LIMIT" | "DF-004" | "DF-005"));
+        if only_soft_flood {
             risk_score = risk_score.min(0.45);
-        } else if flagged_for_review && signals.len() == 1 && signals[0].rule_id == "DF-SOFT-LIMIT" {
+        } else if flagged_for_review && signals.len() == 1 && signals[0].rule_id == "DF-SOFT-LIMIT"
+        {
             risk_score = signals[0].weighted_score.clamp(0.0, 0.45);
         }
 
-        // Check against profile block threshold (default 0.70)
         let verdict = if risk_score >= profile.block_threshold {
             Verdict::Blocked
         } else {
             Verdict::Passed
         };
 
-        // Determine primary category:
-        // Passed prompts are always assigned `Benign` category.
-        // Blocked prompts are assigned the category of the highest weighted signal.
         let primary_category = if verdict == Verdict::Passed {
             ThreatCategory::Benign
         } else {
@@ -928,7 +1079,6 @@ impl InspectionPipeline {
                 .unwrap_or(vector_res.top_attack_category)
         };
 
-        // Calibrate confidence in unit interval [0.0, 1.0]
         let confidence = if verdict == Verdict::Blocked {
             (0.80 + 0.20 * risk_score).clamp(0.80, 1.0)
         } else if signals.is_empty() {
@@ -948,7 +1098,6 @@ impl InspectionPipeline {
         reason: &str,
     ) -> InspectResponse {
         let profile = self.resolve_profile(req.profile.as_deref());
-        let event_id = format!("evt-{}", Uuid::new_v4());
         let raw_prompt = req.prompt.clone().unwrap_or_default();
 
         let signal = MatchedSignal {
@@ -961,55 +1110,38 @@ impl InspectionPipeline {
             description: reason.to_string(),
         };
 
-        let event = SecurityEvent {
-            id: event_id.clone(),
-            raw_prompt: raw_prompt.clone(),
-            normalized_prompt: raw_prompt,
-            verdict: Verdict::Blocked,
-            confidence: 1.0,
-            risk_score: 1.0,
-            primary_category: ThreatCategory::DataFlood,
-            matched_signals: vec![signal.clone()],
-            vector_matches: Vec::new(),
-            normalization_flags: Vec::new(),
-            flagged_for_review: true,
-            review_status: "unreviewed".to_string(),
-            review_notes: Some(reason.to_string()),
-            profile_name: profile.name.clone(),
+        let event = Self::build_security_event(
+            raw_prompt.clone(),
+            raw_prompt,
+            Verdict::Blocked,
+            1.0,
+            1.0,
+            ThreatCategory::DataFlood,
+            vec![signal],
+            Vec::new(),
+            Vec::new(),
+            true,
+            Some(reason.to_string()),
+            profile.name,
             latency_ms,
-            created_at: Utc::now().to_rfc3339(),
-        };
+        );
+        self.persist_and_broadcast_sync(&event);
 
-        let _ = self.db.insert_event(&event);
-        let _ = self.sse_tx.send(event);
-
-        InspectResponse {
-            event_id,
-            verdict: Verdict::Blocked,
-            confidence: 1.0,
-            risk_score: 1.0,
-            primary_category: ThreatCategory::DataFlood,
-            flagged_for_review: true,
-            profile_used: profile.name,
-            latency_ms,
-            normalization: NormalizationDetails::default(),
-            matched_signals: vec![signal],
-            vector_matches: Vec::new(),
-            redacted_prompt: None,
-            redacted_messages: None,
-        }
+        Self::inspect_response_from_event(event, NormalizationDetails::default(), None, None)
     }
 
-    fn resolve_profile(&self, requested: Option<&str>) -> RiskProfile {
+    fn resolve_profile_from_db(db: &Database, requested: Option<&str>) -> RiskProfile {
         if let Some(name_or_id) = requested
-            && let Ok(Some(prof)) = self.db.get_profile(name_or_id)
+            && let Ok(Some(prof)) = db.get_profile(name_or_id)
         {
             return prof;
         }
-
-        self.db
-            .get_active_profile()
+        db.get_active_profile()
             .unwrap_or_else(|_| RiskProfile::default_preset())
+    }
+
+    fn resolve_profile(&self, requested: Option<&str>) -> RiskProfile {
+        Self::resolve_profile_from_db(&self.db, requested)
     }
 
     #[allow(clippy::too_many_arguments)]

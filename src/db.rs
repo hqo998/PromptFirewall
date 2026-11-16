@@ -9,6 +9,18 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+const PROFILE_COLS: &str = "id, name, description, is_active, is_builtin,
+    soft_char_limit, hard_char_limit, block_threshold,
+    vector_block_threshold, vector_flag_threshold, benign_suppression_threshold,
+    category_weights, muted_rule_ids, dlp_mode, created_at, updated_at";
+
+const EVENT_COLS: &str = "id, raw_prompt, normalized_prompt, verdict, confidence,
+    risk_score, primary_category, matched_signals, vector_matches,
+    normalization_flags, flagged_for_review, review_status,
+    review_notes, profile_name, latency_ms, created_at";
+
+const VECTOR_COLS: &str = "id, text, category, polarity, embedding, created_at";
+
 #[derive(Debug)]
 pub enum DbError {
     Sqlite(rusqlite::Error),
@@ -169,7 +181,7 @@ impl Database {
             let mut stmt = conn.prepare("PRAGMA table_info(profiles)")?;
             let cols = stmt
                 .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             cols.iter().any(|c| c == "dlp_mode")
         };
         if !has_dlp_mode {
@@ -196,15 +208,13 @@ impl Database {
         ];
 
         for preset in &presets {
-            let existing = self.get_profile(&preset.name)?;
-            if existing.is_none() {
+            if self.get_profile(&preset.name)?.is_none() {
                 self.insert_profile_internal(preset)?;
             }
         }
 
         // Ensure at least one profile is marked active
-        let active = self.get_active_profile();
-        if active.is_err() {
+        if self.get_active_profile().is_err() {
             self.activate_profile("default")?;
         }
 
@@ -212,45 +222,71 @@ impl Database {
     }
 
     fn row_to_risk_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<RiskProfile> {
-        let id: String = row.get(0)?;
-        let name: String = row.get(1)?;
-        let description: String = row.get(2)?;
-        let is_active: i64 = row.get(3)?;
-        let is_builtin: i64 = row.get(4)?;
-        let soft_char_limit: i64 = row.get(5)?;
-        let hard_char_limit: i64 = row.get(6)?;
-        let block_threshold: f64 = row.get(7)?;
-        let vector_block_threshold: f64 = row.get(8)?;
-        let vector_flag_threshold: f64 = row.get(9)?;
-        let benign_suppression_threshold: f64 = row.get(10)?;
         let weights_str: String = row.get(11)?;
         let muted_str: String = row.get(12)?;
         let dlp_mode_str: String = row.get(13)?;
-        let created_at: String = row.get(14)?;
-        let updated_at: String = row.get(15)?;
-
-        let category_weights: HashMap<ThreatCategory, f32> =
-            serde_json::from_str(&weights_str).unwrap_or_default();
-        let muted_rule_ids: Vec<String> = serde_json::from_str(&muted_str).unwrap_or_default();
-        let dlp_mode = DlpMode::from_mode_str(&dlp_mode_str).unwrap_or_default();
 
         Ok(RiskProfile {
-            id,
-            name,
-            description,
-            is_active: is_active != 0,
-            is_builtin: is_builtin != 0,
-            soft_char_limit: soft_char_limit as usize,
-            hard_char_limit: hard_char_limit as usize,
-            block_threshold: block_threshold as f32,
-            vector_block_threshold: vector_block_threshold as f32,
-            vector_flag_threshold: vector_flag_threshold as f32,
-            benign_suppression_threshold: benign_suppression_threshold as f32,
-            dlp_mode,
-            category_weights,
-            muted_rule_ids,
-            created_at,
-            updated_at,
+            id: row.get(0)?,
+            name: row.get(1)?,
+            description: row.get(2)?,
+            is_active: row.get::<_, i64>(3)? != 0,
+            is_builtin: row.get::<_, i64>(4)? != 0,
+            soft_char_limit: row.get::<_, i64>(5)? as usize,
+            hard_char_limit: row.get::<_, i64>(6)? as usize,
+            block_threshold: row.get::<_, f64>(7)? as f32,
+            vector_block_threshold: row.get::<_, f64>(8)? as f32,
+            vector_flag_threshold: row.get::<_, f64>(9)? as f32,
+            benign_suppression_threshold: row.get::<_, f64>(10)? as f32,
+            dlp_mode: DlpMode::from_mode_str(&dlp_mode_str).unwrap_or_default(),
+            category_weights: serde_json::from_str(&weights_str).unwrap_or_default(),
+            muted_rule_ids: serde_json::from_str(&muted_str).unwrap_or_default(),
+            created_at: row.get(14)?,
+            updated_at: row.get(15)?,
+        })
+    }
+
+    fn row_to_security_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<SecurityEvent> {
+        let verdict_str: String = row.get(3)?;
+        let primary_cat_str: String = row.get(6)?;
+        let matched_signals_str: String = row.get(7)?;
+        let vector_matches_str: String = row.get(8)?;
+        let norm_flags_str: String = row.get(9)?;
+
+        Ok(SecurityEvent {
+            id: row.get(0)?,
+            raw_prompt: row.get(1)?,
+            normalized_prompt: row.get(2)?,
+            verdict: Verdict::from_verdict_str(&verdict_str),
+            confidence: row.get::<_, f64>(4)? as f32,
+            risk_score: row.get::<_, f64>(5)? as f32,
+            primary_category: ThreatCategory::from_category_str(&primary_cat_str)
+                .unwrap_or(ThreatCategory::Benign),
+            matched_signals: serde_json::from_str(&matched_signals_str).unwrap_or_default(),
+            vector_matches: serde_json::from_str(&vector_matches_str).unwrap_or_default(),
+            normalization_flags: serde_json::from_str(&norm_flags_str).unwrap_or_default(),
+            flagged_for_review: row.get::<_, i64>(10)? != 0,
+            review_status: row.get(11)?,
+            review_notes: row.get(12)?,
+            profile_name: row.get(13)?,
+            latency_ms: row.get(14)?,
+            created_at: row.get(15)?,
+        })
+    }
+
+    fn row_to_vector_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<VectorEntry> {
+        let cat_str: String = row.get(2)?;
+        let emb_str: Option<String> = row.get(4)?;
+
+        Ok(VectorEntry {
+            id: row.get(0)?,
+            text: row.get(1)?,
+            category: ThreatCategory::from_category_str(&cat_str).unwrap_or(ThreatCategory::Benign),
+            polarity: row.get(3)?,
+            embedding: emb_str
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<f32>>(s).ok()),
+            created_at: row.get(5)?,
         })
     }
 
@@ -270,8 +306,8 @@ impl Database {
                 profile.id,
                 profile.name,
                 profile.description,
-                if profile.is_active { 1 } else { 0 },
-                if profile.is_builtin { 1 } else { 0 },
+                i64::from(profile.is_active),
+                i64::from(profile.is_builtin),
                 profile.soft_char_limit as i64,
                 profile.hard_char_limit as i64,
                 profile.block_threshold as f64,
@@ -295,63 +331,43 @@ impl Database {
 
     pub fn get_profile(&self, id_or_name: &str) -> Result<Option<RiskProfile>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, name, description, is_active, is_builtin,
-                    soft_char_limit, hard_char_limit, block_threshold,
-                    vector_block_threshold, vector_flag_threshold, benign_suppression_threshold,
-                    category_weights, muted_rule_ids, dlp_mode, created_at, updated_at
-             FROM profiles
-             WHERE id = ?1 OR name = ?1
-             LIMIT 1",
-        )?;
-
-        let profile = stmt
+        let sql = format!(
+            "SELECT {} FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
+            PROFILE_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        Ok(stmt
             .query_row(params![id_or_name], Self::row_to_risk_profile)
-            .optional()?;
-
-        Ok(profile)
+            .optional()?)
     }
 
     pub fn get_active_profile(&self) -> Result<RiskProfile> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, name, description, is_active, is_builtin,
-                    soft_char_limit, hard_char_limit, block_threshold,
-                    vector_block_threshold, vector_flag_threshold, benign_suppression_threshold,
-                    category_weights, muted_rule_ids, dlp_mode, created_at, updated_at
-             FROM profiles
-             WHERE is_active = 1
-             LIMIT 1",
-        )?;
-
-        let profile = stmt.query_row([], Self::row_to_risk_profile).optional()?;
-
-        profile.ok_or_else(|| DbError::NotFound("No active profile configured".to_string()))
+        let sql = format!(
+            "SELECT {} FROM profiles WHERE is_active = 1 LIMIT 1",
+            PROFILE_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        stmt.query_row([], Self::row_to_risk_profile)
+            .optional()?
+            .ok_or_else(|| DbError::NotFound("No active profile configured".to_string()))
     }
 
     pub fn list_profiles(&self) -> Result<Vec<RiskProfile>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, name, description, is_active, is_builtin,
-                    soft_char_limit, hard_char_limit, block_threshold,
-                    vector_block_threshold, vector_flag_threshold, benign_suppression_threshold,
-                    category_weights, muted_rule_ids, dlp_mode, created_at, updated_at
-             FROM profiles
-             ORDER BY is_active DESC, is_builtin DESC, name ASC",
-        )?;
-
-        let profile_iter = stmt.query_map([], Self::row_to_risk_profile)?;
-
-        let mut result = Vec::new();
-        for p in profile_iter {
-            result.push(p?);
-        }
-        Ok(result)
+        let sql = format!(
+            "SELECT {} FROM profiles ORDER BY is_active DESC, is_builtin DESC, name ASC",
+            PROFILE_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], Self::row_to_risk_profile)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn create_profile(&self, profile: &RiskProfile) -> Result<RiskProfile> {
-        let existing = self.get_profile(&profile.name)?;
-        if existing.is_some() {
+        if self.get_profile(&profile.name)?.is_some() {
             return Err(DbError::Validation(format!(
                 "Profile with name '{}' already exists",
                 profile.name
@@ -368,13 +384,16 @@ impl Database {
         }
         new_profile.updated_at = now;
 
+        if new_profile.is_active {
+            let conn = self.lock_conn()?;
+            conn.execute("UPDATE profiles SET is_active = 0", [])?;
+        }
         self.insert_profile_internal(&new_profile)?;
         Ok(new_profile)
     }
 
     pub fn update_profile(&self, id: &str, profile: &RiskProfile) -> Result<RiskProfile> {
-        let existing = self.get_profile(id)?;
-        if existing.is_none() {
+        if self.get_profile(id)?.is_none() {
             return Err(DbError::NotFound(format!("Profile '{}' not found", id)));
         }
 
@@ -383,24 +402,29 @@ impl Database {
         let muted_json = serde_json::to_string(&profile.muted_rule_ids)?;
 
         let conn = self.lock_conn()?;
+        if profile.is_active {
+            conn.execute("UPDATE profiles SET is_active = 0", [])?;
+        }
         conn.execute(
             "UPDATE profiles SET
                 name = ?1,
                 description = ?2,
-                soft_char_limit = ?3,
-                hard_char_limit = ?4,
-                block_threshold = ?5,
-                vector_block_threshold = ?6,
-                vector_flag_threshold = ?7,
-                benign_suppression_threshold = ?8,
-                category_weights = ?9,
-                muted_rule_ids = ?10,
-                dlp_mode = ?11,
-                updated_at = ?12
-             WHERE id = ?13 OR name = ?13",
+                is_active = ?3,
+                soft_char_limit = ?4,
+                hard_char_limit = ?5,
+                block_threshold = ?6,
+                vector_block_threshold = ?7,
+                vector_flag_threshold = ?8,
+                benign_suppression_threshold = ?9,
+                category_weights = ?10,
+                muted_rule_ids = ?11,
+                dlp_mode = ?12,
+                updated_at = ?13
+             WHERE id = ?14 OR name = ?14",
             params![
                 profile.name,
                 profile.description,
+                i64::from(profile.is_active),
                 profile.soft_char_limit as i64,
                 profile.hard_char_limit as i64,
                 profile.block_threshold as f64,
@@ -416,21 +440,20 @@ impl Database {
         )?;
         drop(conn);
 
-        self.get_profile(id)?
-            .ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found after update", id)))
+        self.get_profile(&profile.id)?.map_or_else(
+            || {
+                self.get_profile(id)?.ok_or_else(|| {
+                    DbError::NotFound(format!("Profile '{}' not found after update", id))
+                })
+            },
+            Ok,
+        )
     }
 
     pub fn activate_profile(&self, id_or_name: &str) -> Result<RiskProfile> {
-        let existing = self.get_profile(id_or_name)?;
-        let profile = match existing {
-            Some(p) => p,
-            None => {
-                return Err(DbError::NotFound(format!(
-                    "Profile '{}' not found",
-                    id_or_name
-                )))
-            }
-        };
+        let profile = self
+            .get_profile(id_or_name)?
+            .ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found", id_or_name)))?;
 
         let conn = self.lock_conn()?;
         conn.execute("UPDATE profiles SET is_active = 0", [])?;
@@ -445,16 +468,9 @@ impl Database {
     }
 
     pub fn delete_profile(&self, id_or_name: &str) -> Result<bool> {
-        let existing = self.get_profile(id_or_name)?;
-        let profile = match existing {
-            Some(p) => p,
-            None => {
-                return Err(DbError::NotFound(format!(
-                    "Profile '{}' not found",
-                    id_or_name
-                )))
-            }
-        };
+        let profile = self
+            .get_profile(id_or_name)?
+            .ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found", id_or_name)))?;
 
         if profile.is_builtin {
             return Err(DbError::Validation(format!(
@@ -464,10 +480,7 @@ impl Database {
         }
 
         let conn = self.lock_conn()?;
-        let affected = conn.execute(
-            "DELETE FROM profiles WHERE id = ?1",
-            params![profile.id],
-        )?;
+        let affected = conn.execute("DELETE FROM profiles WHERE id = ?1", params![profile.id])?;
 
         Ok(affected > 0)
     }
@@ -500,7 +513,7 @@ impl Database {
                 matched_signals_json,
                 vector_matches_json,
                 norm_flags_json,
-                if event.flagged_for_review { 1 } else { 0 },
+                i64::from(event.flagged_for_review),
                 event.review_status,
                 event.review_notes,
                 event.profile_name,
@@ -531,64 +544,14 @@ impl Database {
 
     pub fn get_event(&self, id: &str) -> Result<Option<SecurityEvent>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, raw_prompt, normalized_prompt, verdict, confidence,
-                    risk_score, primary_category, matched_signals, vector_matches,
-                    normalization_flags, flagged_for_review, review_status,
-                    review_notes, profile_name, latency_ms, created_at
-             FROM security_events
-             WHERE id = ?1
-             LIMIT 1",
-        )?;
-
-        let event = stmt
-            .query_row(params![id], |row| {
-                let id: String = row.get(0)?;
-                let raw_prompt: String = row.get(1)?;
-                let normalized_prompt: String = row.get(2)?;
-                let verdict_str: String = row.get(3)?;
-                let confidence: f64 = row.get(4)?;
-                let risk_score: f64 = row.get(5)?;
-                let primary_cat_str: String = row.get(6)?;
-                let matched_signals_str: String = row.get(7)?;
-                let vector_matches_str: String = row.get(8)?;
-                let norm_flags_str: String = row.get(9)?;
-                let flagged: i64 = row.get(10)?;
-                let review_status: String = row.get(11)?;
-                let review_notes: Option<String> = row.get(12)?;
-                let profile_name: String = row.get(13)?;
-                let latency_ms: f64 = row.get(14)?;
-                let created_at: String = row.get(15)?;
-
-                let verdict = Verdict::from_verdict_str(&verdict_str);
-                let primary_category = ThreatCategory::from_category_str(&primary_cat_str)
-                    .unwrap_or(ThreatCategory::Benign);
-                let matched_signals = serde_json::from_str(&matched_signals_str).unwrap_or_default();
-                let vector_matches = serde_json::from_str(&vector_matches_str).unwrap_or_default();
-                let normalization_flags = serde_json::from_str(&norm_flags_str).unwrap_or_default();
-
-                Ok(SecurityEvent {
-                    id,
-                    raw_prompt,
-                    normalized_prompt,
-                    verdict,
-                    confidence: confidence as f32,
-                    risk_score: risk_score as f32,
-                    primary_category,
-                    matched_signals,
-                    vector_matches,
-                    normalization_flags,
-                    flagged_for_review: flagged != 0,
-                    review_status,
-                    review_notes,
-                    profile_name,
-                    latency_ms,
-                    created_at,
-                })
-            })
-            .optional()?;
-
-        Ok(event)
+        let sql = format!(
+            "SELECT {} FROM security_events WHERE id = ?1 LIMIT 1",
+            EVENT_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        Ok(stmt
+            .query_row(params![id], Self::row_to_security_event)
+            .optional()?)
     }
 
     pub fn list_events(&self, filter: &EventFilter) -> Result<Vec<SecurityEvent>> {
@@ -614,7 +577,7 @@ impl Database {
 
         if let Some(flagged) = filter.flagged {
             conditions.push("flagged_for_review = ?");
-            param_values.push((if flagged { 1i64 } else { 0i64 }).into());
+            param_values.push(i64::from(flagged).into());
         }
 
         if let Some(rev) = &filter.review_status {
@@ -667,7 +630,6 @@ impl Database {
             format!("WHERE {}", conditions.join(" AND "))
         };
 
-        // Total count matching query
         let count_sql = format!("SELECT COUNT(*) FROM security_events {}", where_clause);
         let total: i64 = conn.query_row(
             &count_sql,
@@ -675,7 +637,6 @@ impl Database {
             |r| r.get(0),
         )?;
 
-        // Paged rows
         let limit = filter.limit.unwrap_or(50);
         let offset = filter.offset.unwrap_or(0);
         let sort_col = match filter.sort_by.as_deref() {
@@ -692,15 +653,8 @@ impl Database {
         };
 
         let query_sql = format!(
-            "SELECT id, raw_prompt, normalized_prompt, verdict, confidence,
-                    risk_score, primary_category, matched_signals, vector_matches,
-                    normalization_flags, flagged_for_review, review_status,
-                    review_notes, profile_name, latency_ms, created_at
-             FROM security_events
-             {}
-             ORDER BY {} {}
-             LIMIT ? OFFSET ?",
-            where_clause, sort_col, sort_dir
+            "SELECT {} FROM security_events {} ORDER BY {} {} LIMIT ? OFFSET ?",
+            EVENT_COLS, where_clause, sort_col, sort_dir
         );
 
         let mut query_params = param_values;
@@ -708,55 +662,12 @@ impl Database {
         query_params.push((offset as i64).into());
 
         let mut stmt = conn.prepare(&query_sql)?;
-        let event_iter = stmt.query_map(rusqlite::params_from_iter(query_params.iter()), |row| {
-            let id: String = row.get(0)?;
-            let raw_prompt: String = row.get(1)?;
-            let normalized_prompt: String = row.get(2)?;
-            let verdict_str: String = row.get(3)?;
-            let confidence: f64 = row.get(4)?;
-            let risk_score: f64 = row.get(5)?;
-            let primary_cat_str: String = row.get(6)?;
-            let matched_signals_str: String = row.get(7)?;
-            let vector_matches_str: String = row.get(8)?;
-            let norm_flags_str: String = row.get(9)?;
-            let flagged: i64 = row.get(10)?;
-            let review_status: String = row.get(11)?;
-            let review_notes: Option<String> = row.get(12)?;
-            let profile_name: String = row.get(13)?;
-            let latency_ms: f64 = row.get(14)?;
-            let created_at: String = row.get(15)?;
-
-            let verdict = Verdict::from_verdict_str(&verdict_str);
-            let primary_category = ThreatCategory::from_category_str(&primary_cat_str)
-                .unwrap_or(ThreatCategory::Benign);
-            let matched_signals = serde_json::from_str(&matched_signals_str).unwrap_or_default();
-            let vector_matches = serde_json::from_str(&vector_matches_str).unwrap_or_default();
-            let normalization_flags = serde_json::from_str(&norm_flags_str).unwrap_or_default();
-
-            Ok(SecurityEvent {
-                id,
-                raw_prompt,
-                normalized_prompt,
-                verdict,
-                confidence: confidence as f32,
-                risk_score: risk_score as f32,
-                primary_category,
-                matched_signals,
-                vector_matches,
-                normalization_flags,
-                flagged_for_review: flagged != 0,
-                review_status,
-                review_notes,
-                profile_name,
-                latency_ms,
-                created_at,
-            })
-        })?;
-
-        let mut events = Vec::new();
-        for ev in event_iter {
-            events.push(ev?);
-        }
+        let events = stmt
+            .query_map(
+                rusqlite::params_from_iter(query_params.iter()),
+                Self::row_to_security_event,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         Ok((events, total as usize))
     }
@@ -765,11 +676,6 @@ impl Database {
     // False-Positive Refinement Loop
     // =========================================================================
 
-    /// Review a security event (`false_positive` or `confirmed_threat`).
-    /// If marked `false_positive`:
-    ///   - Inserts benign vector anchor into `vector_entries`.
-    ///   - Increments `false_positive_count` for each matched signal's rule in `rule_stats`.
-    ///   - Optionally mutes specified rule in `rule_stats` and active profile.
     pub fn review_event(
         &self,
         id: &str,
@@ -777,9 +683,20 @@ impl Database {
         notes: Option<&str>,
         mute_rule: Option<&str>,
     ) -> Result<ReviewResult> {
-        let event = self.get_event(id)?.ok_or_else(|| {
-            DbError::NotFound(format!("Event '{}' not found for review", id))
-        })?;
+        self.review_event_with_anchor(id, action, notes, mute_rule, action == "false_positive")
+    }
+
+    pub fn review_event_with_anchor(
+        &self,
+        id: &str,
+        action: &str,
+        notes: Option<&str>,
+        mute_rule: Option<&str>,
+        add_vector_anchor: bool,
+    ) -> Result<ReviewResult> {
+        let event = self
+            .get_event(id)?
+            .ok_or_else(|| DbError::NotFound(format!("Event '{}' not found for review", id)))?;
 
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
@@ -795,22 +712,22 @@ impl Database {
         let mut vector_entry_id = None;
 
         if action == "false_positive" {
-            // Insert benign vector anchor
-            let vector_id = format!("anchor-{}", Uuid::new_v4());
-            conn.execute(
-                "INSERT INTO vector_entries (id, text, category, polarity, embedding, created_at)
-                 VALUES (?1, ?2, ?3, 'benign', NULL, ?4)",
-                params![
-                    vector_id,
-                    event.raw_prompt,
-                    event.primary_category.as_str(),
-                    now,
-                ],
-            )?;
-            vector_anchor_added = true;
-            vector_entry_id = Some(vector_id);
+            if add_vector_anchor {
+                let vector_id = format!("anchor-{}", Uuid::new_v4());
+                conn.execute(
+                    "INSERT INTO vector_entries (id, text, category, polarity, embedding, created_at)
+                     VALUES (?1, ?2, ?3, 'benign', NULL, ?4)",
+                    params![
+                        vector_id,
+                        event.raw_prompt,
+                        event.primary_category.as_str(),
+                        now,
+                    ],
+                )?;
+                vector_anchor_added = true;
+                vector_entry_id = Some(vector_id);
+            }
 
-            // Increment false positive counts for triggered rules
             for sig in &event.matched_signals {
                 conn.execute(
                     "UPDATE rule_stats
@@ -821,13 +738,10 @@ impl Database {
             }
         }
 
-        // Mute rule if requested
         let mut muted_rule_id = None;
         if let Some(rule_id) = mute_rule {
             conn.execute(
-                "UPDATE rule_stats
-                 SET is_muted = 1
-                 WHERE rule_id = ?1",
+                "UPDATE rule_stats SET is_muted = 1 WHERE rule_id = ?1",
                 params![rule_id],
             )?;
             muted_rule_id = Some(rule_id.to_string());
@@ -835,13 +749,16 @@ impl Database {
 
         drop(conn);
 
-        // Also add muted rule to active profile's muted_rule_ids if requested
         if let Some(rule_id) = mute_rule
-            && let Ok(mut active) = self.get_active_profile()
-            && !active.muted_rule_ids.contains(&rule_id.to_string())
+            && let Some(mut target_prof) = self
+                .get_profile(&event.profile_name)
+                .ok()
+                .flatten()
+                .or_else(|| self.get_active_profile().ok())
+            && !target_prof.muted_rule_ids.contains(&rule_id.to_string())
         {
-            active.muted_rule_ids.push(rule_id.to_string());
-            let _ = self.update_profile(&active.id, &active);
+            target_prof.muted_rule_ids.push(rule_id.to_string());
+            let _ = self.update_profile(&target_prof.id, &target_prof);
         }
 
         Ok(ReviewResult {
@@ -867,56 +784,21 @@ impl Database {
              ORDER BY trigger_count DESC, rule_id ASC",
         )?;
 
-        let iter = stmt.query_map([], |row| {
-            let rule_id: String = row.get(0)?;
-            let rule_name: String = row.get(1)?;
-            let category: String = row.get(2)?;
-            let trigger_count: i64 = row.get(3)?;
-            let false_positive_count: i64 = row.get(4)?;
-            let is_muted: i64 = row.get(5)?;
-            let last_triggered_at: Option<String> = row.get(6)?;
+        let stats = stmt
+            .query_map([], |row| {
+                Ok(RuleStat {
+                    rule_id: row.get(0)?,
+                    rule_name: row.get(1)?,
+                    category: row.get(2)?,
+                    trigger_count: row.get(3)?,
+                    false_positive_count: row.get(4)?,
+                    is_muted: row.get::<_, i64>(5)? != 0,
+                    last_triggered_at: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
-            Ok(RuleStat {
-                rule_id,
-                rule_name,
-                category,
-                trigger_count,
-                false_positive_count,
-                is_muted: is_muted != 0,
-                last_triggered_at,
-            })
-        })?;
-
-        let mut stats = Vec::new();
-        for s in iter {
-            stats.push(s?);
-        }
         Ok(stats)
-    }
-
-    pub fn record_rule_trigger(&self, rule_id: &str, rule_name: &str, category: &str) -> Result<()> {
-        let conn = self.lock_conn()?;
-        let now = Utc::now().to_rfc3339();
-
-        conn.execute(
-            "INSERT INTO rule_stats (rule_id, rule_name, category, trigger_count, false_positive_count, is_muted, last_triggered_at)
-             VALUES (?1, ?2, ?3, 1, 0, 0, ?4)
-             ON CONFLICT(rule_id) DO UPDATE SET
-                trigger_count = trigger_count + 1,
-                last_triggered_at = ?4",
-            params![rule_id, rule_name, category, now],
-        )?;
-
-        Ok(())
-    }
-
-    pub fn mute_rule(&self, rule_id: &str, muted: bool) -> Result<()> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE rule_stats SET is_muted = ?1 WHERE rule_id = ?2",
-            params![if muted { 1 } else { 0 }, rule_id],
-        )?;
-        Ok(())
     }
 
     // =========================================================================
@@ -952,7 +834,6 @@ impl Database {
         Ok(())
     }
 
-    /// Persist a computed embedding vector onto an existing `vector_entries` row.
     pub fn update_vector_embedding(&self, id: &str, embedding: &[f32]) -> Result<()> {
         let conn = self.lock_conn()?;
         let embedding_json = serde_json::to_string(embedding)?;
@@ -997,87 +878,36 @@ impl Database {
         };
 
         let sql = format!(
-            "SELECT id, text, category, polarity, embedding, created_at
-             FROM vector_entries
-             {}
-             ORDER BY created_at DESC",
-            where_clause
+            "SELECT {} FROM vector_entries {} ORDER BY created_at DESC",
+            VECTOR_COLS, where_clause
         );
 
         let mut stmt = conn.prepare(&sql)?;
-        let iter = stmt.query_map(rusqlite::params_from_iter(param_values.iter()), |row| {
-            let id: String = row.get(0)?;
-            let text: String = row.get(1)?;
-            let cat_str: String = row.get(2)?;
-            let pol_str: String = row.get(3)?;
-            let emb_str: Option<String> = row.get(4)?;
-            let created_at: String = row.get(5)?;
+        let entries = stmt
+            .query_map(
+                rusqlite::params_from_iter(param_values.iter()),
+                Self::row_to_vector_entry,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
-            let category = ThreatCategory::from_category_str(&cat_str).unwrap_or(ThreatCategory::Benign);
-            let embedding = emb_str
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Vec<f32>>(s).ok());
-
-            Ok(VectorEntry {
-                id,
-                text,
-                category,
-                polarity: pol_str,
-                embedding,
-                created_at,
-            })
-        })?;
-
-        let mut entries = Vec::new();
-        for e in iter {
-            entries.push(e?);
-        }
         Ok(entries)
     }
 
     pub fn get_vector_entry(&self, id: &str) -> Result<Option<VectorEntry>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, text, category, polarity, embedding, created_at
-             FROM vector_entries
-             WHERE id = ?1
-             LIMIT 1",
-        )?;
-
-        let entry = stmt
-            .query_row(params![id], |row| {
-                let id: String = row.get(0)?;
-                let text: String = row.get(1)?;
-                let cat_str: String = row.get(2)?;
-                let pol_str: String = row.get(3)?;
-                let emb_str: Option<String> = row.get(4)?;
-                let created_at: String = row.get(5)?;
-
-                let category = ThreatCategory::from_category_str(&cat_str).unwrap_or(ThreatCategory::Benign);
-                let embedding = emb_str
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<Vec<f32>>(s).ok());
-
-                Ok(VectorEntry {
-                    id,
-                    text,
-                    category,
-                    polarity: pol_str,
-                    embedding,
-                    created_at,
-                })
-            })
-            .optional()?;
-
-        Ok(entry)
+        let sql = format!(
+            "SELECT {} FROM vector_entries WHERE id = ?1 LIMIT 1",
+            VECTOR_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        Ok(stmt
+            .query_row(params![id], Self::row_to_vector_entry)
+            .optional()?)
     }
 
     pub fn delete_vector_entry(&self, id: &str) -> Result<bool> {
         let conn = self.lock_conn()?;
-        let affected = conn.execute(
-            "DELETE FROM vector_entries WHERE id = ?1",
-            params![id],
-        )?;
+        let affected = conn.execute("DELETE FROM vector_entries WHERE id = ?1", params![id])?;
         Ok(affected > 0)
     }
 
@@ -1088,11 +918,8 @@ impl Database {
     pub fn get_metrics(&self) -> Result<MetricsSummary> {
         let conn = self.lock_conn()?;
 
-        let total_requests: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM security_events",
-            [],
-            |r| r.get(0),
-        )?;
+        let total_requests: i64 =
+            conn.query_row("SELECT COUNT(*) FROM security_events", [], |r| r.get(0))?;
 
         let blocked_requests: i64 = conn.query_row(
             "SELECT COUNT(*) FROM security_events WHERE verdict = 'BLOCKED'",
@@ -1112,18 +939,21 @@ impl Database {
             |r| r.get(0),
         )?;
 
-        // Compute P95 latency from sorted latency values
-        let mut p95_stmt = conn.prepare("SELECT latency_ms FROM security_events ORDER BY latency_ms ASC")?;
+        // Compute P95 latency over a bounded recent window (last 10,000 events)
+        let mut p95_stmt = conn.prepare(
+            "SELECT latency_ms FROM (
+                 SELECT latency_ms FROM security_events ORDER BY created_at DESC LIMIT 10000
+             ) ORDER BY latency_ms ASC",
+        )?;
         let latencies: Vec<f64> = p95_stmt
             .query_map([], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<f64>, _>>()?;
+            .collect::<rusqlite::Result<Vec<f64>>>()?;
 
         let p95_latency_ms = if latencies.is_empty() {
             0.0
         } else {
             let idx = ((latencies.len() as f64) * 0.95).floor() as usize;
-            let clamped_idx = idx.min(latencies.len() - 1);
-            latencies[clamped_idx]
+            latencies[idx.min(latencies.len() - 1)]
         };
         drop(p95_stmt);
 
@@ -1135,30 +965,26 @@ impl Database {
              FROM security_events
              GROUP BY primary_category",
         )?;
-        let cat_iter = cat_stmt.query_map([], |r| {
-            let cat: String = r.get(0)?;
-            let count: i64 = r.get(1)?;
-            let blocked: i64 = r.get(2)?;
-            let block_rate = if count > 0 {
-                blocked as f64 / count as f64
-            } else {
-                0.0
-            };
-            Ok((
-                cat,
-                CategoryMetric {
-                    count,
-                    blocked,
-                    block_rate,
-                },
-            ))
-        })?;
-
-        let mut category_stats = HashMap::new();
-        for item in cat_iter {
-            let (cat, metric) = item?;
-            category_stats.insert(cat, metric);
-        }
+        let category_stats = cat_stmt
+            .query_map([], |r| {
+                let cat: String = r.get(0)?;
+                let count: i64 = r.get(1)?;
+                let blocked: i64 = r.get(2)?;
+                let block_rate = if count > 0 {
+                    blocked as f64 / count as f64
+                } else {
+                    0.0
+                };
+                Ok((
+                    cat,
+                    CategoryMetric {
+                        count,
+                        blocked,
+                        block_rate,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
         drop(cat_stmt);
 
         // Minute-bucketed timeline (last 60 active buckets, chronological)
@@ -1180,13 +1006,12 @@ impl Database {
                     blocked: r.get(2)?,
                 })
             })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         timeline.reverse();
         drop(tl_stmt);
         drop(conn);
 
         let rule_stats = self.get_rule_stats()?;
-
         let block_rate = if total_requests > 0 {
             blocked_requests as f64 / total_requests as f64
         } else {
@@ -1213,12 +1038,9 @@ impl Database {
     pub fn get_settings_map(&self) -> Result<HashMap<String, String>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
-        let iter = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        let mut map = HashMap::new();
-        for item in iter {
-            let (k, v) = item?;
-            map.insert(k, v);
-        }
+        let map = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
         Ok(map)
     }
 

@@ -66,6 +66,11 @@ pub struct VectorItem {
     pub text: String,
     pub category: ThreatCategory,
     pub polarity: String, // "malicious" | "benign"
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(skip_serializing)]
     pub embedding: Vec<f32>,
 }
 
@@ -354,6 +359,8 @@ impl VectorStore {
                     text: item.text.clone(),
                     category,
                     polarity: item.polarity.clone(),
+                    source: "seed_corpus".to_string(),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
                     embedding: emb,
                 });
             }
@@ -387,6 +394,8 @@ impl VectorStore {
                     text: entry.text,
                     category: entry.category,
                     polarity: entry.polarity,
+                    source: "dynamic_db".to_string(),
+                    created_at: entry.created_at,
                     embedding: emb,
                 });
             } else {
@@ -415,6 +424,8 @@ impl VectorStore {
                     text: entry.text.clone(),
                     category: entry.category,
                     polarity: entry.polarity.clone(),
+                    source: "dynamic_db".to_string(),
+                    created_at: entry.created_at.clone(),
                     embedding: emb,
                 });
             }
@@ -444,6 +455,8 @@ impl VectorStore {
             text: text.to_string(),
             category,
             polarity: polarity.to_string(),
+            source: "dynamic_db".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
             embedding,
         };
 
@@ -515,6 +528,23 @@ impl VectorStore {
     /// Benign suppression is evaluated per chunk so an earlier benign segment cannot
     /// suppress an injection embedded in a later chunk or tool message.
     pub fn search_many(&self, texts: &[&str], profile: &RiskProfile) -> Result<VectorMatchResult> {
+        self.search_many_cancellable(texts, profile, None)
+    }
+
+    /// Execute chunked dual-polarity cosine matching with cooperative cancellation support
+    /// so timed-out inspections can abort before or between chunks.
+    pub fn search_many_cancellable(
+        &self,
+        texts: &[&str],
+        profile: &RiskProfile,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<VectorMatchResult> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(VectorStoreError::FastEmbed(
+                "Vector search cancelled after timeout".to_string(),
+            ));
+        }
+
         let mut chunks: Vec<&str> = Vec::new();
         for &t in texts {
             if t.is_empty() && texts.len() > 1 {
@@ -532,6 +562,11 @@ impl VectorStore {
         }
 
         let chunk_embeddings = self.get_or_embed_batch(&chunks)?;
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(VectorStoreError::FastEmbed(
+                "Vector search cancelled after timeout".to_string(),
+            ));
+        }
 
         let guard = self
             .prototypes
@@ -549,6 +584,9 @@ impl VectorStore {
         let mut best_matches_by_id: HashMap<&str, (f32, &VectorItem)> = HashMap::new();
 
         for emb in &chunk_embeddings {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break;
+            }
             let mut chunk_attack_sim = 0.0f32;
             let mut chunk_attack_cat = ThreatCategory::Benign;
             let mut chunk_benign_sim = 0.0f32;

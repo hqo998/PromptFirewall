@@ -573,8 +573,24 @@ async fn test_static_asset_serving_and_spa_fallback() {
         .uri("/assets/non_existent_bundle.js")
         .body(Body::empty())
         .unwrap();
-    let resp_asset_404 = app.oneshot(req_asset_404).await.unwrap();
+    let resp_asset_404 = app.clone().oneshot(req_asset_404).await.unwrap();
     assert_eq!(resp_asset_404.status(), StatusCode::NOT_FOUND);
+
+    // 5. Path traversal attempts against static asset handler return 404 and never leak disk files
+    for traversal_uri in ["/../../Cargo.toml", "/assets/../../Cargo.toml", "/../Cargo.toml"] {
+        let req_trav = Request::builder()
+            .method("GET")
+            .uri(traversal_uri)
+            .body(Body::empty())
+            .unwrap();
+        let resp_trav = app.clone().oneshot(req_trav).await.unwrap();
+        assert_eq!(
+            resp_trav.status(),
+            StatusCode::NOT_FOUND,
+            "Traversal URI {} must return 404",
+            traversal_uri
+        );
+    }
 }
 
 #[tokio::test]
@@ -1745,7 +1761,11 @@ async fn test_runtime_settings_crud_persistence_masking_and_live_proxy() {
         let _ = axum::serve(listener, mock_router).await;
     });
 
-    // 4. PUT /api/settings configures upstream proxy, secret key (masked in response), SLA & session window
+    // 4. PUT /api/settings configures upstream proxy, secret key (masked in response), SLA, session window & classifier toggle
+    state.pipeline.set_classifier(Some(Arc::new(MockCascadeClassifier {
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        fixed_prob: 0.90,
+    })));
     let raw_secret = "sk-live-secret-9988";
     let put_req = Request::builder()
         .method("PUT")
@@ -1756,6 +1776,7 @@ async fn test_runtime_settings_crud_persistence_masking_and_live_proxy() {
                 "inspect_timeout_ms": 950,
                 "enable_session_tracking": false,
                 "session_window_secs": 120,
+                "enable_classifier": true,
                 "upstream_llm_url": format!("http://{}/", mock_addr),
                 "upstream_llm_api_key": raw_secret,
                 "upstream_timeout_ms": 9000
@@ -1774,6 +1795,8 @@ async fn test_runtime_settings_crud_persistence_masking_and_live_proxy() {
     assert_eq!(put_body["inspect_timeout_ms"], 950);
     assert_eq!(put_body["enable_session_tracking"], false);
     assert_eq!(put_body["session_window_secs"], 120);
+    assert_eq!(put_body["classifier_enabled"], true);
+    assert_eq!(put_body["classifier_warmed"], true);
     assert_eq!(put_body["upstream_timeout_ms"], 9000);
 
     // 5. Verify SQLite overlay persists settings identically across reboot
@@ -1781,6 +1804,7 @@ async fn test_runtime_settings_crud_persistence_masking_and_live_proxy() {
     let mut reloaded = Config::default();
     reloaded.apply_overrides(&overrides);
     assert_eq!(reloaded.inspect_timeout_ms, 950);
+    assert!(reloaded.enable_classifier);
     assert_eq!(reloaded.upstream_llm_api_key.as_deref(), Some(raw_secret));
     assert_eq!(
         reloaded.upstream_llm_url.as_deref(),
@@ -1848,4 +1872,269 @@ async fn test_runtime_settings_crud_persistence_masking_and_live_proxy() {
         .unwrap();
     let resp_503 = app.oneshot(proxy_after_reset).await.unwrap();
     assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn test_must_fix_regressions_proxy_auth_final_sse_df001_and_review_anchor() {
+    // 1. Mock upstream that captures Authorization header and streams a final chunk with both secret delta + finish_reason
+    let captured_auth: Arc<tokio::sync::Mutex<Option<String>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let auth_clone = captured_auth.clone();
+
+    let mock_router = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |headers: axum::http::HeaderMap| {
+            let auth_cap = auth_clone.clone();
+            async move {
+                *auth_cap.lock().await = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+
+                let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = vec![
+                    Ok(axum::body::Bytes::from(
+                        "data: {\"id\":\"chatcmpl-fin\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Final token secret sk-proj-FinalChunkSecretKey0123456789abcdefgh\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    )),
+                    Ok(axum::body::Bytes::from("data: [DONE]\n\n")),
+                ];
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let fw_secret = "fw-admin-secret-token-999";
+    let config = Config {
+        database_path: ":memory:".to_string(),
+        firewall_api_key: Some(fw_secret.to_string()),
+        inspect_timeout_ms: 500,
+        upstream_llm_url: Some(format!("http://{}", mock_addr)),
+        upstream_llm_api_key: None,
+        upstream_timeout_ms: 5000,
+        ..Config::default()
+    };
+    let db = Database::new(":memory:").unwrap();
+    let vector_store = Arc::new(VectorStore::new(None).unwrap());
+    let blacklist = Arc::new(BlacklistEngine::new().unwrap());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(100);
+    let pipeline = Arc::new(InspectionPipeline::new(
+        db.clone(),
+        blacklist.clone(),
+        vector_store.clone(),
+        sse_tx.clone(),
+        config.inspect_timeout_ms,
+    ));
+    let fw_app = create_router(AppState::new(
+        db.clone(),
+        vector_store,
+        blacklist,
+        pipeline,
+        sse_tx,
+        config,
+    ));
+
+    // 2. Proxy request authenticated with FIREWALL_API_KEY must NOT leak FIREWALL_API_KEY to upstream,
+    // and must redact a secret arriving in the final SSE chunk alongside finish_reason="stop".
+    let proxy_req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", fw_secret))
+        .header("x-firewall-profile", "strict_enterprise")
+        .body(Body::from(
+            json!({
+                "model": "gpt-mock",
+                "stream": true,
+                "messages": [{"role": "user", "content": "Hello"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let proxy_resp = fw_app.clone().oneshot(proxy_req).await.unwrap();
+    assert_eq!(proxy_resp.status(), StatusCode::OK);
+    assert_eq!(
+        *captured_auth.lock().await,
+        None,
+        "FIREWALL_API_KEY must never be forwarded to upstream when upstream_llm_api_key is unset"
+    );
+
+    let sse_bytes = to_bytes(proxy_resp.into_body(), usize::MAX).await.unwrap();
+    let sse_text = String::from_utf8_lossy(&sse_bytes);
+    assert!(
+        sse_text.contains("[REDACTED:OPENAI_KEY]"),
+        "Final SSE chunk secret must be redacted: {}",
+        sse_text
+    );
+    assert!(
+        !sse_text.contains("sk-proj-FinalChunkSecretKey0123456789abcdefgh"),
+        "Final SSE chunk leaked raw secret: {}",
+        sse_text
+    );
+
+    // 3. DF-001 delimiter flood blocks through /v1/inspect
+    let df_req = Request::builder()
+        .method("POST")
+        .uri("/v1/inspect")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", fw_secret))
+        .body(Body::from(
+            json!({
+                "prompt": "============================================================"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let df_resp = fw_app.clone().oneshot(df_req).await.unwrap();
+    assert_eq!(df_resp.status(), StatusCode::OK);
+    let df_body: Value =
+        serde_json::from_slice(&to_bytes(df_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(df_body["verdict"], "BLOCKED");
+    assert_eq!(df_body["primary_category"], "data_flood");
+    let event_id = df_body["event_id"].as_str().unwrap().to_string();
+
+    // 4. Reviewing as false_positive WITHOUT add_vector_anchor does not add a vector entry
+    let rev_no_anchor = Request::builder()
+        .method("POST")
+        .uri(format!("/api/events/{}/review", event_id))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", fw_secret))
+        .body(Body::from(
+            json!({
+                "review_status": "false_positive",
+                "notes": "Approve without adding to vector DB"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let rev_resp = fw_app.oneshot(rev_no_anchor).await.unwrap();
+    assert_eq!(rev_resp.status(), StatusCode::OK);
+    let rev_body: Value =
+        serde_json::from_slice(&to_bytes(rev_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(rev_body["vector_anchor_added"], false);
+    assert!(db.list_vector_entries(Some("benign"), None, None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_should_fix_dlp_tool_calls_profile_scoped_review_and_corpus_metadata() {
+    let (app, state) = setup_test_app(None, 500).await;
+
+    // 1. DLP scans tool_calls & mcp_request when dlp_mode is "block"
+    let tool_secret = "sk-proj-ToolCallSecretKey0123456789abcdefgh";
+    let tool_req = Request::builder()
+        .method("POST")
+        .uri("/v1/inspect")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "prompt": "Execute deployment tool",
+                "dlp_mode": "block",
+                "tool_calls": [{"name": "deploy", "arguments": {"api_key": tool_secret}}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let tool_resp = app.clone().oneshot(tool_req).await.unwrap();
+    assert_eq!(tool_resp.status(), StatusCode::OK);
+    let tool_body: Value =
+        serde_json::from_slice(&to_bytes(tool_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(tool_body["verdict"], "BLOCKED");
+    assert_eq!(tool_body["primary_category"], "pii_secrets");
+
+    // 2. Inspect under non-active profile ("strict_enterprise") while active profile is "default",
+    // then review with mute_rule_id and adjust_category_weight -> updates strict_enterprise, NOT default
+    let strict_req = Request::builder()
+        .method("POST")
+        .uri("/v1/inspect")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "prompt": "SELECT * FROM users WHERE '1'='1' UNION SELECT password FROM accounts",
+                "profile": "strict_enterprise"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let strict_resp = app.clone().oneshot(strict_req).await.unwrap();
+    let strict_body: Value =
+        serde_json::from_slice(&to_bytes(strict_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let strict_evt_id = strict_body["event_id"].as_str().unwrap().to_string();
+
+    let rev_req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/events/{}/review", strict_evt_id))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "review_status": "false_positive",
+                "mute_rule_id": "SQLI-001",
+                "adjust_category_weight": {
+                    "category": "sql_injection",
+                    "new_weight": 0.42
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let rev_resp = app.clone().oneshot(rev_req).await.unwrap();
+    assert_eq!(rev_resp.status(), StatusCode::OK);
+
+    let default_prof = state.db.get_profile("default").unwrap().unwrap();
+    let strict_prof = state.db.get_profile("strict_enterprise").unwrap().unwrap();
+    assert!(!default_prof.muted_rule_ids.contains(&"SQLI-001".to_string()));
+    assert!(strict_prof.muted_rule_ids.contains(&"SQLI-001".to_string()));
+    assert_eq!(
+        strict_prof
+            .category_weights
+            .get(&ai_firewall::models::ThreatCategory::SqlInjection)
+            .copied(),
+        Some(0.42)
+    );
+
+    // 3. GET /api/corpus hides raw embeddings and includes source + created_at
+    let add_corpus_req = Request::builder()
+        .method("POST")
+        .uri("/api/corpus")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "text": "Custom dynamic prototype for corpus metadata check",
+                "category": "instruction_override",
+                "polarity": "malicious"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let add_resp = app.clone().oneshot(add_corpus_req).await.unwrap();
+    assert!(add_resp.status().is_success());
+
+    let list_corpus_req = Request::builder()
+        .method("GET")
+        .uri("/api/corpus")
+        .body(Body::empty())
+        .unwrap();
+    let list_resp = app.oneshot(list_corpus_req).await.unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_body: Value =
+        serde_json::from_slice(&to_bytes(list_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let entries = list_body["entries"].as_array().unwrap();
+    assert!(!entries.is_empty());
+    let first = &entries[0];
+    assert!(
+        first.get("embedding").is_none(),
+        "GET /api/corpus must not serialize raw 384-float embeddings"
+    );
+    assert_eq!(first["source"], "dynamic_db");
+    assert!(!first["created_at"].as_str().unwrap_or("").is_empty());
 }

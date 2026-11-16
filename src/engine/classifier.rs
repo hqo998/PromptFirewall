@@ -48,6 +48,18 @@ pub trait PromptClassifier: Send + Sync {
 
     /// Score one or more text chunks and return the maximum injection probability in `[0.0, 1.0]`.
     fn classify_chunks(&self, chunks: &[&str]) -> std::result::Result<f32, String>;
+
+    /// Score text chunks with cooperative cancellation between batches.
+    fn classify_chunks_cancellable(
+        &self,
+        chunks: &[&str],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::result::Result<f32, String> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("Classifier inference cancelled after timeout".to_string());
+        }
+        self.classify_chunks(chunks)
+    }
 }
 
 /// Bounded LRU-by-tick cache mapping normalized text chunks to injection probabilities.
@@ -385,6 +397,14 @@ impl PromptClassifier for OnnxPromptClassifier {
     }
 
     fn classify_chunks(&self, chunks: &[&str]) -> std::result::Result<f32, String> {
+        self.classify_chunks_cancellable(chunks, None)
+    }
+
+    fn classify_chunks_cancellable(
+        &self,
+        chunks: &[&str],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::result::Result<f32, String> {
         let mut max_score = 0.0f32;
         let mut missing: Vec<&str> = Vec::new();
 
@@ -407,6 +427,9 @@ impl PromptClassifier for OnnxPromptClassifier {
         }
 
         for batch in missing.chunks(INFERENCE_BATCH_SIZE) {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err("Classifier inference cancelled after timeout".to_string());
+            }
             let scores = self.run_batch(batch)?;
             let mut cache = self
                 .cache

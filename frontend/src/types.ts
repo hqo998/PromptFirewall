@@ -107,10 +107,11 @@ export interface MetricsSummary {
 
 export interface RuleStat {
   rule_id: string;
+  rule_name: string;
   category: ThreatCategory;
   trigger_count: number;
   false_positive_count: number;
-  confirmed_threat_count: number;
+  is_muted: boolean;
   last_triggered_at: string;
 }
 
@@ -196,6 +197,7 @@ export interface RuntimeSettingsPatch {
   inspect_timeout_ms?: number;
   enable_session_tracking?: boolean;
   session_window_secs?: number;
+  enable_classifier?: boolean;
   classifier_threshold?: number;
   classifier_uncertainty_min?: number;
   upstream_llm_url?: string;

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { SecurityEvent, ReviewEventRequest, RiskProfile } from '../types';
 import { api } from '../api/client';
-import { formatCategory, verdictTagClass } from '../utils/format';
+import { formatCategory, formatTime, verdictTagClass } from '../utils/format';
 import { ConfirmBar } from './ConfirmBar';
 import { X } from 'lucide-react';
 
@@ -269,7 +269,7 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
                   )}
                 </div>
                 <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                  {formatCategory(event.primary_category)} · Risk {(event.risk_score ?? 0).toFixed(2)} ·{' '}
+                  {formatTime(event.created_at)} · {formatCategory(event.primary_category)} · Risk {(event.risk_score ?? 0).toFixed(2)} ·{' '}
                   {event.profile_name} · {event.latency_ms?.toFixed(1)} ms
                 </div>
               </div>

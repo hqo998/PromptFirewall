@@ -449,17 +449,6 @@ pub struct SecurityEvent {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReviewRequest {
-    pub review_status: String, // "false_positive" | "confirmed_threat"
-    #[serde(alias = "notes")]
-    pub review_notes: Option<String>,
-    #[serde(alias = "add_vector_anchor")]
-    pub add_to_corpus: Option<bool>,
-    pub mute_rule_id: Option<String>,
-    pub adjust_category_weight: Option<AdjustWeightPayload>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AdjustWeightPayload {
     pub category: ThreatCategory,

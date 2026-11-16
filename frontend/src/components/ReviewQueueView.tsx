@@ -3,26 +3,26 @@ import { SecurityEvent, RuleStat, ReviewStatus, Verdict } from '../types';
 import { api } from '../api/client';
 import {
   ALL_CATEGORIES,
+  compareEvents,
+  EventSortField,
   formatCategory,
   formatTime,
   isEventFlagged,
   isEventPendingReview,
+  matchesEventSearch,
+  SortDir,
   verdictTagClass,
 } from '../utils/format';
+import { SortableTh } from './EventLogTable';
 import {
   Search,
   SlidersHorizontal,
-  ArrowUpDown,
-  ArrowUp,
-  ArrowDown,
   ChevronLeft,
   ChevronRight,
 } from 'lucide-react';
 
 const PAGE_SIZE = 10;
 
-type SortField = 'created_at' | 'verdict' | 'risk_score' | 'length' | 'primary_category';
-type SortDir = 'asc' | 'desc';
 type SeverityFilter = 'ALL' | 'critical' | 'high' | 'medium' | 'low';
 
 function getSeverityLevel(ev: SecurityEvent): Exclude<SeverityFilter, 'ALL'> {
@@ -56,7 +56,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
   const [endDate, setEndDate] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [page, setPage] = useState<number>(1);
-  const [sortField, setSortField] = useState<SortField>('created_at');
+  const [sortField, setSortField] = useState<EventSortField>('created_at');
   const [sortDir, setSortDir] = useState<SortDir>('desc');
   const [fetchedPendingEvents, setFetchedPendingEvents] = useState<SecurityEvent[]>([]);
   const [fetchedStatusEvents, setFetchedStatusEvents] = useState<SecurityEvent[]>([]);
@@ -122,7 +122,6 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
 
   const mergedEvents = useMemo(() => {
     const byId = new Map<string, SecurityEvent>();
-    // Layer snapshots then live App events so SSE/drawer edits win cleanly
     fetchedPendingEvents.forEach((ev) => byId.set(ev.id, ev));
     fetchedStatusEvents.forEach((ev) => byId.set(ev.id, ev));
     events.forEach((ev) => byId.set(ev.id, ev));
@@ -139,10 +138,9 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
   const pendingCount = useMemo(() => mergedEvents.filter(isEventPendingReview).length, [mergedEvents]);
 
   const statusEvents = useMemo(() => {
-    return mergedEvents.filter((ev) => {
-      if (statusFilter === 'pending') return isEventPendingReview(ev);
-      return ev.review_status === statusFilter;
-    });
+    return mergedEvents.filter((ev) =>
+      statusFilter === 'pending' ? isEventPendingReview(ev) : ev.review_status === statusFilter,
+    );
   }, [mergedEvents, statusFilter]);
 
   const activeFacetCount = [
@@ -159,52 +157,22 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
     const startMs = startDate ? new Date(`${startDate}T00:00:00`).getTime() : null;
     const endMs = endDate ? new Date(`${endDate}T23:59:59.999`).getTime() : null;
 
-    const filtered = statusEvents.filter((ev) => {
-      if (verdictFilter !== 'ALL' && ev.verdict !== verdictFilter) return false;
-      if (categoryFilter !== 'ALL' && ev.primary_category !== categoryFilter) return false;
-      if (severityFilter !== 'ALL' && getSeverityLevel(ev) !== severityFilter) return false;
-      if (ruleFilter !== 'ALL' && !ev.matched_signals?.some((s) => s.rule_id === ruleFilter)) {
-        return false;
-      }
-      if (startMs !== null || endMs !== null) {
-        const ts = new Date(ev.created_at).getTime();
-        if (startMs !== null && ts < startMs) return false;
-        if (endMs !== null && ts > endMs) return false;
-      }
-      if (q) {
-        const haystack = [
-          ev.id,
-          ev.raw_prompt,
-          ev.verdict,
-          ev.primary_category,
-          ev.review_status,
-          ev.review_notes ?? '',
-          ev.profile_name,
-          ...(ev.matched_signals?.map((s) => `${s.rule_id} ${s.description}`) ?? []),
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!haystack.includes(q)) return false;
-      }
-      return true;
-    });
-
-    const dir = sortDir === 'asc' ? 1 : -1;
-    return [...filtered].sort((a, b) => {
-      switch (sortField) {
-        case 'verdict':
-          return a.verdict.localeCompare(b.verdict) * dir;
-        case 'risk_score':
-          return ((a.risk_score ?? 0) - (b.risk_score ?? 0)) * dir;
-        case 'length':
-          return ((a.raw_prompt?.length ?? 0) - (b.raw_prompt?.length ?? 0)) * dir;
-        case 'primary_category':
-          return a.primary_category.localeCompare(b.primary_category) * dir;
-        case 'created_at':
-        default:
-          return a.created_at.localeCompare(b.created_at) * dir;
-      }
-    });
+    return statusEvents
+      .filter((ev) => {
+        if (verdictFilter !== 'ALL' && ev.verdict !== verdictFilter) return false;
+        if (categoryFilter !== 'ALL' && ev.primary_category !== categoryFilter) return false;
+        if (severityFilter !== 'ALL' && getSeverityLevel(ev) !== severityFilter) return false;
+        if (ruleFilter !== 'ALL' && !ev.matched_signals?.some((s) => s.rule_id === ruleFilter)) {
+          return false;
+        }
+        if (startMs !== null || endMs !== null) {
+          const ts = new Date(ev.created_at).getTime();
+          if (startMs !== null && ts < startMs) return false;
+          if (endMs !== null && ts > endMs) return false;
+        }
+        return matchesEventSearch(ev, q);
+      })
+      .sort((a, b) => compareEvents(a, b, sortField, sortDir));
   }, [statusEvents, verdictFilter, categoryFilter, severityFilter, ruleFilter, startDate, endDate, searchQuery, sortField, sortDir]);
 
   const totalPages = Math.max(1, Math.ceil(filteredQueueEvents.length / PAGE_SIZE));
@@ -218,25 +186,13 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
     setPage(1);
   }, [statusFilter, verdictFilter, categoryFilter, severityFilter, ruleFilter, startDate, endDate, searchQuery]);
 
-  const toggleSort = (field: SortField) => {
+  const toggleSort = (field: EventSortField) => {
     if (sortField === field) {
       setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
     } else {
       setSortField(field);
       setSortDir('desc');
     }
-  };
-
-  const getAriaSort = (field: SortField): 'ascending' | 'descending' | undefined => {
-    if (sortField !== field) return undefined;
-    return sortDir === 'asc' ? 'ascending' : 'descending';
-  };
-
-  const renderSortIcon = (field: SortField) => {
-    if (sortField !== field) return <ArrowUpDown size={11} aria-hidden="true" style={{ opacity: 0.4 }} />;
-    return sortDir === 'asc'
-      ? <ArrowUp size={11} aria-hidden="true" />
-      : <ArrowDown size={11} aria-hidden="true" />;
   };
 
   const clearFacetFilters = () => {
@@ -441,31 +397,11 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
           <table className="data-table">
             <thead>
               <tr>
-                <th scope="col" aria-sort={getAriaSort('created_at')} style={{ width: 96 }}>
-                  <button type="button" className="th-sort-btn" onClick={() => toggleSort('created_at')}>
-                    Time {renderSortIcon('created_at')}
-                  </button>
-                </th>
-                <th scope="col" aria-sort={getAriaSort('verdict')} style={{ width: 92 }}>
-                  <button type="button" className="th-sort-btn" onClick={() => toggleSort('verdict')}>
-                    Verdict {renderSortIcon('verdict')}
-                  </button>
-                </th>
-                <th scope="col" aria-sort={getAriaSort('risk_score')} style={{ width: 82 }}>
-                  <button type="button" className="th-sort-btn" onClick={() => toggleSort('risk_score')}>
-                    Risk {renderSortIcon('risk_score')}
-                  </button>
-                </th>
-                <th scope="col" aria-sort={getAriaSort('length')} style={{ width: 92 }}>
-                  <button type="button" className="th-sort-btn" onClick={() => toggleSort('length')}>
-                    Chars {renderSortIcon('length')}
-                  </button>
-                </th>
-                <th scope="col" aria-sort={getAriaSort('primary_category')} style={{ width: 155 }}>
-                  <button type="button" className="th-sort-btn" onClick={() => toggleSort('primary_category')}>
-                    Category {renderSortIcon('primary_category')}
-                  </button>
-                </th>
+                <SortableTh field="created_at" label="Time" width={96} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
+                <SortableTh field="verdict" label="Verdict" width={92} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
+                <SortableTh field="risk_score" label="Risk" width={82} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
+                <SortableTh field="length" label="Chars" width={92} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
+                <SortableTh field="primary_category" label="Category" width={155} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
                 <th scope="col">Prompt</th>
                 <th scope="col" style={{ width: 145 }}>Reason</th>
                 {statusFilter === 'pending' && (
@@ -498,7 +434,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
                       className="clickable-row"
                       onClick={() => onSelectEvent(ev)}
                     >
-                      <td className="mono tabular" style={{ fontSize: '0.76rem' }}>
+                      <td className="mono tabular" style={{ fontSize: '0.76rem', whiteSpace: 'nowrap' }} title={ev.created_at}>
                         {formatTime(ev.created_at)}
                       </td>
                       <td>
@@ -644,7 +580,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
                 <th scope="col" style={{ width: 100 }}>Triggers</th>
                 <th scope="col" style={{ width: 120 }}>False Positives</th>
                 <th scope="col" style={{ width: 100 }}>FP Rate</th>
-                <th scope="col" style={{ width: 120 }}>Last Triggered</th>
+                <th scope="col" style={{ width: 140 }}>Last Triggered</th>
                 <th scope="col" style={{ width: 110, textAlign: 'right' }}>Action</th>
               </tr>
             </thead>
@@ -684,7 +620,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
                       >
                         {fpRate.toFixed(1)}%
                       </td>
-                      <td className="mono tabular" style={{ fontSize: '0.76rem' }}>
+                      <td className="mono tabular" style={{ fontSize: '0.76rem', whiteSpace: 'nowrap' }}>
                         {stat.last_triggered_at ? formatTime(stat.last_triggered_at) : '—'}
                       </td>
                       <td style={{ textAlign: 'right' }}>

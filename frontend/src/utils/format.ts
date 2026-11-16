@@ -1,5 +1,14 @@
 import { SecurityEvent, ThreatCategory, Verdict } from '../types';
 
+export type SortDir = 'asc' | 'desc';
+export type EventSortField =
+  | 'created_at'
+  | 'verdict'
+  | 'risk_score'
+  | 'length'
+  | 'primary_category'
+  | 'review_status';
+
 export const ATTACK_CATEGORIES: ThreatCategory[] = [
   'instruction_override',
   'system_prompt_spoofing',
@@ -68,4 +77,45 @@ export function isEventFlagged(ev: SecurityEvent): boolean {
 export function isEventPendingReview(ev: SecurityEvent): boolean {
   const isPending = ev.review_status === 'pending' || ev.review_status === 'unreviewed';
   return isEventFlagged(ev) && isPending;
+}
+
+export function compareEvents(
+  a: SecurityEvent,
+  b: SecurityEvent,
+  field: EventSortField,
+  sortDir: SortDir,
+): number {
+  const dir = sortDir === 'asc' ? 1 : -1;
+  switch (field) {
+    case 'verdict':
+      return a.verdict.localeCompare(b.verdict) * dir;
+    case 'risk_score':
+      return ((a.risk_score ?? 0) - (b.risk_score ?? 0)) * dir;
+    case 'length':
+      return ((a.raw_prompt?.length ?? 0) - (b.raw_prompt?.length ?? 0)) * dir;
+    case 'primary_category':
+      return a.primary_category.localeCompare(b.primary_category) * dir;
+    case 'review_status':
+      return a.review_status.localeCompare(b.review_status) * dir;
+    case 'created_at':
+    default:
+      return a.created_at.localeCompare(b.created_at) * dir;
+  }
+}
+
+export function matchesEventSearch(ev: SecurityEvent, query: string): boolean {
+  if (!query) return true;
+  const haystack = [
+    ev.id,
+    ev.raw_prompt,
+    ev.verdict,
+    ev.primary_category,
+    ev.review_status,
+    ev.review_notes ?? '',
+    ev.profile_name,
+    ...(ev.matched_signals?.map((s) => `${s.rule_id} ${s.description}`) ?? []),
+  ]
+    .join(' ')
+    .toLowerCase();
+  return haystack.includes(query);
 }

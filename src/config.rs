@@ -156,6 +156,10 @@ impl Config {
             self.enable_session_tracking =
                 matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
         }
+        if let Some(v) = overrides.get("enable_classifier") {
+            self.enable_classifier =
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
         if let Some(v) = overrides.get("session_window_secs")
             && let Ok(parsed) = v.parse::<u64>()
             && parsed > 0
@@ -204,6 +208,7 @@ pub struct RuntimeSettingsPatch {
     pub inspect_timeout_ms: Option<u64>,
     pub enable_session_tracking: Option<bool>,
     pub session_window_secs: Option<u64>,
+    pub enable_classifier: Option<bool>,
     pub classifier_threshold: Option<f32>,
     pub classifier_uncertainty_min: Option<f32>,
     pub upstream_llm_url: Option<String>,

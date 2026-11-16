@@ -474,3 +474,34 @@ fn test_phase4_presets_and_legacy_dlp_migration() {
     assert!(migrated_db.get_profile("guards_off").unwrap().is_some());
     let _ = std::fs::remove_file(&legacy_path);
 }
+
+#[test]
+fn test_profile_create_and_update_is_active_exclusivity() {
+    let db = create_temp_db();
+
+    // 1. Creating a new profile with is_active = true deactivates prior active profile
+    let mut new_prof = RiskProfile::default_preset();
+    new_prof.id = String::new();
+    new_prof.name = "custom_active_on_create".to_string();
+    new_prof.is_active = true;
+    let created = db.create_profile(&new_prof).expect("create active profile");
+    assert!(created.is_active);
+
+    let all = db.list_profiles().unwrap();
+    let active_ids: Vec<&str> = all.iter().filter(|p| p.is_active).map(|p| p.id.as_str()).collect();
+    assert_eq!(active_ids, vec![created.id.as_str()]);
+
+    // 2. Updating another profile with is_active = true switches the active profile cleanly
+    let mut strict = db.get_profile("strict_enterprise").unwrap().unwrap();
+    strict.is_active = true;
+    let updated = db.update_profile(&strict.id, &strict).expect("update active profile");
+    assert!(updated.is_active);
+
+    let all_after = db.list_profiles().unwrap();
+    let active_after: Vec<&str> = all_after
+        .iter()
+        .filter(|p| p.is_active)
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(active_after, vec!["strict_enterprise"]);
+}

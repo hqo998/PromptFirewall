@@ -4,3 +4,4 @@
 .venv/
 frontend/node_modules/
 ai_firewall.db*
+graphify-out/

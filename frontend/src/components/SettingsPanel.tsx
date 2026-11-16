@@ -8,6 +8,7 @@ interface SettingsFormState {
   inspect_timeout_ms: number;
   enable_session_tracking: boolean;
   session_window_secs: number;
+  enable_classifier: boolean;
   classifier_threshold: number;
   classifier_uncertainty_min: number;
   upstream_llm_url: string;
@@ -21,6 +22,7 @@ function toFormState(view: RuntimeSettingsView): SettingsFormState {
     inspect_timeout_ms: view.inspect_timeout_ms,
     enable_session_tracking: view.enable_session_tracking,
     session_window_secs: view.session_window_secs,
+    enable_classifier: view.classifier_enabled,
     classifier_threshold: view.classifier_threshold,
     classifier_uncertainty_min: view.classifier_uncertainty_min,
     upstream_llm_url: view.upstream_llm_url ?? '',
@@ -65,6 +67,7 @@ export const SettingsPanel: React.FC = () => {
       form.inspect_timeout_ms !== baseline.inspect_timeout_ms ||
       form.enable_session_tracking !== baseline.enable_session_tracking ||
       form.session_window_secs !== baseline.session_window_secs ||
+      form.enable_classifier !== baseline.enable_classifier ||
       Math.abs(form.classifier_threshold - baseline.classifier_threshold) > 0.0001 ||
       Math.abs(form.classifier_uncertainty_min - baseline.classifier_uncertainty_min) > 0.0001 ||
       form.upstream_llm_url.trim() !== baseline.upstream_llm_url.trim() ||
@@ -97,6 +100,7 @@ export const SettingsPanel: React.FC = () => {
         inspect_timeout_ms: form.inspect_timeout_ms,
         enable_session_tracking: form.enable_session_tracking,
         session_window_secs: form.session_window_secs,
+        enable_classifier: form.enable_classifier,
         classifier_threshold: form.classifier_threshold,
         classifier_uncertainty_min: form.classifier_uncertainty_min,
         upstream_llm_url: form.upstream_llm_url.trim(),
@@ -377,15 +381,32 @@ export const SettingsPanel: React.FC = () => {
                   ? serverView.classifier_warmed
                     ? 'Warmed'
                     : 'Loading'
-                  : 'Disabled (Env)'}
+                  : 'Disabled'}
               </span>
             </div>
 
-            {!serverView.classifier_enabled && (
-              <p className="panel-meta">
-                Optional transformer cascade (`ENABLE_CLASSIFIER=true`) is disabled in boot environment. Thresholds below remain saved for when enabled.
-              </p>
-            )}
+            <div className="form-group">
+              <span className="form-label">Sequence Classifier Cascade</span>
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={`seg-btn ${form.enable_classifier ? 'active' : ''}`}
+                  onClick={() => setForm({ ...form, enable_classifier: true })}
+                >
+                  Enabled
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${!form.enable_classifier ? 'active' : ''}`}
+                  onClick={() => setForm({ ...form, enable_classifier: false })}
+                >
+                  Disabled
+                </button>
+              </div>
+              <span className="panel-meta">
+                Runs DeBERTa ONNX classification on gray-zone prompts and persists across restarts.
+              </span>
+            </div>
 
             <div className="form-group">
               <label className="form-label" htmlFor="clf-threshold">
