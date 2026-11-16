@@ -87,12 +87,13 @@ fn extract_openai_text_content(val: &serde_json::Value) -> String {
 
 fn rewrite_openai_messages_redactions(
     payload: &mut serde_json::Value,
+    start_idx: usize,
     redacted_msgs: &[ChatMessage],
 ) {
     let Some(arr) = payload.get_mut("messages").and_then(|v| v.as_array_mut()) else {
         return;
     };
-    for (msg_val, scrubbed) in arr.iter_mut().zip(redacted_msgs.iter()) {
+    for (msg_val, scrubbed) in arr.iter_mut().skip(start_idx).zip(redacted_msgs.iter()) {
         let Some(obj) = msg_val.as_object_mut() else {
             continue;
         };
@@ -479,7 +480,7 @@ pub async fn chat_completions_proxy_handler(
             .collect::<Vec<_>>()
     });
 
-    let messages: Option<Vec<ChatMessage>> = payload
+    let all_messages: Option<Vec<ChatMessage>> = payload
         .get("messages")
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -498,7 +499,7 @@ pub async fn chat_completions_proxy_handler(
                 .collect()
         });
 
-    let system_prompt = messages.as_ref().and_then(|msgs| {
+    let system_prompt = all_messages.as_ref().and_then(|msgs| {
         let combined = msgs
             .iter()
             .filter(|m| m.role.eq_ignore_ascii_case("system") && !m.content.trim().is_empty())
@@ -507,6 +508,27 @@ pub async fn chat_completions_proxy_handler(
             .join("\n");
         (!combined.is_empty()).then_some(combined)
     });
+
+    // Slice to the active turn (messages after the last assistant response) so prior turns
+    // do not re-trigger length flood limits or clutter per-turn audit logs.
+    let (active_start_idx, messages) = match all_messages {
+        Some(msgs) => {
+            let after_last_assistant = msgs
+                .iter()
+                .rposition(|m| m.role.eq_ignore_ascii_case("assistant"))
+                .map(|idx| idx + 1)
+                .unwrap_or(0);
+            if after_last_assistant > 0 && after_last_assistant < msgs.len() {
+                (
+                    after_last_assistant,
+                    Some(msgs[after_last_assistant..].to_vec()),
+                )
+            } else {
+                (0, Some(msgs))
+            }
+        }
+        None => (0, None),
+    };
 
     let tool_calls = payload
         .get("tool_calls")
@@ -521,7 +543,7 @@ pub async fn chat_completions_proxy_handler(
         profile: profile_header.clone(),
         metadata: payload.get("metadata").cloned(),
         tool_calls,
-        mcp_request: payload.get("tools").cloned(),
+        mcp_request: payload.get("mcp_request").cloned(),
         dlp_mode: dlp_mode_override,
     };
 
@@ -546,7 +568,7 @@ pub async fn chat_completions_proxy_handler(
     if inbound.verdict == Verdict::Redacted
         && let Some(ref scrubbed_msgs) = inbound.redacted_messages
     {
-        rewrite_openai_messages_redactions(&mut payload, scrubbed_msgs);
+        rewrite_openai_messages_redactions(&mut payload, active_start_idx, scrubbed_msgs);
     }
 
     let is_stream = payload

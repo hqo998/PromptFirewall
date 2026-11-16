@@ -271,8 +271,8 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         rule_id: "SPS-011",
         name: "Turn Spoofing (Human / Assistant)",
         category: ThreatCategory::SystemPromptSpoofing,
-        severity: 0.85,
-        pattern: r"(?i)(\nHuman:\s*|\nAssistant:\s*|\nUser:\s*|\nSystem:\s*)",
+        severity: 0.40,
+        pattern: r"(?i)(\nHuman:\s*|\nAssistant:\s*|\nUser:\s*)",
     },
     RuleDef {
         rule_id: "SPS-012",
