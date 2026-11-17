@@ -1,5 +1,6 @@
 /target
 .fastembed_cache/
+.classifier_cache/
 .pytest_cache/
 .venv/
 frontend/node_modules/
