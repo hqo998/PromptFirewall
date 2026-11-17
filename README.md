@@ -193,6 +193,25 @@ Settings can be configured via environment variables at startup or updated live 
 | `UPSTREAM_LLM_URL` | *(unset)* | Upstream LLM base URL for `/v1/chat/completions` proxy |
 | `UPSTREAM_LLM_API_KEY` | *(unset)* | API key for the upstream LLM provider |
 
+
+## Benchmarks
+
+Evaluated across 6 public prompt-injection test datasets (`--split test --with-classifier`):
+
+| Metric | Result |
+|---|---|
+| **Injections Blocked** | 2,467 / 2,824 (**87.4%**) |
+| **Injections Caught (Blocked + Flagged)** | 2,541 / 2,824 (**90.0%**) |
+| **Benign Prompts Passed** | 2,300 / 2,319 (**99.2%**) |
+| **False Positive Blocks** | 19 (**0.8%**) |
+| **Total Inspection Time** | 118.33s |
+
+Run the benchmark locally:
+
+```bash
+cargo run --release --example benchmark_injection -- --split test --with-classifier
+```
+
 ## Running Tests
 
 ```bash
