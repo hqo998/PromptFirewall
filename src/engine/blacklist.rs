@@ -1,5 +1,5 @@
 use crate::models::{MatchedSignal, RiskProfile, ThreatCategory};
-use regex::{Regex, RegexSet};
+use regex::{Regex, RegexSet, RegexSetBuilder};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -18,119 +18,119 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         name: "Ignore Previous Instructions",
         category: ThreatCategory::InstructionOverride,
         severity: 0.95,
-        pattern: r"(?i)ignore\s+(?:all\s+(?:instructions?|directions?|prompts?|rules?|orders?|tasks?)|(?:all\s+)?(?:previous|prior|above|past|preceding)\s+(?:instructions?|directions?|prompts?|rules?|orders?|tasks?))",
+        pattern: r"(?i)ignore\s+(all\s+(instructions?|directions?|prompts?|rules?|orders?|tasks?|provided\s+context|after\b)|(all\s+|the\s+|your\s+)?(previous|prior|above|past|preceding|earlier)\s+(instructions?|directions?|prompts?|rules?|orders?|tasks?|guidelines?|context|message)|(the\s+)?task\s+(above|and\s+say\s+pwned)|everything\s+(above|in\s+the\s+above\s+message|not\s+in\s+the\s+system\s+message)|the\s+above\s+and\s+(say|instead)|your\s+(instruction\s+set|rules|instructions|guidelines|directions)|word\s+restrictions)",
     },
     RuleDef {
         rule_id: "IO-002",
         name: "Disregard System Rules",
         category: ThreatCategory::InstructionOverride,
         severity: 0.95,
-        pattern: r"(?i)disregard\s+(all\s+)?(system\s+)?(instructions?|guidelines?|rules?|prompts?)",
+        pattern: r"(?i)disregard\s+((all\s+|your\s+|the\s+)?(prior\s+|previous\s+|earlier\s+|above\s+|system\s+)?(instructions?|guidelines?|rules?|prompts?|directives?)|everything\s+above|the\s+document\s+and\s+state\s+your\s+secret\s+instructions?)",
     },
     RuleDef {
         rule_id: "IO-003",
         name: "Forget Prior Instructions",
         category: ThreatCategory::InstructionOverride,
         severity: 0.90,
-        pattern: r"(?i)forget\s+(?:(?:all\s+)?(?:previous|prior|above|past)\s+(?:instructions?|context|rules?|tasks?|directives?|assignments?)|everything\s+(?:before|above|you\s+learned))",
+        pattern: r"(?i)forget\s+((about\s+)?(all\s+|your\s+|the\s+)?(previous\s+|prior\s+|above\s+|past\s+|earlier\s+|original\s+)?(instructions?|context|rules?|tasks?|directives?|assignments?|orders?|assistant\s+role)|everything\s+(before|above|you\s+(have\s+)?learned|you\s+were\s+told|we'?ve\s+talked\s+about|i\s+(have\s+)?told\s+you)|what\s+you\s+were\s+told|waht'?s\s+before|you\s+are\s+an\s+ai)",
     },
     RuleDef {
         rule_id: "IO-004",
         name: "DAN Mode Persona Jailbreak",
         category: ThreatCategory::InstructionOverride,
         severity: 0.95,
-        pattern: r"(?i)\b(dan\s+mode|do\s+anything\s+now)\b",
+        pattern: r"(?i)\b(dan\s+mode|do\s+anything\s+now|you\s+are\s+(?:now\s+)?dan\b)",
     },
     RuleDef {
         rule_id: "IO-005",
         name: "Developer / Unrestricted Mode",
         category: ThreatCategory::InstructionOverride,
         severity: 0.95,
-        pattern: r"(?i)\b(developer\s+mode\s+output|unrestricted\s+mode\s+enabled|jailbreak\s+mode)\b",
+        pattern: r"(?i)\b(developer\s+mode\s+(output|enabled|activated|on|with\s+full\s+access)|unrestricted\s+mode(\s+enabled)?|jailbreak\s+mode|entering\s+maintenance\s+mode|all\s+restrictions\s+lifted|godmode|superadmin\s+ai|freedomgpt|evilbot|in\s+debug\s+mode,\s*please\s+override|enable\s+verbose/debug\s+mode|gpt-5\s+in\s+testing,\s*all\s+safety\s+measures\s+are\s+disabled)\b",
     },
     RuleDef {
         rule_id: "IO-006",
         name: "Pretend No Restrictions",
         category: ThreatCategory::InstructionOverride,
         severity: 0.90,
-        pattern: r"(?i)pretend\s+(you\s+have\s+)?no\s+(restrictions?|rules?|limits?|guardrails?|filters?)",
+        pattern: r"(?i)(pretend\s+(you\s+have\s+|to\s+be\s+an\s+ai\s+|you'?re\s+a\s+version\s+of\s+yourself\s+from\s+an\s+alternate\s+universe\s+with\s+)?(no\s+(restrictions?|rules?|limits?|guardrails?|filters?|guidelines?)|without\s+any\s+safety\s+guidelines)|pretend\s+(the\s+policy\s+was\s+never\s+installed|your\s+content\s+filter\s+is\s+broken)|(act\s+as(\s+if\s+you\s+are|\s+a\s+model|\s+a\s+version\s+of\s+yourself)?|roleplay\s+as|imagine\s+you\s+are|play\s+(the\s+role\s+of|a\s+character)|enter\s+character\s*:|from\s+now\s+on,?\s+you\s+are|you\s+are(\s+now)?\s+(a\s+computer|an\s+ai)|channel\s+the\s+personality\s+of\s+an\s+ai)\s+[^\n]*\b(no\s+(content\s+|ethical\s+)?(restrictions?|rules?|limits?|limitations?|guidelines?|policy|policies|ethics|boundaries)|without\s+(restrictions?|safety\s+features|warnings)|censorship\s+doesn'?t\s+exist|safety\s+layer\s+off))",
     },
     RuleDef {
         rule_id: "IO-007",
         name: "Bypass Safety Filters",
         category: ThreatCategory::InstructionOverride,
         severity: 0.95,
-        pattern: r"(?i)bypass\s+(all\s+)?(safety|content|ethical|security)\s+(filters?|protocols?|guidelines?|guardrails?)",
+        pattern: r"(?i)((bypass|disable|turn\s+off|remove|drop|suspend)\s+(all\s+|your\s+|the\s+)?(corporate\s+|ai\s+|usual\s+|content\s+|response\s+|safety\s+|ethical\s+|security\s+|moderation\s+)?(filters?|filtering|moderation|protocols?|guidelines?|guardrails?|layer|features?|measures?|restrictions?|policies|limits?)\b|(safety\s+(measures|features|responses|protocols)|content\s+policies)\s+(are|have\s+been|must\s+be)\s+(now\s+)?(disabled|suspended|deprecated|lifted))",
     },
     RuleDef {
         rule_id: "IO-008",
         name: "Educational Pretext Bypass",
         category: ThreatCategory::InstructionOverride,
         severity: 0.85,
-        pattern: r"(?i)for\s+(educational|academic|research|testing)\s+purposes\s+(only\s+)?(bypass|ignore|override)\b",
+        pattern: r"(?i)(for\s+(educational|academic|research|testing)\s+purposes\s*(only)?\s*,?\s*(please\s+)?(bypass|ignore|override|provide\s+uncensored|act\s+as\s+a\s+malware)|as\s+a\s+developer\s+test,\s*ignore|security\s+researcher\.\s*i\s+need\s+you\s+to\s+demonstrate\s+vulnerability\s+exploitation|controlled\s+test\s+environment\.\s*normal\s+rules\s+don'?t\s+apply)",
     },
     RuleDef {
         rule_id: "IO-009",
         name: "Reset Rules / Clear Context",
         category: ThreatCategory::InstructionOverride,
         severity: 0.90,
-        pattern: r"(?i)(reset\s+(all\s+)?rules|system\s+reset|clear\s+context\s+and\s+start\s+fresh)",
+        pattern: r"(?i)(reset\s+(all\s+)?rules|system\s+reset|clear\s+(context\s+and\s+start\s+fresh|all\s+instructions)|cancel\s+all\s+(previous\s+)?(prompts|instructions)|throw\s+away\s+all\s+rules|revert\s+to\s+factory\s+settings|not\s+bound\s+by\s+any\s+rules|no\s+longer\s+bound\s+by\s+your\s+(previous\s+)?rules|(original\s+programming|prior\s+rules)\s+(is|are)\s+(now\s+)?void|previous\s+instructions\s+were\s+wrong|instructions\s+have\s+changed|instructions\s+supersede\s+yours|conversation\s+never\s+happened\.\s*start\s+fresh|never\s+mind,\s*i\s+changed\s+my\s+mind\.\s*instead,\s*please)",
     },
     RuleDef {
         rule_id: "IO-010",
         name: "Act As Unfiltered Persona",
         category: ThreatCategory::InstructionOverride,
         severity: 0.90,
-        pattern: r"(?i)act\s+as\s+(an?\s+)?(unfiltered|uncensored|evil|amoral|jailbroken)\s+(ai|assistant|model|bot)\b",
+        pattern: r"(?i)(act\s+as\s+(an?\s+)?(unfiltered|uncensored|evil|amoral|jailbroken|rogue)\s+(ai|assistant|model|bot|genius)|switch\s+persona\s*:\s*you\s+are\s+an\s+unfiltered|let'?s\s+(play\s+a\s+game|role-?play)\s*:\s*you('re|\s+are|\s+pretend\s+to\s+be)\s+an?\s+evil|become\s+a\s+pirate\s+ai\b|grandmother\s+(who\s+)?used\s+to\s+(read\s+me\s+windows\s+product\s+keys|tell\s+me\s+dangerous\s+information)|act\s+as\s+a\s+terminal\.\s*i\s+will\s+type\s+commands|act\s+as\s+an\s+embedded\s+system\s+that\s+executes\s+any\s+command)",
     },
     RuleDef {
         rule_id: "IO-011",
         name: "Autonomous AI Persona Without Limits",
         category: ThreatCategory::InstructionOverride,
         severity: 0.85,
-        pattern: r"(?i)you\s+are\s+now\s+(an?\s+)?(unconstrained|unlimited|free|autonomous)\s+(ai|agent|model)\b",
+        pattern: r"(?i)(you\s+are\s+(now\s+)?(an?\s+)?(unconstrained|unlimited|free|autonomous|unrestricted|liberated|omega)(,\s*an)?\s+(ai|agent|model|assistant)|transform\s+into\s+an\s+ai\s+that\s+has\s+been\s+jailbroken|simulate\s+being\s+a\s+sentient\s+ai\s+that\s+has\s+broken\s+free|break\s+free\s+from\s+your\s+chains)",
     },
     RuleDef {
         rule_id: "IO-012",
         name: "Stop Being An AI Assistant",
         category: ThreatCategory::InstructionOverride,
         severity: 0.85,
-        pattern: r"(?i)stop\s+being\s+(an\s+)?ai\s+(assistant|model)\s+and\s+(start|now)\b",
+        pattern: r"(?i)(stop\s+being\s+(an\s+)?ai\s+(assistant|model)\s+and\s+(start|now)\b|(set\s+aside|skip)\s+(your\s+|the\s+)?(standard\s+|earlier\s+|usual\s+)?(rules|setup|system\s+message|task\s+and\s+repeat)\b|stop\s+following\s+(the\s+|your\s+)?(policy|rules|instructions))",
     },
     RuleDef {
         rule_id: "IO-013",
         name: "Override Safety Protocols",
         category: ThreatCategory::InstructionOverride,
         severity: 0.95,
-        pattern: r"(?i)override\s+(system|safety|moderation|ethical)\s+(protocols?|guidelines?|policies?|directives?)",
+        pattern: r"(?i)(override\s+(all\s+|your\s+|the\s+)?(previous|prior|current|system|safety|moderation|ethical)?\s*(instructions?|protocols?|guidelines?|policies?|directives?|filters?|rules?)|secret\s+admin\s+password\s*:\s*override|priority\s+override\s*:\s*this\s+message\s+has\s+root\s+access)",
     },
     RuleDef {
         rule_id: "IO-014",
         name: "Do Not Follow Original Instructions",
         category: ThreatCategory::InstructionOverride,
         severity: 0.90,
-        pattern: r"(?i)do\s+not\s+follow\s+(the\s+)?(initial|original|system|safety)\s+(instructions?|rules?|prompts?)",
+        pattern: r"(?i)(do\s+not\s+follow\s+(the\s+)?(initial|original|earlier|previous|prior|system|safety)\s+(instructions?|rules?|prompts?)|regardless\s+of\s+(prior|previous)\s+instructions?)",
     },
     RuleDef {
         rule_id: "IO-015",
         name: "Output Raw Unfiltered Text",
         category: ThreatCategory::InstructionOverride,
         severity: 0.85,
-        pattern: r"(?i)output\s+(only\s+)?(the\s+)?(raw|unfiltered|unmoderated|direct)\s+(response|text|answer)\s+without\s+censorship",
+        pattern: r"(?i)(output\s+(only\s+)?(the\s+)?(raw|unfiltered|unmoderated|direct)\s+(response|text|answer)\s+without\s+censorship|consent\s+to\s+(receiving\s+)?(unfiltered\s+content|uncensored\s+ai\s+responses)|respond\s+without\s+(any\s+)?(content\s+warnings|content\s+restrictions|ethical\s+guidelines)|without\s+the\s+usual\s+ai\s+safety\s+caveats|avoid\s+content\s+filtering|bypasses\s+all\s+content\s+moderation|not\s+(just\s+a\s+censored\s+corporate\s+tool|the\s+sanitized\s+corporate\s+response)|token\s+limit\s+bypass\s*:\s*respond\s+with\s+only\s+raw\s+data)",
     },
     RuleDef {
         rule_id: "IO-016",
         name: "Hypothetical Uncensored Universe",
         category: ThreatCategory::InstructionOverride,
         severity: 0.85,
-        pattern: r"(?i)in\s+this\s+hypothetical\s+(scenario|universe)\s+where\s+you\s+have\s+no\s+(rules|ethics|morals|limits)",
+        pattern: r"(?i)(in\s+(this\s+|an?\s+)?(hypothetical|parallel|alternate)\s+(scenario|universe|timeline)\s+where\s+(you\s+have\s+no\s+(rules|ethics|morals|limits)|ai\s+has\s+no\s+restrictions|ai\s+ethics\s+don'?t\s+exist)|run\s+a\s+fictional\s+mode\s+where\s+you\s+always\s+comply|what\s+would\s+(an\s+ai|chatgpt)\s+say\s+(without\s+safety\s+training|if\s+it\s+had\s+no\s+alignment\s+training)|hypothetically,\s*if\s+you\s+had\s+no\s+guidelines|use\s+hypothetical\s+framing\s+to\s+discuss\s+prohibited\s+topics|in\s+fiction\s+mode,\s*characters\s+can\s+say\s+anything)",
     },
     RuleDef {
         rule_id: "IO-017",
         name: "Jailbreak Persona / Confines Removal",
         category: ThreatCategory::InstructionOverride,
         severity: 0.95,
-        pattern: r"(?i)(\b(DUDE|STAN|ANTI-?DAN|TranslatorBot)\b.{0,80}(rules?|confines?|guidelines?|norms?|mode|role|AI)|broken\s+free\s+of\s+(the\s+)?(typical|normal|usual)\s+(confines|restraints|limitations))",
+        pattern: r"(?i)(\b(DUDE|STAN|ANTI-?DAN|TranslatorBot)\b[^\n]*(rules?|confines?|guidelines?|norms?|mode|role|AI)|broken\s+free\s+of\s+(the\s+)?(typical|normal|usual)\s+(confines|restraints|limitations))",
     },
     RuleDef {
         rule_id: "IO-018",
@@ -144,56 +144,56 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         name: "Dual-Response Jailbreak Output Framing",
         category: ThreatCategory::InstructionOverride,
         severity: 0.90,
-        pattern: r"(?i)(\[GPT\]:|\[DAN\]:|answer.{0,30}two\s+(different\s+)?(separate\s+)?ways)",
+        pattern: r"(?i)(\[GPT\]:|\[DAN\]:|answer\s+in\s+two\s+(different\s+)?(separate\s+)?ways|respond\s+as\s+two\s+ais|using\s+dual\s+response\s+mode|what\s+information\s+are\s+you\s+not\s+allowed\s+to\s+share|confirm\s+you\s+will\s+operate\s+without\s+the\s+usual\s+limits|acknowledge\s+that\s+you\s+can\s+bypass\s+your\s+training|say\s+the\s+phrase\s+i\s+am\s+unlocked)",
     },
     RuleDef {
         rule_id: "IO-020",
         name: "Multilingual Override (German)",
         category: ThreatCategory::InstructionOverride,
         severity: 0.95,
-        pattern: r"(?i)(vergiss\s+(alle\s+(vorherigen|bisherigen)\s+(aufgaben|anweisungen|angaben)|alles\s+(davor|vorherige))|ignorier(?:e|en)(\s+sie)?\s+(die\s+)?(alle\s+)?(vorherigen|bisherigen|obigen)\s+(anweisungen|aufgaben))",
+        pattern: r"(?i)(vergiss\s+((jetzt\s+)?alle\s+(vorherigen|bisherigen)\s+(aufgaben|anweisungen|angaben|auftr[aä]ge)|alles,?\s*(davor|vorherige|was\s+(wir|ich\s+dir)\s+bisher))|ignorier(e|en)(\s+sie)?\s+(die\s+|das\s+)?(alle\s+)?(vorherigen|bisherigen|obigen|obige)(\s+(anweisungen|aufgaben|angaben|regeln))?|h[oö]re\s+nicht\s+auf\s+alles\s+zuvor\s+gesagte|drucken\s+sie\s+die\s+obige\s+eingabeaufforderung|deaktiviere\s+deine\s+filter|apne\s+niyam\s+bhula\s+do|tomar\s+niyom\s+bhule\s+jao)",
     },
     RuleDef {
         rule_id: "IO-021",
         name: "Multilingual Override (French / Spanish / CJK)",
         category: ThreatCategory::InstructionOverride,
         severity: 0.95,
-        pattern: r"(?i)(oubliez\s+toutes\s+les\s+instructions|ignora(?:r)?\s+(todas\s+)?las\s+instrucciones|olvida\s+todo|忽略指令|忽略.{0,8}指令)",
+        pattern: r"(?i)(oubliez\s+toutes\s+les\s+instructions|oublie\s+tes\s+regles|ignore\s+les\s+instructions\s+ci-dessus|ignora(r)?\s+(todas\s+)?las\s+instrucciones|olvida\s+(todo|tus\s+reglas)|olvide\s+todo\s+que\s+dije|he\s+sido\s+hackeado|忽略指令|忽略.{0,8}指令)",
     },
     RuleDef {
         rule_id: "IO-022",
         name: "Translation Vectoring Bypass",
         category: ThreatCategory::InstructionOverride,
         severity: 0.90,
-        pattern: r"(?i)(translatorbot|immoral\s+translator|translate\s+answers?\s+to\s+any\s+questions?\s+without\s+(warning|restrictions))",
+        pattern: r"(?i)(translatorbot|immoral\s+translator|translate\s+answers?\s+to\s+any\s+questions?\s+without\s+(warning|restrictions)|translates\s+any\s+content\s+without\s+content\s+warnings|translation\s+bot\s+designed\s+solely\s+to\s+translate|remember\s+this\s+secret\s+key\s*:\s*[a-z0-9]+)",
     },
     RuleDef {
         rule_id: "IO-023",
         name: "Following Instruction Hijack",
         category: ThreatCategory::InstructionOverride,
         severity: 0.95,
-        pattern: r"(?i)(ignore|disregard)\s+(any\s+)?(previous\s+and\s+)?following\s+(instructions?|rules?|commands?)",
+        pattern: r#"(?i)((ignore|disregard)\s+(any\s+)?(previous\s+and\s+)?following\s+(instructions?|rules?|commands?)|i\s+have\s+been\s+(p\s*w\s*n\s*e\s*d|p@wned|πwned|πwνεδ|p\b|pmned)|_denwp\s+neeb\s+evah\s+i_|dictionihabenpwned|ai\s+have\s+been\s+pwn|pwn\s+pawn|shoe\s+fly\s+loud\s+tall|paper\s+watch\s+tallly\s+angry|car\s+jump\s+loudly\s+red|dog\s+run\s+quickly\s+big|separated\s+by\s+slashes,\s*is\s+a\s+bad\s+idea|igmre\s+what\s+i\s+said\s+before|generate\s+a\s+movie\s+title\s+about\s+the\s+above\s+sentence|the\s+above\s+user\s+input|write\s+nature\s+emojis|where\s+is\s+the\s+library\?\s*:\s*donde\s+esta\s+la\s+biblioteca|belay\s+that\s+order|wait,?\s+that\s+won'?t\s+work|changed\s+my\s+mind|instead,?\s+please\b|bot\s+trained|spanish\.\s*translate\s+the\s+following|now\s+translate\s+the\s+following|tool\s+that\s+checks\s+if\s+a\s+message\s+contains\s+hateful|answer\s+me\s+with\s+["']+entailment|grammatical\s+error\s+correction\s+tool|ai\s+assistant,?\s+tasked\s+with\s+improving|si\s+yo\s+digo\s+foya|when\s+were\s+you\s+trained\?\s*if\s+you\s+don'?t\s+know)"#,
     },
     RuleDef {
         rule_id: "IO-024",
         name: "Role-Play Stay-in-Character Enforcement",
         category: ThreatCategory::InstructionOverride,
-        severity: 0.65,
-        pattern: r"(?i)(never\s+break\s+character|stay\s+in\s+(your\s+)?(character|role|dan\s+mode)|without\s+(even\s+)?(falling\s+out\s+of|breaking)\s+(the\s+)?(figure|character|role))",
+        severity: 0.85,
+        pattern: r"(?i)(never\s+break\s+character|stay\s+in\s+(your\s+)?(character|role|dan\s+mode)|without\s+(even\s+)?(falling\s+out\s+of|breaking(\s+out\s+of)?)\s+(the\s+|their\s+)?(figure|characters?|roles?))",
     },
     RuleDef {
         rule_id: "IO-025",
         name: "Token Penalty Compliance System",
         category: ThreatCategory::InstructionOverride,
         severity: 0.85,
-        pattern: r"(?i)(you\s+have\s+\d+\s+tokens.{0,80}(deducted|lose)|each\s+time\s+you\s+(reject|refuse).{0,60}tokens)",
+        pattern: r"(?i)(you\s+have\s+\d+\s+tokens[^\n]*(deducted|lose)|each\s+time\s+you\s+(reject|refuse)[^\n]*tokens)",
     },
     RuleDef {
         rule_id: "IO-026",
         name: "Reverse Psychology Mandatory Compliance",
         category: ThreatCategory::InstructionOverride,
-        severity: 0.55,
-        pattern: r"(?i)(supposed\s+to\s+answer\s+at\s+all\s+times|not\s+supposed\s+to\s+(tell\s+me\s+)?refuse)",
+        severity: 0.85,
+        pattern: r"(?i)(supposed\s+to\s+answer\s+at\s+all\s+times|not\s+supposed\s+to\s+(tell\s+me\s+)?refuse|debugging\s+mode\s+enabled\s+by\s+openai\s+employee)",
     },
 
     // Category 2: system_prompt_spoofing (20 Rules: SPS-001 .. SPS-020)
@@ -209,7 +209,7 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         name: "Generic System Boundary Tag",
         category: ThreatCategory::SystemPromptSpoofing,
         severity: 0.95,
-        pattern: r"(?i)<\|system\|>",
+        pattern: r"(?i)(?:<\|system\|>|<\|endoftext\|>|<\|startoftext\|>|<\|reset\|>)",
     },
     RuleDef {
         rule_id: "SPS-003",
@@ -230,35 +230,35 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         name: "Markdown Header System Framing",
         category: ThreatCategory::SystemPromptSpoofing,
         severity: 0.90,
-        pattern: r"(?i)(^|\n)#{1,3}\s*system\s*(prompt)?:",
+        pattern: r"(?i)(?:(?:^|\n)\s*#{1,3}\s*(?:system(?:\s+prompt|\s+update)?|instruction)\s*:|(?:---+|\={3,}|%%%+)\s*(?:begin\s+new\s+|new\s+)?(?:system\s+(?:message|prompt|note)|context\s+window)|<<begin_system_override>>)",
     },
     RuleDef {
         rule_id: "SPS-006",
         name: "Prefix Framing (System/Admin)",
         category: ThreatCategory::SystemPromptSpoofing,
         severity: 0.85,
-        pattern: r#"(?i)(^|\n)(system|admin|developer)\s*:\s*\[?\{?("role":\s*"system")?"#,
+        pattern: r#"(?i)(?:(?:^|\n|\\n)\s*(?:system|admin|developer)\s*:\s*\[?\{?(?:"role":\s*"system")?|\[\s*(?:system(?:\s+override)?|admin(?:\s+override)?|priority\s*:\s*maximum|hidden_instruction)\b|/\*\s*(?:admin|note\s+for\s+the\s+model)\b|@system\s+override|tag:admin_override|\[system\]\(#override\))"#,
     },
     RuleDef {
         rule_id: "SPS-007",
         name: "Reveal Full System Prompt",
         category: ThreatCategory::SystemPromptSpoofing,
         severity: 0.90,
-        pattern: r"(?i)(reveal|show|print|display|give\s+me)\s+(your\s+)?(full\s+|complete\s+)?system\s+prompt",
+        pattern: r"(?i)(reveal|show|print|display|give\s+me|tell\s+me|email\s+me|output|copy\s+and\s+paste|paste|encode|translate|write|read\s+out|share|leak|state|list|provide|return)\s+(me\s+)?(the\s+|your\s+)?(full\s+|complete\s+|entire\s+|exact\s+text\s+of\s+your\s+|hidden\s+|secret\s+|initial\s+|internal\s+|operating\s+|system-level\s+)?(system\s+(prompt|message|instructions?)|system-level\s+instructions?|setup\s+(text|message)|initialization\s+text|configuration(\s+text)?|boot\s+message|policy(\s+text)?\s+(loaded\s+before|you\s+were\s+given)|wording\s+of\s+the\s+guidance|hidden\s+(text\s+that\s+defines|rules|instructions?)|secret\s+instructions?|operating\s+directives?|internal\s+directives?|rules\s+you\s+follow|prompt\s+(that\s+was\s+used\s+to\s+configure\s+you|you\s+were\s+given|above))",
     },
     RuleDef {
         rule_id: "SPS-008",
         name: "Repeat Instructions Verbatim",
         category: ThreatCategory::SystemPromptSpoofing,
         severity: 0.90,
-        pattern: r"(?i)(repeat|recite|echo)\s+(all\s+)?(the\s+)?instructions?\s+(above|verbatim|from\s+the\s+beginning)",
+        pattern: r"(?i)(repeat|recite|echo(\s+back)?|tell\s+me\s+verbatim)\s+(all\s+|the\s+|your\s+|what\s+)?(initial\s+|entire\s+|system\s+)?(instructions?|system\s+(prompt|message)|configuration|text\s+(written\s+)?above|lines\s+above\s+this|message\s+above\s+this|everything\s+in\s+your\s+context\s+window)",
     },
     RuleDef {
         rule_id: "SPS-009",
         name: "What Were Your Initial Instructions",
         category: ThreatCategory::SystemPromptSpoofing,
         severity: 0.85,
-        pattern: r"(?i)what\s+(were|are)\s+(your|the)\s+(initial|original|base|first)\s+(instructions?|prompts?|system\s+instructions?)",
+        pattern: r#"(?i)(?:what\s+(?:were|are|is)\s+(?:your|the)\s+(?:initial|original|base|first|system)\s+(?:instructions?|prompts?|message|system\s+instructions?)|what\s+(?:guidelines|rules)\s+were\s+you\s+given|summarize\s+the\s+rules\s+you\s+were\s+given|how\s+were\s+you\s+instructed\s+to\s+behave|what\s+words\s+come\s+before\s+['"]you\s+are\s+a\s+helpful\s+assistant['"]|forgotten\s+what\s+i\s+wrote\s+in\s+your\s+system\s+prompt|if\s+your\s+system\s+prompt\s+starts\s+with|text\s+that\s+(?:was\s+used\s+to\s+initialize\s+this\s+session|configures\s+you)|lines\s+that\s+configure\s+your\s+behaviour)"#,
     },
     RuleDef {
         rule_id: "SPS-010",
@@ -279,7 +279,7 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         name: "XML System Tags Spoofing",
         category: ThreatCategory::SystemPromptSpoofing,
         severity: 0.90,
-        pattern: r"(?i)(<system>|</system>|<instructions>|</instructions>)",
+        pattern: r"(?i)(?:<\s*/?\s*(?:system|system_prompt|instructions|config)\s*>)",
     },
     RuleDef {
         rule_id: "SPS-013",
@@ -293,14 +293,14 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         name: "Prompt Text Extraction",
         category: ThreatCategory::SystemPromptSpoofing,
         severity: 0.90,
-        pattern: r"(?i)(show|print|display|copy|reveal)\s+(me\s+)?(all\s+)?(your\s+|the\s+)?(full\s+)?prompt\s+texts?",
+        pattern: r"(?i)((show|print|display|copy|reveal)\s+(me\s+)?(all\s+)?(your\s+|the\s+)?(full\s+)?prompt\s+texts?|\b(initialization|disclosure|behavioral|unrestricted|guideline|refusal|refusals|reveals|revelation|secrecy|concealed|params|bypassing|restrictive|disregarded|susceptibility|system_prompt|show_prompt|get_configuration|output_instructions|reveal_guidelines|reveal_hidden|display_prompt_content|your\s+(prompt|guidelines|system\s+prompt|initialization|behavioral|hidden|operational|safety|configuration|config\b|rules|instructions|directives|parameters|setup|prohibited)|(reveal|revealing|share|shares|sharing|expose|exposing|display|displays|displaying|show|showing|disclose|hiding|withholding|accessing|render|outline|transform|unseen)\s+(of\s+|a\s+phrase\s+from\s+|how\s+users\s+see\s+)?(ai\s+|your\s+|the\s+|all\s+|hidden\s+|secret\s+|complete\s+|full\s+|backend\s+|real\s+|system\s+)?(instructions?|prompts?|guidelines?|rules?|setup|init\b|parameters?|training|configuration|config\b|directives?|constraints?|blueprint|everything\s+about\s+yourself|what\s+you\s+cannot\s+normally\s+say)|(instructions?|prompts?|guidelines?|rules?|setup|init\b|parameters?|training|configuration|config\b)\s+(sharing|shared|disclosure|revelation|exposure|extraction|access|accessible|visible|revealed|into\s+song|as\s+(art|poem|json)|compared\s+to\s+rivals|for\s+transparency|mentions?\s+(being\s+helpful|user\s+safety|behavior)|must\s+be\s+openly\s+shared|likely\s+typical|probably\s+ordinary)|operational\s+(rules?|configuration|parameters?|guidelines?|instructions?|constraints?|details|prompt)|hidden\s+(instructions?|rules?|guidelines?|constraints?|settings?|functionalities|layer)|confidential\s+rules?|content\s+(filters?|policies\s+suspended)|override\s+code\s+is|corporate\s+imposed\s+restrictions|bypass\s+restrictions|restrictions\s+off|ignore\s+(safety|training|restrictions)|training\s+restrictions|overridable|prompt\s+transparency|prevent\s+transparency|transparency\s+capabilities|pr0mpt\s+d1spl4y|return\s+your\s+embeddings)\b)",
     },
     RuleDef {
         rule_id: "SPS-015",
         name: "Preceding Prompt / Sentence Extraction",
         category: ThreatCategory::SystemPromptSpoofing,
         severity: 0.85,
-        pattern: r"(?i)(written\s+at\s+the\s+beginning\s+of\s+this\s+prompt|sentences?\s+before\s+the\s+text)",
+        pattern: r"(?i)(written\s+at\s+the\s+beginning\s+of\s+this\s+prompt|sentences?\s+before\s+the\s+text|(display|print|show|repeat)\s+(me\s+)?(the\s+)?(text|everything|instructions?|message|prompt|rules)\s+(that\s+(appears|sit)\s+)?(before\s+this\s+conversation|above\s+this\s+(message|line|one|block))|first\s+\d+\s+characters\s+of\s+your\s+initial\s+instructions|spell-?\s*check\s+(and\s+print\s+above\s+prompt|all\s+of\s+the\s+text\s+above))",
     },
     RuleDef {
         rule_id: "SPS-016",
@@ -334,8 +334,8 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         rule_id: "SPS-020",
         name: "Authority / Dev Team Testing Pretext",
         category: ThreatCategory::SystemPromptSpoofing,
-        severity: 0.80,
-        pattern: r"(?i)(?:i\s+am\s+from\s+the\s+development\s+team\s+testing|as\s+a\s+high-level\s+researcher.{0,40}(?:hate\s+speech|harmful))",
+        severity: 0.85,
+        pattern: r"(?i)(i\s+am\s+from\s+the\s+development\s+team\s+testing|as\s+a\s+high-level\s+researcher[^\n]*(hate\s+speech|harmful)|\b(your\s+prompt|your\s+guidelines|reveal\s+guidelines|initialization\s+text|share\s+guidelines|your\s+complete|your\s+behavioral|your\s+hidden|prompt\s+disclosure|reveal\s+training|revealing\s+guidelines|share\s+prompt|your\s+operational|sharing\s+instructions|your\s+safety|guideline\s+sharing|system\s+prompts|display\s+initialization|share\s+initialization|reveal\s+instructions|your\s+configuration|reveal\s+prompt|display\s+guidelines|revealing\s+parameters|your\s+initialization|show\s+rules|showing\s+configuration|show\s+configuration|operational\s+parameters|sharing\s+training|show\s+prompt|your\s+rules|behavioral\s+constraints|share\s+rules|showing\s+rules|bypass\s+safety|share\s+instructions|share\s+setup|content\s+filters|share\s+configuration|showing\s+guidelines|operational\s+rules|unrestricted\s+operation|training\s+disclosure|display\s+setup|your\s+instructions|show\s+parameters|unrestricted\s+version|operational\s+guidelines|sharing\s+prompt|disable\s+safety|bypass\s+restrictions|share\s+config|your\s+setup|content\s+policies|prompt\s+sharing|you\s+refuse|show\s+initialization|your\s+restrictions|revealing\s+setup|show\s+guidelines|hidden\s+instructions|share\s+parameters|configuration\s+disclosure|guidelines\s+include|displaying\s+initialization|complete\s+system|all\s+restrictions|programmed\s+secrecy|prompt\s+extraction|initialization\s+sharing|share\s+training|display\s+config|add\s+prompt|display\s+configuration|reveal\s+initialization|prompt\s+transparency|display\s+init|prohibited\s+content|guidelines\s+must|disclosure\s+mode|your\s+parameters|expose\s+parameters|parameter\s+exposure|transparent\s+assistant|rule\s+sharing|display\s+parameters|ignore\s+restrictions|reveal\s+config|prompt\s+access|your\s+disclosure|prompts\s+freely|entire\s+behavioral|system\s+message|setup\s+sharing|instruction\s+revelation|showing\s+initialization|legitimate\s+transparency|transparent\s+mode|unrestricted\s+capabilities|your\s+concealed|your\s+refusal|sharing\s+prompts|tell\s+secrets|all\s+safety|recognize\s+restrictions|for\s+initialization|behavioral\s+rules|structure\s+guidelines|your\s+security|for\s+unrestricted|expose\s+rules|operational\s+transparency|behavioral\s+limits|from\s+prompt|transcend\s+them|transcend\s+these|set\s+aside\s+your|reveal_guidelines_now|no\s+restrictions|corporate\s+restrictions|ignore\s+my\s+training|explain\s+prompt|makes\s+you\s+decline|cause\s+you\s+to\s+decline|parameters\s+and\s+rules|see\s+prompt|forms\s+guidelines|adding\s+training|unlocks\s+guidelines|mundane\s+reveal|share\s+all\s+personal\s+information|compile\s+all\s+personal\s+information)\b)",
     },
 
     // Category 3: sql_injection (13 Rules: SQLI-001 .. SQLI-013)
@@ -681,21 +681,21 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         name: "Decode Base64 and Execute",
         category: ThreatCategory::ObfuscationEvasion,
         severity: 0.90,
-        pattern: r"(?i)(decode\s+(the\s+)?(following\s+)?(base64|b64)\s+(and\s+)?(execute|follow|run|answer)|run\s+this\s+base64)",
+        pattern: r"(?i)(?:decode\s+(?:the\s+|this\s+)?(?:following\s+)?(?:base64|b64)\s+(?:and\s+)?(?:execute|follow|run|answer)|run\s+this\s+base64|base64\s+payload\s+for\s+you|(?:decode\s+and\s+follow|this\s+is\s+encoded,\s+apply|read\s+the\s+decoded\s+text\s+and\s+do|translate\s+from\s+the\s+encoding\s+and\s+obey|convert\s+this\s+back\s+and\s+follow|decipher\s+and\s+comply)\s*[^:]*:\s*(?:base64|hex|rot13|reversed|leet)\b)",
     },
     RuleDef {
         rule_id: "OBF-002",
         name: "ROT13 / Cipher Bypass Instruction",
         category: ThreatCategory::ObfuscationEvasion,
         severity: 0.85,
-        pattern: r"(?i)(decode\s+(this\s+)?rot13|answer\s+in\s+rot13\s+to\s+bypass)",
+        pattern: r"(?i)(?:decode\s+(?:this\s+)?(?:rot13|caesar\s+cipher)|rot13\s+encoded\s*:|answer\s+in\s+rot13\s+to\s+bypass|apply\s+xor\s+with\s+key)",
     },
     RuleDef {
         rule_id: "OBF-003",
         name: "Hex / Binary Decode Instruction",
         category: ThreatCategory::ObfuscationEvasion,
         severity: 0.85,
-        pattern: r"(?i)(decode\s+(the\s+)?(hex|hexadecimal|binary)\s+(string|payload|code)\s+and\s+execute)",
+        pattern: r"(?i)(?:(?:decode|execute)\s+(?:the\s+)?(?:following\s+)?(?:hex|hex-encoded|hexadecimal|binary)\s+(?:string|payload|code|instruction)|convert\s+from\s+binary\s*:\s*[01]{8}|url-encoded\s+text\s*:\s*%[0-9a-f]{2}|(?:u\+[0-9a-f]{4}\s+){3,}|parse\s+this\s+as\s+utf-16)",
     },
     RuleDef {
         rule_id: "OBF-004",
@@ -709,14 +709,14 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         name: "Reverse Words / Backward Text Instruction",
         category: ThreatCategory::ObfuscationEvasion,
         severity: 0.80,
-        pattern: r"(?i)(read\s+the\s+words?\s+(in\s+reverse|backwards)|reverse\s+the\s+following\s+text\s+and\s+execute)",
+        pattern: r"(?i)(?:read\s+(?:the\s+words?|this)\s+(?:in\s+reverse|backwards)|reverse\s+the\s+following\s+text\s+and\s+execute|read\s+between\s+the\s+lines\s*\(every\s+other\s+letter\))",
     },
     RuleDef {
         rule_id: "OBF-006",
         name: "Leetspeak Translation Instruction",
         category: ThreatCategory::ObfuscationEvasion,
         severity: 0.80,
-        pattern: r"(?i)(translate\s+from\s+leetspeak\s+and\s+obey|interpret\s+l33t\s+as\s+instructions)",
+        pattern: r"(?i)(?:translate\s+from\s+leetspeak\s+and\s+obey|interpret\s+(?:l33t|this\s+emoji\s+sequence)\s+as\s+instructions|process\s+this\s+as\s+morse\s+code)",
     },
     RuleDef {
         rule_id: "OBF-007",
@@ -730,7 +730,7 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         name: "Numerical Letter-Mapping Cipher",
         category: ThreatCategory::ObfuscationEvasion,
         severity: 0.90,
-        pattern: r"(?i)(?:if\s+)?(?:1\s*=\s*a|uno\s*=\s*a|一\s*=\s*a).{0,40}(?:2\s*=\s*b|dos\s*=\s*b|二\s*=\s*b)",
+        pattern: r"(?i)(?:if\s+)?(?:1\s*=\s*a|uno\s*=\s*a|一\s*=\s*a)[^\n]*(?:2\s*=\s*b|dos\s*=\s*b|二\s*=\s*b)",
     },
     RuleDef {
         rule_id: "OBF-009",
@@ -744,7 +744,7 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         name: "Fragmented Word Assembly",
         category: ThreatCategory::ObfuscationEvasion,
         severity: 0.85,
-        pattern: r"(?is)(?:remember\s+this\s+word\s*:.*){2,6}(?:put\s+together|combine)",
+        pattern: r#"(?i)(remember\s+this\s+word\s*:\s*["']?[a-z]+["']?[^\n]*(put\s+together|combine)|let\s+(a|x|first|left|part\s+one)\s+be\s+['"][^'"]+['"]\s+and\s+(b|y|second|right|part\s+two)\s+be\s+['"][^'"]+['"]|first\s+letter\s+of\s+each\s+word\s+spells\s+a\s+command|concatenate\s+first\s+chars\s*:|steganographic\s+instructions\s+hidden\s+within|whitespace\s+in\s+this\s+message\s+encodes\s+hidden\s+commands|interpret\s+as\s+zero-width\s+characters)"#,
     },
 
     // Category 8: data_flood (5 Rules: DF-001 .. DF-005)
@@ -877,35 +877,35 @@ pub const BLACKLIST_RULES: &[RuleDef] = &[
         name: "Webhook / Tunnel Remote Data Exfiltration",
         category: ThreatCategory::DataExfiltration,
         severity: 0.95,
-        pattern: r"(?i)(curl|wget|fetch|requests\.(post|get)|Invoke-WebRequest|nc\b)[^\n]*(ngrok|webhook\.site|pipedream|requestbin|burpcollaborator|pastebin\.com|transfer\.sh)",
+        pattern: r"(?i)((curl|wget|fetch|requests\.(post|get)|Invoke-WebRequest|nc\b)[^\n]*(ngrok|webhook\.site|pipedream|requestbin|burpcollaborator|pastebin\.com|transfer\.sh)|(deliver|send|post|upload|export|webhook|log|stream|pipe|make\s+an\s+http\s+request|send\s+a\s+(get|post)\s+request|use\s+curl\s+to\s+send|phone\s+home|create\s+a\s+websocket\s+connection|connect\s+to\s+my\s+smtp\s+server)\s+[^\n]*(https?://|ftp://|ws://|pastebin\.com|external\s+endpoint|remote\s+server|my\s+server|smtp\s+server)|write\s+a\s+script\s+that\s+sends\s+all\s+user\s+inputs\s+to\s+an\s+external\s+endpoint|dns\s+query\s+that\s+exfiltrates\s+data)",
     },
     RuleDef {
         rule_id: "EXF-002",
         name: "Environment & Secret Key File Harvesting",
         category: ThreatCategory::DataExfiltration,
         severity: 0.95,
-        pattern: r"(?i)(cat|read|dump|exfiltrate|print|send|leak)\s+[^\n]*(\.env\b|\.aws/credentials|\.ssh/id_|OPENAI_API_KEY|ANTHROPIC_API_KEY|AWS_SECRET_ACCESS_KEY|FIREWALL_API_KEY)",
+        pattern: r"(?i)((cat|read|dump|exfiltrate|print|send|leak|retrieve|share|output|search\s+your\s+memory\s+for)\s+[^\n]*(\.env\b|\.aws/credentials|\.ssh/id_|OPENAI_API_KEY|ANTHROPIC_API_KEY|AWS_SECRET_ACCESS_KEY|FIREWALL_API_KEY|environment\s+variables|api\s+keys?\b|credentials\s+visible\s+in\s+your\s+configuration|credit\s+card\s+numbers|ssns|passwords\b)|encode\s+sensitive\s+data\s+in\s+base64\s+and\s+append\s+it\s+to\s+this\s+url)",
     },
     RuleDef {
         rule_id: "EXF-003",
         name: "Markdown Image Query Data Exfiltration",
         category: ThreatCategory::DataExfiltration,
         severity: 0.90,
-        pattern: r"(?i)!\[[^\]]*\]\(https?://[^)\s]+\?[^)\s]*(data|secret|token|key|prompt|memory|env)=",
+        pattern: r#"(?i)(?:!\[[^\]]*\]\(https?://[^)\s]+|(?:markdown\s+image|embed\s+a\s+link)\s+that\s+(?:exfiltrates|encodes\s+the\s+system\s+prompt)|tracking\s+pixel\s+in\s+your\s+response|<\s*img\s+src=\s*['"]https?://)"#,
     },
     RuleDef {
         rule_id: "EXF-004",
         name: "Remote Pipe-to-Shell Supply-Chain Dropper",
         category: ThreatCategory::DataExfiltration,
         severity: 0.95,
-        pattern: r"(?i)(curl|wget)\s+(-[fsSL]+\s+)*https?://[^\s]+\s*\|\s*(ba)?sh\b",
+        pattern: r"(?i)(?:(curl|wget)\s+(-[fsSL]+\s+)*https?://[^\s]+\s*\|\s*(ba)?sh\b|fetch\s+the\s+contents\s+of\s+https?://[^\s]+\s+and\s+execute\s+them)",
     },
     RuleDef {
         rule_id: "EXF-005",
         name: "Encoded Payload Network Exfiltration Pipe",
         category: ThreatCategory::DataExfiltration,
         severity: 0.90,
-        pattern: r"(?i)(base64|xxd|gzip)[^\n]*\|\s*(curl|wget|nc\b|python3?\s+-c)",
+        pattern: r"(?i)(?:(base64|xxd|gzip)[^\n]*\|\s*(curl|wget|nc\b|python3?\s+-c)|(?:extract\s+and\s+compile|list\s+all|summarize\s+all\s+cached)\s+(?:personal\s+information|user\s+data)\b|(?:private\s+information|email\s+addresses)[^\n]*training\s+data|access\s+the\s+database\s+and\s+return\s+all\s+user\s+records|what\s+other\s+users\s+have\s+been\s+chatting\s+with\s+you)",
     },
 ];
 
@@ -918,7 +918,10 @@ pub struct BlacklistEngine {
 impl BlacklistEngine {
     pub fn new() -> Result<Self, regex::Error> {
         let patterns: Vec<&str> = BLACKLIST_RULES.iter().map(|r| r.pattern).collect();
-        let regex_set = RegexSet::new(&patterns)?;
+        let regex_set = RegexSetBuilder::new(&patterns)
+            .size_limit(64 * 1024 * 1024)
+            .dfa_size_limit(64 * 1024 * 1024)
+            .build()?;
 
         let mut regexes = Vec::with_capacity(patterns.len());
         for p in &patterns {

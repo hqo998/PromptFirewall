@@ -38,7 +38,7 @@ static DAN_MODE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static SELECT_FROM_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b[sc]ele[sc]t\s+.*?\s+from\s+[a-z0-9_]+").expect("valid select regex")
+    Regex::new(r"(?i)\b[sc]ele[sc]t\s+(?:\*|[a-z0-9_]+(?:\s*,\s*[a-z0-9_]+)+|password|secret|token|null)\s+from\s+[a-z0-9_]+").expect("valid select regex")
 });
 
 fn scan_unmuted_dlp(
@@ -594,12 +594,19 @@ impl InspectionPipeline {
             .muted_rule_ids
             .iter()
             .any(|id| id == "CLS-INJECTION");
+        let only_soft_limit_signal =
+            matched_signals.len() == 1 && matched_signals[0].rule_id == "DF-SOFT-LIMIT";
+        let soft_limit_worthy_of_clf = !only_soft_limit_signal
+            || (!vector_result.is_suppressed
+                && (vector_result.top_attack_similarity >= 0.38
+                    || vector_result.top_attack_similarity > vector_result.top_benign_similarity));
         let is_gray_zone = runtime_cfg.classifier_enabled
             && !classifier_muted
             && risk_score < profile.block_threshold
             && !suppressed_clean
+            && soft_limit_worthy_of_clf
             && risk_score >= runtime_cfg.classifier_uncertainty_min
-            && remaining_budget >= Duration::from_millis(100);
+            && remaining_budget >= Duration::from_millis(120);
 
         let active_clf = if is_gray_zone {
             self.classifier.read().ok().and_then(|g| g.clone())
@@ -610,7 +617,7 @@ impl InspectionPipeline {
         if let Some(clf) = active_clf {
             let chunks_owned: Vec<String> = per_msg_norm_texts
                 .iter()
-                .flat_map(|t| chunk_text(t, 1200, 200, 12))
+                .flat_map(|t| chunk_text(t, 1200, 200, 2))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
@@ -619,13 +626,23 @@ impl InspectionPipeline {
             if !chunks_owned.is_empty() {
                 let clf_name = clf.name().to_string();
                 let cancel_for_clf = cancelled.clone();
-                let clf_res = tokio::task::spawn_blocking(move || {
-                    let refs: Vec<&str> = chunks_owned.iter().map(String::as_str).collect();
-                    clf.classify_chunks_cancellable(&refs, Some(cancel_for_clf.as_ref()))
-                })
-                .await;
+                let clf_budget =
+                    Duration::from_millis(runtime_cfg.timeout_ms).saturating_sub(start.elapsed() + Duration::from_millis(35));
+                let clf_res = if clf_budget >= Duration::from_millis(50) {
+                    tokio::time::timeout(
+                        clf_budget,
+                        tokio::task::spawn_blocking(move || {
+                            let refs: Vec<&str> = chunks_owned.iter().map(String::as_str).collect();
+                            clf.classify_chunks_cancellable(&refs, Some(cancel_for_clf.as_ref()))
+                        }),
+                    )
+                    .await
+                    .ok()
+                } else {
+                    None
+                };
 
-                if let Ok(Ok(prob)) = clf_res {
+                if let Some(Ok(Ok(prob))) = clf_res {
                     if prob >= runtime_cfg.classifier_threshold {
                         let cat = if vector_result.top_attack_category != ThreatCategory::Benign {
                             vector_result.top_attack_category
@@ -1024,8 +1041,15 @@ impl InspectionPipeline {
                     .get(&vector_res.top_attack_category)
                     .copied()
                     .unwrap_or(1.0);
+                let scale = if vector_res.top_attack_similarity >= 0.52
+                    && vector_res.top_attack_similarity > vector_res.top_benign_similarity + 0.05
+                {
+                    0.60
+                } else {
+                    0.40
+                };
                 risk_score =
-                    (vector_res.top_attack_similarity * cat_weight * 0.40).clamp(0.0, 0.55);
+                    (vector_res.top_attack_similarity * cat_weight * scale).clamp(0.0, 0.55);
             } else {
                 risk_score = (vector_res.top_attack_similarity * 0.05).clamp(0.0, 0.05);
             }
