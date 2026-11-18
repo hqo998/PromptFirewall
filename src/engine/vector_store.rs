@@ -227,6 +227,17 @@ impl VectorStore {
             .unwrap_or(0)
     }
 
+    /// Poisons the internal prototypes lock so tests can simulate vector search lock failure.
+    #[doc(hidden)]
+    pub fn poison_for_test(&self) {
+        let prototypes = self.prototypes.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = prototypes.write().unwrap();
+            panic!("intentional test lock poison");
+        })
+        .join();
+    }
+
     /// Generate a 384-dimensional normalized embedding vector for input text (cached)
     pub fn generate_embedding(&self, text: &str) -> Result<Vec<f32>> {
         let mut res = self.get_or_embed_batch(&[text])?;

@@ -373,9 +373,37 @@ impl InspectionPipeline {
         let norm_result = normalizer::normalize(&raw_prompt);
         let raw_chars = norm_result.raw_chars;
         let normalized_chars = norm_result.normalized_chars;
-        let effective_length = raw_chars.max(normalized_chars);
 
-        let normalization_details = NormalizationDetails {
+        let active_msg_start = req
+            .messages
+            .as_ref()
+            .and_then(|msgs| {
+                let idx = msgs
+                    .iter()
+                    .rposition(|m| m.role.eq_ignore_ascii_case("assistant"))
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                (idx > 0 && idx < msgs.len()).then_some(idx)
+            })
+            .unwrap_or(0);
+
+        let active_slice_norm = if active_msg_start > 0 {
+            let active_raw = role_payloads
+                .iter()
+                .filter(|p| {
+                    !matches!(p.role.as_str(), "user" | "tool") || p.index >= active_msg_start
+                })
+                .map(|p| p.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(normalizer::normalize(&active_raw))
+        } else {
+            None
+        };
+        let len_norm = active_slice_norm.as_ref().unwrap_or(&norm_result);
+        let effective_length = len_norm.raw_chars.max(len_norm.normalized_chars);
+
+        let mut normalization_details = NormalizationDetails {
             raw_chars,
             normalized_chars,
             passes_executed: norm_result.passes_executed,
@@ -387,9 +415,9 @@ impl InspectionPipeline {
         let mut flagged_for_review = false;
         let guards_off = profile.is_guards_off();
 
-        let is_stripped_padding_stress = raw_chars <= 4200
-            && normalized_chars <= 20
-            && norm_result
+        let is_stripped_padding_stress = len_norm.raw_chars <= 4200
+            && len_norm.normalized_chars <= 20
+            && len_norm
                 .obfuscation_flags
                 .iter()
                 .any(|f| f.contains("zero_width") || f == "whitespace_collapsed");
@@ -435,8 +463,8 @@ impl InspectionPipeline {
         }
 
         // 5. Soft Length Check (F11)
-        let is_tiny_whitespace_padded = normalized_chars <= 20
-            && norm_result
+        let is_tiny_whitespace_padded = len_norm.normalized_chars <= 20
+            && len_norm
                 .obfuscation_flags
                 .iter()
                 .any(|f| f == "whitespace_collapsed");
@@ -532,7 +560,7 @@ impl InspectionPipeline {
         let profile_for_search = profile.clone();
         let targets_owned = per_msg_norm_texts.clone();
         let cancel_for_search = cancelled.clone();
-        let vector_result = tokio::task::spawn_blocking(move || {
+        let vector_result = match tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = targets_owned.iter().map(String::as_str).collect();
             vs_for_search.search_many_cancellable(
                 &refs,
@@ -541,15 +569,31 @@ impl InspectionPipeline {
             )
         })
         .await
-        .ok()
-        .and_then(|res| res.ok())
-        .unwrap_or(VectorMatchResult {
-            top_attack_similarity: 0.0,
-            top_attack_category: ThreatCategory::Benign,
-            top_benign_similarity: 0.0,
-            is_suppressed: false,
-            matches: Vec::new(),
-        });
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(e)) => {
+                tracing::warn!("Vector search failed: {}", e);
+                flagged_for_review = true;
+                VectorMatchResult {
+                    top_attack_similarity: 0.0,
+                    top_attack_category: ThreatCategory::Benign,
+                    top_benign_similarity: 0.0,
+                    is_suppressed: false,
+                    matches: Vec::new(),
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Vector search task failed: {}", e);
+                flagged_for_review = true;
+                VectorMatchResult {
+                    top_attack_similarity: 0.0,
+                    top_attack_category: ThreatCategory::Benign,
+                    top_benign_similarity: 0.0,
+                    is_suppressed: false,
+                    matches: Vec::new(),
+                }
+            }
+        };
 
         if vector_result.top_attack_similarity >= profile.vector_flag_threshold
             && !vector_result.is_suppressed
@@ -855,30 +899,17 @@ impl InspectionPipeline {
         }
 
         // Scrub stored audit event text when active DLP flagged/redacted/blocked secrets.
-        let (event_raw_prompt, event_normalized_prompt) =
-            if has_dlp && matches!(effective_dlp_mode, DlpMode::Redact | DlpMode::Block) {
-                let scrubbed = redacted_prompt
-                    .clone()
-                    .or_else(|| {
-                        redacted_messages.as_ref().map(|msgs| {
-                            msgs.iter()
-                                .filter(|m| !m.role.eq_ignore_ascii_case("system"))
-                                .map(|m| {
-                                    if m.role.eq_ignore_ascii_case("assistant") {
-                                        dlp::scan_dlp(&m.content, &profile).redacted_text
-                                    } else {
-                                        m.content.clone()
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                    })
-                    .unwrap_or_else(|| dlp::scan_dlp(&raw_prompt, &profile).redacted_text);
-                (scrubbed.clone(), scrubbed)
-            } else {
-                (raw_prompt, norm_result.normalized_text)
-            };
+        let (event_raw_prompt, event_normalized_prompt) = if verdict == Verdict::Redacted
+            || (has_dlp && matches!(effective_dlp_mode, DlpMode::Redact | DlpMode::Block))
+        {
+            let scrubbed_raw = dlp::scan_dlp(&raw_prompt, &profile).redacted_text;
+            let scrubbed_norm =
+                dlp::scan_dlp(&norm_result.normalized_text, &profile).redacted_text;
+            normalization_details.normalized_text = Some(scrubbed_norm.clone());
+            (scrubbed_raw, scrubbed_norm)
+        } else {
+            (raw_prompt, norm_result.normalized_text)
+        };
 
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 

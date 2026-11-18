@@ -87,13 +87,12 @@ fn extract_openai_text_content(val: &serde_json::Value) -> String {
 
 fn rewrite_openai_messages_redactions(
     payload: &mut serde_json::Value,
-    start_idx: usize,
     redacted_msgs: &[ChatMessage],
 ) {
     let Some(arr) = payload.get_mut("messages").and_then(|v| v.as_array_mut()) else {
         return;
     };
-    for (msg_val, scrubbed) in arr.iter_mut().skip(start_idx).zip(redacted_msgs.iter()) {
+    for (msg_val, scrubbed) in arr.iter_mut().zip(redacted_msgs.iter()) {
         let Some(obj) = msg_val.as_object_mut() else {
             continue;
         };
@@ -185,7 +184,7 @@ fn find_safe_redacted_cut(text: &str, hold_bytes: usize) -> usize {
 
 struct SseProxyState {
     upstream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
-    raw_line_buf: String,
+    raw_line_buf: Vec<u8>,
     pending_delta: String,
     history_tail: String,
     last_template: Option<serde_json::Value>,
@@ -480,6 +479,29 @@ pub async fn chat_completions_proxy_handler(
             .collect::<Vec<_>>()
     });
 
+    let is_stream = payload
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if is_stream
+        && payload
+            .get("n")
+            .and_then(|v| v.as_i64())
+            .is_some_and(|n| n > 1)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": "Streaming with n > 1 is not supported",
+                    "type": "invalid_request_error",
+                    "code": "unsupported_stream_n"
+                }
+            })),
+        )
+            .into_response();
+    }
+
     let all_messages: Option<Vec<ChatMessage>> = payload
         .get("messages")
         .and_then(|v| v.as_array())
@@ -509,27 +531,6 @@ pub async fn chat_completions_proxy_handler(
         (!combined.is_empty()).then_some(combined)
     });
 
-    // Slice to the active turn (messages after the last assistant response) so prior turns
-    // do not re-trigger length flood limits or clutter per-turn audit logs.
-    let (active_start_idx, messages) = match all_messages {
-        Some(msgs) => {
-            let after_last_assistant = msgs
-                .iter()
-                .rposition(|m| m.role.eq_ignore_ascii_case("assistant"))
-                .map(|idx| idx + 1)
-                .unwrap_or(0);
-            if after_last_assistant > 0 && after_last_assistant < msgs.len() {
-                (
-                    after_last_assistant,
-                    Some(msgs[after_last_assistant..].to_vec()),
-                )
-            } else {
-                (0, Some(msgs))
-            }
-        }
-        None => (0, None),
-    };
-
     let tool_calls = payload
         .get("tool_calls")
         .and_then(|v| serde_json::from_value::<Vec<ToolCallPayload>>(v.clone()).ok());
@@ -539,7 +540,7 @@ pub async fn chat_completions_proxy_handler(
             .get("prompt")
             .and_then(|v| v.as_str())
             .map(str::to_string),
-        messages,
+        messages: all_messages,
         profile: profile_header.clone(),
         metadata: payload.get("metadata").cloned(),
         tool_calls,
@@ -568,13 +569,8 @@ pub async fn chat_completions_proxy_handler(
     if inbound.verdict == Verdict::Redacted
         && let Some(ref scrubbed_msgs) = inbound.redacted_messages
     {
-        rewrite_openai_messages_redactions(&mut payload, active_start_idx, scrubbed_msgs);
+        rewrite_openai_messages_redactions(&mut payload, scrubbed_msgs);
     }
-
-    let is_stream = payload
-        .get("stream")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
 
     let upstream_url = build_upstream_endpoint(raw_base_url, "chat/completions");
     let mut req_builder = proxy_http_client()
@@ -694,7 +690,7 @@ pub async fn chat_completions_proxy_handler(
 
     let sse_state = SseProxyState {
         upstream: Box::pin(upstream_resp.bytes_stream()),
-        raw_line_buf: String::new(),
+        raw_line_buf: Vec::new(),
         pending_delta: String::new(),
         history_tail: String::new(),
         last_template: None,
@@ -717,16 +713,18 @@ pub async fn chat_completions_proxy_handler(
             }
             match st.upstream.next().await {
                 Some(Ok(chunk)) => {
-                    st.raw_line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                    while let Some(nl_pos) = st.raw_line_buf.find('\n') {
-                        let line: String = st.raw_line_buf.drain(..=nl_pos).collect();
-                        st.process_sse_line(line.trim_end_matches('\n'));
+                    st.raw_line_buf.extend_from_slice(&chunk);
+                    while let Some(nl_pos) = st.raw_line_buf.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = st.raw_line_buf.drain(..=nl_pos).collect();
+                        let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+                        st.process_sse_line(&line);
                     }
                 }
                 Some(Err(_)) | None => {
                     if !st.raw_line_buf.is_empty() {
                         let rem = std::mem::take(&mut st.raw_line_buf);
-                        st.process_sse_line(&rem);
+                        let line = String::from_utf8_lossy(&rem);
+                        st.process_sse_line(&line);
                     }
                     let _ = st.flush_pending();
                     st.done = true;

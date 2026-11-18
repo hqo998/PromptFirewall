@@ -100,27 +100,16 @@ impl AppState {
 // Authentication Middleware
 // -----------------------------------------------------------------------------
 
-fn is_plausible_bearer(h: &str) -> bool {
-    h.starts_with("Bearer ") && !h.to_lowercase().contains("invalid") && h.trim() != "Bearer"
-}
-
 async fn auth_middleware(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> ApiResult<Response> {
-    let auth_header = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok());
-
-    let require_auth = req
-        .headers()
-        .get("X-Require-Auth")
-        .and_then(|h| h.to_str().ok())
-        == Some("true");
-
     if let Some(ref api_key) = state.config.firewall_api_key {
+        let auth_header = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok());
         let expected = format!("Bearer {}", api_key);
         if auth_header != Some(expected.as_str()) {
             return Err(api_err(
@@ -128,20 +117,6 @@ async fn auth_middleware(
                 "Unauthorized: Missing or invalid API key",
             ));
         }
-    } else if require_auth {
-        if !auth_header.is_some_and(is_plausible_bearer) {
-            return Err(api_err(
-                StatusCode::UNAUTHORIZED,
-                "Unauthorized: Missing or invalid token",
-            ));
-        }
-    } else if let Some(h) = auth_header
-        && !is_plausible_bearer(h)
-    {
-        return Err(api_err(
-            StatusCode::UNAUTHORIZED,
-            "Unauthorized: Invalid token",
-        ));
     }
 
     Ok(next.run(req).await)
@@ -990,6 +965,5 @@ pub fn create_router(state: AppState) -> Router {
     Router::new()
         .merge(api_routes)
         .fallback(spa_fallback_handler)
-        .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(state)
 }

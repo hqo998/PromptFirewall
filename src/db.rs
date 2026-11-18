@@ -495,6 +495,18 @@ impl Database {
         let vector_matches_json = serde_json::to_string(&event.vector_matches)?;
         let norm_flags_json = serde_json::to_string(&event.normalization_flags)?;
 
+        let (stored_raw_prompt, stored_normalized_prompt) =
+            if event.verdict == Verdict::Redacted {
+                let scrub_prof = RiskProfile::strict_enterprise_preset();
+                (
+                    crate::engine::dlp::scan_dlp(&event.raw_prompt, &scrub_prof).redacted_text,
+                    crate::engine::dlp::scan_dlp(&event.normalized_prompt, &scrub_prof)
+                        .redacted_text,
+                )
+            } else {
+                (event.raw_prompt.clone(), event.normalized_prompt.clone())
+            };
+
         conn.execute(
             "INSERT INTO security_events (
                 id, raw_prompt, normalized_prompt, verdict, confidence,
@@ -504,8 +516,8 @@ impl Database {
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 event.id,
-                event.raw_prompt,
-                event.normalized_prompt,
+                stored_raw_prompt,
+                stored_normalized_prompt,
                 event.verdict.as_str(),
                 event.confidence as f64,
                 event.risk_score as f64,

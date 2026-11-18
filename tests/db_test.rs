@@ -505,3 +505,39 @@ fn test_profile_create_and_update_is_active_exclusivity() {
         .collect();
     assert_eq!(active_after, vec!["strict_enterprise"]);
 }
+
+#[test]
+fn test_insert_event_redacts_secrets_when_verdict_is_redacted() {
+    let db = create_temp_db();
+    let secret = "sk-proj-DbSecretLeakCheck0123456789abcdefgh";
+
+    let event = SecurityEvent {
+        id: "evt-redact-db-001".to_string(),
+        raw_prompt: format!("Here is my secret {}", secret),
+        normalized_prompt: format!("Here is my secret {}", secret),
+        verdict: Verdict::Redacted,
+        confidence: 0.99,
+        risk_score: 0.95,
+        primary_category: ThreatCategory::PiiSecrets,
+        matched_signals: vec![],
+        vector_matches: vec![],
+        normalization_flags: vec![],
+        flagged_for_review: true,
+        review_status: "unreviewed".to_string(),
+        review_notes: None,
+        profile_name: "strict_enterprise".to_string(),
+        latency_ms: 4.2,
+        created_at: "2026-11-18T12:00:00Z".to_string(),
+    };
+
+    db.insert_event(&event).expect("insert redacted event");
+    let fetched = db
+        .get_event("evt-redact-db-001")
+        .expect("get event")
+        .expect("event exists");
+
+    assert!(!fetched.raw_prompt.contains(secret));
+    assert!(!fetched.normalized_prompt.contains(secret));
+    assert!(fetched.raw_prompt.contains("[REDACTED:OPENAI_KEY]"));
+    assert!(fetched.normalized_prompt.contains("[REDACTED:OPENAI_KEY]"));
+}

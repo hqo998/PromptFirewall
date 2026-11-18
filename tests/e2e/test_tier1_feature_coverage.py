@@ -1011,9 +1011,19 @@ class TestF22FirewallRestApi:
         assert "application/json" in resp.headers.get("Content-Type", "")
 
     def test_f22_bearer_auth_unauthorized(self, live_client: FirewallClient) -> None:
-        with pytest.raises(FirewallAuthError) as exc_info:
-            live_client.health(headers={"Authorization": "Bearer invalid_key"})
-        assert exc_info.value.status_code == 401
+        try:
+            settings = live_client._request("GET", "/api/settings").json()
+            auth_configured = bool(settings.get("read_only", {}).get("firewall_auth_configured"))
+        except FirewallAuthError:
+            auth_configured = True
+
+        if auth_configured:
+            with pytest.raises(FirewallAuthError) as exc_info:
+                live_client.health(headers={"Authorization": "Bearer invalid_key"})
+            assert exc_info.value.status_code == 401
+        else:
+            health = live_client.health(headers={"Authorization": "Bearer invalid_key"})
+            assert health.get("status") == "ok"
 
     def test_f22_mock_client_health(self, mock_client: FirewallClient) -> None:
         health = mock_client.health()
