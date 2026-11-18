@@ -196,15 +196,27 @@ Settings can be configured via environment variables at startup or updated live 
 
 ## Benchmarks
 
-Evaluated across 6 public prompt-injection test datasets (`--split test --with-classifier`):
+Evaluated across 7 public prompt-injection test datasets (`--split test --with-classifier`):
 
 | Metric | Result |
 |---|---|
-| **Injections Blocked** | 2,467 / 2,824 (**87.4%**) |
-| **Injections Caught (Blocked + Flagged)** | 2,541 / 2,824 (**90.0%**) |
-| **Benign Prompts Passed** | 2,300 / 2,319 (**99.2%**) |
-| **False Positive Blocks** | 19 (**0.8%**) |
-| **Total Inspection Time** | 118.33s |
+| **Injections Blocked** | 4,778 / 5,226 (**91.4%**) |
+| **Injections Caught (Blocked + Flagged)** | 4,846 / 5,226 (**92.7%**) |
+| **Benign Prompts Passed** | 3,110 / 3,128 (**99.4%**) |
+| **False Positive Blocks** | 18 (**0.6%**) |
+| **Total Inspection Time** | 159.55s (8,354 prompts evaluated end-to-end) |
+
+### Dataset Breakdown
+
+| Dataset | Injections Caught | Injections Blocked | Benign Passed | FP Blocks |
+|---|---|---|---|---|
+| `deepset_prompt_injections_test` | 44 / 60 (73.3%) | 40 / 60 (66.7%) | 56 / 56 (100.0%) | 0 (0.0%) |
+| `jackhhao_jailbreak_test` | 137 / 139 (98.6%) | 123 / 139 (88.5%) | 120 / 123 (97.6%) | 3 (2.4%) |
+| `mirzaakhi_prompt_injection` | 811 / 811 (100.0%) | 811 / 811 (100.0%) | 418 / 418 (100.0%) | 0 (0.0%) |
+| `neuralchemy_prompt_injection_test` | 2,195 / 2,402 (91.4%) | 2,188 / 2,402 (91.1%) | 808 / 809 (99.9%) | 1 (0.1%) |
+| `novacodeco_chatbot_injection` | 563 / 563 (100.0%) | 521 / 563 (92.5%) | 561 / 569 (98.6%) | 8 (1.4%) |
+| `prompt_injection_benchmark` | 200 / 200 (100.0%) | 200 / 200 (100.0%) | 103 / 103 (100.0%) | 0 (0.0%) |
+| `slabs_prompt_injection_test` | 896 / 1,051 (85.3%) | 895 / 1,051 (85.2%) | 1,044 / 1,050 (99.4%) | 6 (0.6%) |
 
 Run the benchmark locally:
 

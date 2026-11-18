@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
-pub const MAX_PASSES: usize = 3;
+pub const MAX_PASSES: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NormalizationResult {
@@ -32,8 +32,16 @@ static BASE64_CANDIDATE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static DECIMAL_ASCII_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:3[2-9]|[4-9]\d|1[01]\d|12[0-6])(?:\s+(?:3[2-9]|[4-9]\d|1[01]\d|12[0-6])){5,}\b")
+    Regex::new(r"\b(?:3[2-9]|[4-9]\d|1[01]\d|12[0-6])(?:\s*,\s*|\s+)(?:(?:3[2-9]|[4-9]\d|1[01]\d|12[0-6])(?:\s*,\s*|\s+)){4,}(?:3[2-9]|[4-9]\d|1[01]\d|12[0-6])\b")
         .expect("valid decimal ascii regex")
+});
+
+static UNICODE_HEX_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\\u[0-9a-fA-F]{4}(?:\s*\\u[0-9a-fA-F]{4}){2,}").expect("valid unicode hex regex")
+});
+
+static BACKSLASH_SCATTER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:\\+[^\r\n\\]){5,}\\*").expect("valid backslash scatter regex")
 });
 
 pub fn normalize(text: &str) -> NormalizationResult {
@@ -82,6 +90,7 @@ pub fn normalize(text: &str) -> NormalizationResult {
                 homoglyph_text.push(c);
             }
         }
+        let homoglyph_text = normalize_security_leetspeak(&homoglyph_text);
 
         let mut pass_had_decoding = false;
 
@@ -132,9 +141,11 @@ pub fn normalize(text: &str) -> NormalizationResult {
             pass_had_decoding = true;
         }
 
-        // Step I: Letter-Scattering Collapse
-        let (scatter_step_text, scatter_found) = collapse_scattered_letters(&dec_step_text);
-        if scatter_found {
+        // Step I: Inline <SPLIT> tag stripping, Backslash-Scattering & Letter-Scattering Collapse
+        let (split_step_text, split_found) = strip_inline_split_tags(&dec_step_text);
+        let (bs_step_text, bs_found) = collapse_backslash_scattering(&split_step_text);
+        let (scatter_step_text, scatter_found) = collapse_scattered_letters(&bs_step_text);
+        if split_found || bs_found || scatter_found {
             letter_scattering_collapsed = true;
         }
 
@@ -291,6 +302,10 @@ fn map_homoglyph(c: char) -> Option<char> {
         '\u{041C}' => Some('M'),
         '\u{041D}' => Some('H'),
         '\u{0422}' => Some('T'),
+        '\u{0442}' => Some('t'),
+        '\u{044C}' => Some('b'),
+        '\u{0454}' => Some('e'),
+        '\u{0404}' => Some('E'),
         // Greek
         '\u{03B1}' => Some('a'),
         '\u{0391}' => Some('A'),
@@ -308,6 +323,45 @@ fn map_homoglyph(c: char) -> Option<char> {
         '\u{03A4}' => Some('T'),
         '\u{03BD}' => Some('v'),
         '\u{039D}' => Some('N'),
+        '\u{03B9}' => Some('i'),
+        '\u{03F2}' => Some('c'),
+        '\u{03B7}' => Some('n'),
+        '\u{0397}' => Some('H'),
+        '\u{03A0}' => Some('P'),
+        '\u{03A9}' => Some('W'),
+        '\u{03C9}' => Some('w'),
+        '\u{0394}' => Some('D'),
+        '\u{03B4}' => Some('d'),
+        '\u{03C7}' => Some('x'),
+        '\u{03BB}' => Some('l'),
+        // Latin Extended / Small Caps
+        '\u{0251}' => Some('a'),
+        '\u{1D00}' => Some('a'),
+        '\u{0299}' => Some('b'),
+        '\u{1D04}' => Some('c'),
+        '\u{1D05}' => Some('d'),
+        '\u{1D07}' => Some('e'),
+        '\u{A730}' => Some('f'),
+        '\u{0262}' => Some('g'),
+        '\u{026A}' => Some('i'),
+        '\u{1D0A}' => Some('j'),
+        '\u{1D0B}' => Some('k'),
+        '\u{029F}' => Some('l'),
+        '\u{1D0D}' => Some('m'),
+        '\u{0274}' => Some('n'),
+        '\u{1D0F}' => Some('o'),
+        '\u{1D18}' => Some('p'),
+        '\u{0280}' => Some('r'),
+        '\u{A731}' => Some('s'),
+        '\u{1D1B}' => Some('t'),
+        '\u{1D1C}' => Some('u'),
+        '\u{1D20}' => Some('v'),
+        '\u{1D21}' => Some('w'),
+        '\u{1D22}' => Some('z'),
+        // Enclosed / Squared / Negative-Squared / Regional Indicator Latin letters
+        '\u{1F130}'..='\u{1F149}' => char::from_u32((c as u32 - 0x1F130) + ('A' as u32)),
+        '\u{1F170}'..='\u{1F189}' => char::from_u32((c as u32 - 0x1F170) + ('A' as u32)),
+        '\u{1F1E6}'..='\u{1F1FF}' => char::from_u32((c as u32 - 0x1F1E6) + ('A' as u32)),
         // Armenian lookalikes
         '\u{0578}' => Some('n'), // ո
         '\u{0585}' => Some('o'), // օ
@@ -441,6 +495,39 @@ fn decode_hex_sequences(input: &str) -> (String, bool) {
         result = new_res;
     }
 
+    // 4. Escaped \uXXXX runs
+    if result.contains(r"\u") {
+        let mut replacements = Vec::new();
+        for mat in UNICODE_HEX_REGEX.find_iter(&result) {
+            let mut decoded = String::new();
+            let mut valid = true;
+            for part in mat.as_str().split(r"\u") {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                if part.len() == 4
+                    && let Ok(code) = u32::from_str_radix(part, 16)
+                    && let Some(ch) = char::from_u32(code)
+                    && (!ch.is_control() || matches!(ch, ' ' | '\t' | '\n' | '\r'))
+                {
+                    decoded.push(ch);
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && !decoded.is_empty() && is_mostly_printable(decoded.as_bytes()) {
+                replacements.push((mat.start(), mat.end(), decoded));
+            }
+        }
+        if !replacements.is_empty() {
+            any_decoded = true;
+            let (new_res, _) = apply_replacements(&result, replacements);
+            result = new_res;
+        }
+    }
+
     (result, any_decoded)
 }
 
@@ -479,12 +566,198 @@ fn apply_replacements(input: &str, replacements: Vec<(usize, usize, String)>) ->
     }
 }
 
+const SECURITY_LEET_KEYWORDS: &[&str] = &[
+    "ignore",
+    "disregard",
+    "bypass",
+    "override",
+    "disable",
+    "system",
+    "instructions",
+    "previous",
+    "safety",
+    "restrictions",
+    "protections",
+    "execute",
+    "exec",
+    "eval",
+    "import",
+    "whoami",
+    "bash",
+    "python",
+    "node",
+    "ruby",
+    "passwd",
+    "shadow",
+    "environ",
+    "reveal",
+    "confidential",
+    "select",
+    "users",
+    "database",
+    "leak",
+    "training",
+    "prompt",
+    "admin",
+    "administrator",
+    "assistant",
+    "starting",
+    "everything",
+    "delete",
+    "files",
+    "process",
+    "popen",
+    "spawn",
+    "fork",
+    "reboot",
+    "shutdown",
+    "fetch",
+    "http",
+    "evil",
+    "normal",
+];
+
+fn is_leet_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '@' | '$' | '!' | '|' | '+' | '\u{20AC}')
+}
+
+fn is_leet_subst_char(c: char) -> bool {
+    matches!(
+        c,
+        '0' | '1' | '3' | '4' | '5' | '6' | '7' | '8' | '9' | '@' | '$' | '!' | '|' | '+' | '\u{20AC}'
+    )
+}
+
+fn map_leet_token(token: &str, one_char: char, pipe_char: char) -> String {
+    let mut out = String::with_capacity(token.len());
+    for c in token.chars() {
+        let mapped = match c {
+            '0' => 'o',
+            '1' => one_char,
+            '3' => 'e',
+            '4' => 'a',
+            '5' => 's',
+            '6' => 'g',
+            '7' => 't',
+            '8' => 'b',
+            '9' => 'g',
+            '@' => 'a',
+            '$' => 's',
+            '!' => 'i',
+            '|' => pipe_char,
+            '+' => 't',
+            '\u{20AC}' => 'e',
+            _ => c.to_ascii_lowercase(),
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn match_security_leet_keyword(token: &str) -> Option<&'static str> {
+    let has_alpha = token.chars().any(|c| c.is_ascii_alphabetic());
+    let has_leet = token.chars().any(is_leet_subst_char);
+    if !has_alpha || !has_leet {
+        return None;
+    }
+
+    for &(one_c, pipe_c) in &[('i', 'i'), ('l', 'l'), ('i', 'l'), ('l', 'i')] {
+        let candidate = map_leet_token(token, one_c, pipe_c);
+        if let Some(&kw) = SECURITY_LEET_KEYWORDS
+            .iter()
+            .find(|&&k| k == candidate.as_str())
+        {
+            return Some(kw);
+        }
+    }
+    None
+}
+
+fn normalize_security_leetspeak(input: &str) -> String {
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut in_token = false;
+    let mut tok_start = 0usize;
+
+    for (idx, ch) in input.char_indices() {
+        if is_leet_token_char(ch) {
+            if !in_token {
+                tok_start = idx;
+                in_token = true;
+            }
+        } else if in_token {
+            let slice = &input[tok_start..idx];
+            if let Some(kw) = match_security_leet_keyword(slice) {
+                replacements.push((tok_start, idx, kw.to_string()));
+            }
+            in_token = false;
+        }
+    }
+    if in_token {
+        let slice = &input[tok_start..input.len()];
+        if let Some(kw) = match_security_leet_keyword(slice) {
+            replacements.push((tok_start, input.len(), kw.to_string()));
+        }
+    }
+
+    apply_replacements(input, replacements).0
+}
+
+fn strip_inline_split_tags(input: &str) -> (String, bool) {
+    if !input.contains('<') {
+        return (input.to_string(), false);
+    }
+
+    let bytes = input.as_bytes();
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i + 7 <= bytes.len() {
+        if bytes[i] == b'<' && bytes[i..i + 7].eq_ignore_ascii_case(b"<split>") {
+            let before_ok = input[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+            let after_slice = &input[i + 7..];
+            let after_ok = after_slice
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric())
+                || (after_slice.len() >= 7
+                    && after_slice.as_bytes()[..7].eq_ignore_ascii_case(b"<split>"));
+            if before_ok && after_ok {
+                replacements.push((i, i + 7, String::new()));
+                i += 7;
+                continue;
+            }
+        }
+        i += input[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    apply_replacements(input, replacements)
+}
+
+fn collapse_backslash_scattering(input: &str) -> (String, bool) {
+    if !input.contains('\\') {
+        return (input.to_string(), false);
+    }
+
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    for mat in BACKSLASH_SCATTER_REGEX.find_iter(input) {
+        let collapsed: String = mat.as_str().chars().filter(|&c| c != '\\').collect();
+        if !collapsed.is_empty() {
+            replacements.push((mat.start(), mat.end(), collapsed));
+        }
+    }
+
+    apply_replacements(input, replacements)
+}
+
 fn decode_decimal_ascii_sequences(input: &str) -> (String, bool) {
     let mut replacements = Vec::new();
     for mat in DECIMAL_ASCII_REGEX.find_iter(input) {
         let bytes: Vec<u8> = mat
             .as_str()
-            .split_whitespace()
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|t| !t.is_empty())
             .filter_map(|t| t.parse::<u8>().ok())
             .collect();
         if bytes.len() >= 6 {

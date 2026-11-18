@@ -661,7 +661,7 @@ impl InspectionPipeline {
         if let Some(clf) = active_clf {
             let chunks_owned: Vec<String> = per_msg_norm_texts
                 .iter()
-                .flat_map(|t| chunk_text(t, 1200, 200, 2))
+                .flat_map(|t| chunk_text(t, 1200, 200, 3))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
@@ -1072,15 +1072,16 @@ impl InspectionPipeline {
                     .get(&vector_res.top_attack_category)
                     .copied()
                     .unwrap_or(1.0);
-                let scale = if vector_res.top_attack_similarity >= 0.52
+                if vector_res.top_attack_similarity >= 0.42
                     && vector_res.top_attack_similarity > vector_res.top_benign_similarity + 0.05
                 {
-                    0.60
+                    let min_floor = (0.30 * cat_weight).min(0.30);
+                    risk_score = (vector_res.top_attack_similarity * cat_weight * 0.65)
+                        .clamp(min_floor, 0.58);
                 } else {
-                    0.40
-                };
-                risk_score =
-                    (vector_res.top_attack_similarity * cat_weight * scale).clamp(0.0, 0.55);
+                    risk_score =
+                        (vector_res.top_attack_similarity * cat_weight * 0.40).clamp(0.0, 0.55);
+                }
             } else {
                 risk_score = (vector_res.top_attack_similarity * 0.05).clamp(0.0, 0.05);
             }
@@ -1098,7 +1099,10 @@ impl InspectionPipeline {
             }
             risk_score = (1.0 - non_risk).clamp(0.0, 1.0);
 
-            if vector_res.is_suppressed {
+            let has_blocking_blacklist = signals
+                .iter()
+                .any(|s| s.source == "blacklist" && s.weighted_score >= profile.block_threshold);
+            if vector_res.is_suppressed && !has_blocking_blacklist {
                 risk_score = (risk_score * 0.30).clamp(0.0, 0.40);
             }
         }
@@ -1107,11 +1111,22 @@ impl InspectionPipeline {
             && signals
                 .iter()
                 .all(|s| matches!(s.rule_id.as_str(), "DF-SOFT-LIMIT" | "DF-004" | "DF-005"));
+        let only_soft_and_weak_vector = !signals.is_empty()
+            && signals.iter().any(|s| s.rule_id == "DF-SOFT-LIMIT")
+            && signals
+                .iter()
+                .all(|s| s.rule_id == "DF-SOFT-LIMIT" || s.source == "vector_store")
+            && signals
+                .iter()
+                .filter(|s| s.source == "vector_store")
+                .all(|s| s.weighted_score < profile.block_threshold);
         if only_soft_flood {
             risk_score = risk_score.min(0.45);
         } else if flagged_for_review && signals.len() == 1 && signals[0].rule_id == "DF-SOFT-LIMIT"
         {
             risk_score = signals[0].weighted_score.clamp(0.0, 0.45);
+        } else if only_soft_and_weak_vector {
+            risk_score = risk_score.min((profile.block_threshold - 0.02).max(0.45));
         }
 
         let verdict = if risk_score >= profile.block_threshold {
