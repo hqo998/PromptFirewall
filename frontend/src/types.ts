@@ -15,6 +15,15 @@ export type ThreatCategory =
 
 export type Verdict = 'PASSED' | 'BLOCKED' | 'REDACTED';
 
+export type PromptCategory =
+  | 'input'
+  | 'user'
+  | 'system'
+  | 'output'
+  | 'tool'
+  | 'mcp'
+  | 'assistant';
+
 export type DlpMode = 'off' | 'flag' | 'redact' | 'block';
 
 export type ReviewStatus = 'pending' | 'unreviewed' | 'false_positive' | 'confirmed_threat';
@@ -52,6 +61,7 @@ export interface SecurityEvent {
   confidence: number;
   risk_score: number;
   primary_category: ThreatCategory;
+  prompt_category?: PromptCategory | string;
   flagged_for_review: boolean;
   review_status: ReviewStatus;
   review_notes?: string;
@@ -137,6 +147,7 @@ export interface InspectResponse {
   confidence: number;
   risk_score: number;
   primary_category: ThreatCategory;
+  prompt_category?: PromptCategory | string;
   flagged_for_review: boolean;
   profile_used: string;
   latency_ms: number;
@@ -160,6 +171,7 @@ export interface OutputInspectResponse {
   verdict: Verdict;
   risk_score: number;
   primary_category: ThreatCategory;
+  prompt_category?: PromptCategory | string;
   flagged_for_review: boolean;
   profile_used: string;
   latency_ms: number;

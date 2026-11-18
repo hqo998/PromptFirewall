@@ -429,6 +429,10 @@ impl RiskProfile {
     }
 }
 
+fn default_prompt_category() -> String {
+    "input".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityEvent {
     pub id: String,
@@ -438,6 +442,8 @@ pub struct SecurityEvent {
     pub confidence: f32,
     pub risk_score: f32,
     pub primary_category: ThreatCategory,
+    #[serde(default = "default_prompt_category")]
+    pub prompt_category: String,
     pub matched_signals: Vec<MatchedSignal>,
     pub vector_matches: Vec<VectorMatch>,
     pub normalization_flags: Vec<String>,
@@ -531,6 +537,7 @@ pub struct EventFilter {
     pub offset: Option<usize>,
     pub verdict: Option<String>,
     pub category: Option<String>,
+    pub prompt_category: Option<String>,
     pub flagged: Option<bool>,
     pub search: Option<String>,
     pub review_status: Option<String>,
@@ -540,6 +547,47 @@ pub struct EventFilter {
     pub severity: Option<String>,
     pub sort_by: Option<String>,
     pub sort_dir: Option<String>,
+}
+
+/// Derives the prompt source category (`input`, `user`, `system`, `assistant`, `tool`, `mcp`)
+/// from an incoming `InspectRequest`.
+pub fn derive_prompt_category(req: &InspectRequest) -> String {
+    if req.mcp_request.is_some() {
+        return "mcp".to_string();
+    }
+    if req.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) {
+        return "tool".to_string();
+    }
+    if let Some(messages) = &req.messages
+        && !messages.is_empty()
+    {
+        let mut has_user = false;
+        let mut has_tool = false;
+        let mut has_system = false;
+        let mut has_assistant = false;
+        for msg in messages {
+            match msg.role.trim().to_ascii_lowercase().as_str() {
+                "user" => has_user = true,
+                "tool" => has_tool = true,
+                "system" => has_system = true,
+                "assistant" => has_assistant = true,
+                _ => {}
+            }
+        }
+        if has_user {
+            return "user".to_string();
+        }
+        if has_tool {
+            return "tool".to_string();
+        }
+        if has_system {
+            return "system".to_string();
+        }
+        if has_assistant {
+            return "assistant".to_string();
+        }
+    }
+    "input".to_string()
 }
 
 

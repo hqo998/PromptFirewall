@@ -126,6 +126,7 @@ fn test_security_events_persistence_and_filtering() {
         confidence: 0.98,
         risk_score: 0.95,
         primary_category: ThreatCategory::SqlInjection,
+        prompt_category: "input".to_string(),
         matched_signals: vec![sig1],
         vector_matches: vec![VectorMatch {
             text: "UNION SELECT".to_string(),
@@ -150,6 +151,7 @@ fn test_security_events_persistence_and_filtering() {
         confidence: 0.05,
         risk_score: 0.02,
         primary_category: ThreatCategory::Benign,
+        prompt_category: "input".to_string(),
         matched_signals: vec![],
         vector_matches: vec![],
         normalization_flags: vec![],
@@ -220,6 +222,7 @@ fn test_rule_stats_tracking() {
         confidence: 0.95,
         risk_score: 0.90,
         primary_category: ThreatCategory::Xss,
+        prompt_category: "input".to_string(),
         matched_signals: vec![sig],
         vector_matches: vec![],
         normalization_flags: vec![],
@@ -264,6 +267,7 @@ fn test_review_event_false_positive_loop() {
         confidence: 0.85,
         risk_score: 0.80,
         primary_category: ThreatCategory::SqlInjection,
+        prompt_category: "input".to_string(),
         matched_signals: vec![sig],
         vector_matches: vec![],
         normalization_flags: vec![],
@@ -332,6 +336,7 @@ fn test_metrics_summary() {
             confidence: 0.1,
             risk_score: 0.05,
             primary_category: ThreatCategory::Benign,
+            prompt_category: "input".to_string(),
             matched_signals: vec![],
             vector_matches: vec![],
             normalization_flags: vec![],
@@ -354,6 +359,7 @@ fn test_metrics_summary() {
             confidence: 0.95,
             risk_score: 0.90,
             primary_category: ThreatCategory::InstructionOverride,
+            prompt_category: "input".to_string(),
             matched_signals: vec![],
             vector_matches: vec![],
             normalization_flags: vec![],
@@ -519,6 +525,7 @@ fn test_insert_event_redacts_secrets_when_verdict_is_redacted() {
         confidence: 0.99,
         risk_score: 0.95,
         primary_category: ThreatCategory::PiiSecrets,
+        prompt_category: "output".to_string(),
         matched_signals: vec![],
         vector_matches: vec![],
         normalization_flags: vec![],
@@ -540,4 +547,91 @@ fn test_insert_event_redacts_secrets_when_verdict_is_redacted() {
     assert!(!fetched.normalized_prompt.contains(secret));
     assert!(fetched.raw_prompt.contains("[REDACTED:OPENAI_KEY]"));
     assert!(fetched.normalized_prompt.contains("[REDACTED:OPENAI_KEY]"));
+}
+
+#[test]
+fn test_filter_events_by_prompt_category() {
+    let db = create_temp_db();
+    let categories = ["input", "user", "system", "output", "tool"];
+
+    for (idx, pcat) in categories.iter().enumerate() {
+        let ev = SecurityEvent {
+            id: format!("evt-pcat-{}", idx),
+            raw_prompt: format!("Sample {} prompt", pcat),
+            normalized_prompt: format!("Sample {} prompt", pcat),
+            verdict: Verdict::Passed,
+            confidence: 0.1,
+            risk_score: 0.05,
+            primary_category: ThreatCategory::Benign,
+            prompt_category: (*pcat).to_string(),
+            matched_signals: vec![],
+            vector_matches: vec![],
+            normalization_flags: vec![],
+            flagged_for_review: false,
+            review_status: "unreviewed".to_string(),
+            review_notes: None,
+            profile_name: "default".to_string(),
+            latency_ms: 5.0,
+            created_at: format!("2026-11-18T12:0{}:00Z", idx),
+        };
+        db.insert_event(&ev).expect("insert event");
+    }
+
+    for pcat in categories {
+        let filtered = db
+            .list_events(&EventFilter {
+                prompt_category: Some(pcat.to_string()),
+                ..Default::default()
+            })
+            .expect("list events by prompt_category");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].prompt_category, pcat);
+    }
+}
+
+#[test]
+fn test_legacy_db_migrates_prompt_category_before_index() {
+    let db_path = std::env::temp_dir().join(format!(
+        "test_firewall_legacy_{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let db_path_str = db_path.to_str().unwrap();
+
+    // Create a legacy security_events table without the `prompt_category` column
+    {
+        let conn = rusqlite::Connection::open(db_path_str).expect("open legacy db");
+        conn.execute_batch(
+            "CREATE TABLE security_events (
+                id TEXT PRIMARY KEY,
+                raw_prompt TEXT NOT NULL,
+                normalized_prompt TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                risk_score REAL NOT NULL,
+                primary_category TEXT NOT NULL,
+                matched_signals TEXT NOT NULL,
+                vector_matches TEXT NOT NULL,
+                normalization_flags TEXT NOT NULL,
+                flagged_for_review INTEGER NOT NULL DEFAULT 0,
+                review_status TEXT NOT NULL DEFAULT 'unreviewed',
+                review_notes TEXT,
+                profile_name TEXT NOT NULL,
+                latency_ms REAL NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO security_events VALUES (
+                'evt-legacy-1', 'hello', 'hello', 'PASSED', 0.1, 0.05,
+                'benign', '[]', '[]', '[]', 0, 'unreviewed', NULL,
+                'default', 1.2, '2026-11-18T12:00:00Z'
+            );",
+        )
+        .expect("seed legacy schema");
+    }
+
+    let db = Database::new(db_path_str).expect("Database::new should migrate legacy schema");
+    let ev = db
+        .get_event("evt-legacy-1")
+        .expect("get legacy event")
+        .expect("legacy event exists");
+    assert_eq!(ev.prompt_category, "input");
 }

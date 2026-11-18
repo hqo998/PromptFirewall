@@ -5,9 +5,11 @@ import {
   compareEvents,
   EventSortField,
   formatCategory,
+  formatPromptCategory,
   formatTime,
   isEventFlagged,
   matchesEventSearch,
+  PROMPT_CATEGORIES,
   SortDir,
   verdictTagClass,
 } from '../utils/format';
@@ -61,6 +63,7 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
 }) => {
   const [verdictFilter, setVerdictFilter] = useState<'ALL' | Verdict>('ALL');
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+  const [promptCategoryFilter, setPromptCategoryFilter] = useState<string>('ALL');
   const [onlyFlagged, setOnlyFlagged] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortField, setSortField] = useState<EventSortField>('created_at');
@@ -82,11 +85,12 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
         (ev) =>
           (verdictFilter === 'ALL' || ev.verdict === verdictFilter) &&
           (categoryFilter === 'ALL' || ev.primary_category === categoryFilter) &&
+          (promptCategoryFilter === 'ALL' || (ev.prompt_category || 'input') === promptCategoryFilter) &&
           (!onlyFlagged || isEventFlagged(ev)) &&
           matchesEventSearch(ev, query),
       )
       .sort((a, b) => compareEvents(a, b, sortField, sortDir));
-  }, [events, verdictFilter, categoryFilter, onlyFlagged, searchQuery, sortField, sortDir]);
+  }, [events, verdictFilter, categoryFilter, promptCategoryFilter, onlyFlagged, searchQuery, sortField, sortDir]);
 
   return (
     <section className="table-container" aria-label="Inspection event log">
@@ -107,14 +111,28 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
 
           <select
             className="select-control"
-            aria-label="Filter by category"
+            aria-label="Filter by threat category"
             value={categoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value)}
           >
-            <option value="ALL">All categories</option>
+            <option value="ALL">All threat categories</option>
             {ALL_CATEGORIES.map((cat) => (
               <option key={cat} value={cat}>
                 {formatCategory(cat)}
+              </option>
+            ))}
+          </select>
+
+          <select
+            className="select-control"
+            aria-label="Filter by prompt category"
+            value={promptCategoryFilter}
+            onChange={(e) => setPromptCategoryFilter(e.target.value)}
+          >
+            <option value="ALL">All prompt types</option>
+            {PROMPT_CATEGORIES.map((pcat) => (
+              <option key={pcat} value={pcat}>
+                {formatPromptCategory(pcat)}
               </option>
             ))}
           </select>
@@ -155,6 +173,7 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
             <tr>
               <SortableTh field="created_at" label="Time" width={96} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
               <SortableTh field="verdict" label="Verdict" width={96} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
+              <SortableTh field="prompt_category" label="Type" width={92} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
               <th scope="col">Prompt</th>
               <SortableTh field="primary_category" label="Category" width={165} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
               <SortableTh field="risk_score" label="Risk" width={95} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
@@ -164,13 +183,13 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
           <tbody>
             {isLoading && events.length === 0 ? (
               <tr>
-                <td colSpan={6} className="empty-cell">
+                <td colSpan={7} className="empty-cell">
                   Loading inspection events...
                 </td>
               </tr>
             ) : filteredEvents.length === 0 ? (
               <tr>
-                <td colSpan={6} className="empty-cell">
+                <td colSpan={7} className="empty-cell">
                   No events match the active filters.
                 </td>
               </tr>
@@ -194,6 +213,12 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
                     <td>
                       <span className={`tag ${verdictTagClass(ev.verdict)}`}>
                         {ev.verdict}
+                      </span>
+                    </td>
+
+                    <td>
+                      <span className="tag tag-neutral">
+                        {formatPromptCategory(ev.prompt_category)}
                       </span>
                     </td>
 

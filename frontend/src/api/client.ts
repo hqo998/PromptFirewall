@@ -80,6 +80,7 @@ export const api = {
     offset?: number;
     verdict?: string;
     category?: string;
+    prompt_category?: string;
     flagged?: boolean;
     search?: string;
     review_status?: string;
@@ -95,6 +96,7 @@ export const api = {
     if (params?.offset !== undefined) q.set('offset', String(params.offset));
     if (params?.verdict) q.set('verdict', params.verdict);
     if (params?.category) q.set('category', params.category);
+    if (params?.prompt_category) q.set('prompt_category', params.prompt_category);
     if (params?.flagged !== undefined) q.set('flagged', String(params.flagged));
     if (params?.search) q.set('search', params.search);
     if (params?.review_status) q.set('review_status', params.review_status);

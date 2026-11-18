@@ -1,4 +1,4 @@
-import { SecurityEvent, ThreatCategory, Verdict } from '../types';
+import { PromptCategory, SecurityEvent, ThreatCategory, Verdict } from '../types';
 
 export type SortDir = 'asc' | 'desc';
 export type EventSortField =
@@ -7,7 +7,33 @@ export type EventSortField =
   | 'risk_score'
   | 'length'
   | 'primary_category'
+  | 'prompt_category'
   | 'review_status';
+
+export const PROMPT_CATEGORIES: PromptCategory[] = [
+  'input',
+  'user',
+  'system',
+  'output',
+  'tool',
+  'mcp',
+  'assistant',
+];
+
+export const PROMPT_CATEGORY_LABELS: Record<PromptCategory, string> = {
+  input: 'Input',
+  user: 'User',
+  system: 'System',
+  output: 'Output',
+  tool: 'Tool',
+  mcp: 'MCP',
+  assistant: 'Assistant',
+};
+
+export function formatPromptCategory(cat?: PromptCategory | string): string {
+  const key = (cat || 'input').toLowerCase() as PromptCategory;
+  return PROMPT_CATEGORY_LABELS[key] ?? key.replace(/_/g, ' ');
+}
 
 export const ATTACK_CATEGORIES: ThreatCategory[] = [
   'instruction_override',
@@ -95,6 +121,8 @@ export function compareEvents(
       return ((a.raw_prompt?.length ?? 0) - (b.raw_prompt?.length ?? 0)) * dir;
     case 'primary_category':
       return a.primary_category.localeCompare(b.primary_category) * dir;
+    case 'prompt_category':
+      return (a.prompt_category || 'input').localeCompare(b.prompt_category || 'input') * dir;
     case 'review_status':
       return a.review_status.localeCompare(b.review_status) * dir;
     case 'created_at':
@@ -110,6 +138,7 @@ export function matchesEventSearch(ev: SecurityEvent, query: string): boolean {
     ev.raw_prompt,
     ev.verdict,
     ev.primary_category,
+    ev.prompt_category ?? 'input',
     ev.review_status,
     ev.review_notes ?? '',
     ev.profile_name,

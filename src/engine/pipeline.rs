@@ -6,9 +6,10 @@ use crate::engine::normalizer;
 use crate::engine::session::SessionTracker;
 use crate::engine::vector_store::{chunk_text, VectorStore};
 use crate::models::{
-    extract_payloads_with_roles, ChatMessage, DlpMode, InspectRequest, InspectResponse,
-    MatchedSignal, NormalizationDetails, OutputInspectRequest, OutputInspectResponse, RiskProfile,
-    SecurityEvent, ThreatCategory, VectorMatch, VectorMatchResult, Verdict,
+    derive_prompt_category, extract_payloads_with_roles, ChatMessage, DlpMode, InspectRequest,
+    InspectResponse, MatchedSignal, NormalizationDetails, OutputInspectRequest,
+    OutputInspectResponse, RiskProfile, SecurityEvent, ThreatCategory, VectorMatch,
+    VectorMatchResult, Verdict,
 };
 use chrono::Utc;
 use regex::Regex;
@@ -231,6 +232,7 @@ impl InspectionPipeline {
         confidence: f32,
         risk_score: f32,
         primary_category: ThreatCategory,
+        prompt_category: String,
         matched_signals: Vec<MatchedSignal>,
         vector_matches: Vec<VectorMatch>,
         normalization_flags: Vec<String>,
@@ -247,6 +249,7 @@ impl InspectionPipeline {
             confidence,
             risk_score,
             primary_category,
+            prompt_category,
             matched_signals,
             vector_matches,
             normalization_flags,
@@ -358,6 +361,7 @@ impl InspectionPipeline {
         .unwrap_or_else(|_| self.resolve_profile(req.profile.as_deref()));
 
         // 2. Payload Extraction with Role Provenance
+        let prompt_category = derive_prompt_category(&req);
         let role_payloads = extract_payloads_with_roles(&req);
         let raw_prompt = if role_payloads.is_empty() {
             req.prompt.clone().unwrap_or_default()
@@ -449,6 +453,7 @@ impl InspectionPipeline {
                     1.0,
                     1.0,
                     ThreatCategory::DataFlood,
+                    prompt_category,
                     vec![signal],
                     Vec::new(),
                     norm_result.obfuscation_flags,
@@ -921,6 +926,7 @@ impl InspectionPipeline {
             confidence,
             risk_score,
             primary_category,
+            prompt_category,
             matched_signals,
             vector_result.matches,
             norm_result.obfuscation_flags,
@@ -1032,6 +1038,7 @@ impl InspectionPipeline {
             confidence,
             max_severity,
             primary_category,
+            "output".to_string(),
             all_signals,
             Vec::new(),
             vec!["output_guard".to_string()],
@@ -1187,6 +1194,7 @@ impl InspectionPipeline {
             1.0,
             1.0,
             ThreatCategory::DataFlood,
+            derive_prompt_category(req),
             vec![signal],
             Vec::new(),
             Vec::new(),

@@ -17,7 +17,7 @@ const PROFILE_COLS: &str = "id, name, description, is_active, is_builtin,
 const EVENT_COLS: &str = "id, raw_prompt, normalized_prompt, verdict, confidence,
     risk_score, primary_category, matched_signals, vector_matches,
     normalization_flags, flagged_for_review, review_status,
-    review_notes, profile_name, latency_ms, created_at";
+    review_notes, profile_name, latency_ms, created_at, prompt_category";
 
 const VECTOR_COLS: &str = "id, text, category, polarity, embedding, created_at";
 
@@ -140,7 +140,8 @@ impl Database {
                 review_notes TEXT,
                 profile_name TEXT NOT NULL,
                 latency_ms REAL NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                prompt_category TEXT NOT NULL DEFAULT 'input'
             );
 
             CREATE TABLE IF NOT EXISTS vector_entries (
@@ -194,6 +195,25 @@ impl Database {
                 [],
             )?;
         }
+
+        // Idempotent schema migration for SQLite files missing `prompt_category`
+        let has_prompt_category: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(security_events)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            cols.iter().any(|c| c == "prompt_category")
+        };
+        if !has_prompt_category {
+            conn.execute(
+                "ALTER TABLE security_events ADD COLUMN prompt_category TEXT NOT NULL DEFAULT 'input'",
+                [],
+            )?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_prompt_category ON security_events (prompt_category)",
+            [],
+        )?;
 
         Ok(())
     }
@@ -271,6 +291,7 @@ impl Database {
             profile_name: row.get(13)?,
             latency_ms: row.get(14)?,
             created_at: row.get(15)?,
+            prompt_category: row.get::<_, String>(16).unwrap_or_else(|_| "input".to_string()),
         })
     }
 
@@ -512,8 +533,8 @@ impl Database {
                 id, raw_prompt, normalized_prompt, verdict, confidence,
                 risk_score, primary_category, matched_signals, vector_matches,
                 normalization_flags, flagged_for_review, review_status,
-                review_notes, profile_name, latency_ms, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                review_notes, profile_name, latency_ms, created_at, prompt_category
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 event.id,
                 stored_raw_prompt,
@@ -531,6 +552,7 @@ impl Database {
                 event.profile_name,
                 event.latency_ms,
                 event.created_at,
+                event.prompt_category,
             ],
         )?;
 
@@ -585,6 +607,13 @@ impl Database {
         if let Some(cat) = &filter.category {
             conditions.push("primary_category = ?");
             param_values.push(cat.to_lowercase().into());
+        }
+
+        if let Some(pcat) = &filter.prompt_category
+            && !pcat.trim().is_empty()
+        {
+            conditions.push("prompt_category = ?");
+            param_values.push(pcat.trim().to_lowercase().into());
         }
 
         if let Some(flagged) = filter.flagged {
@@ -655,6 +684,7 @@ impl Database {
             Some("verdict") => "verdict",
             Some("risk_score") => "risk_score",
             Some("primary_category") => "primary_category",
+            Some("prompt_category") => "prompt_category",
             Some("latency_ms") => "latency_ms",
             Some("review_status") => "review_status",
             _ => "created_at",
