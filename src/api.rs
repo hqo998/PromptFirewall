@@ -1,5 +1,5 @@
 use crate::config::{
-    mask_api_key, Config, ReadOnlySystemInfo, RuntimeSettingsPatch, RuntimeSettingsView,
+    Config, ReadOnlySystemInfo, RuntimeSettingsPatch, RuntimeSettingsView, mask_api_key,
 };
 use crate::db::{Database, DbError};
 use crate::engine::blacklist::BlacklistEngine;
@@ -11,15 +11,15 @@ use crate::models::{
 };
 use crate::proxy::{chat_completions_proxy_handler, models_proxy_handler, test_upstream_handler};
 use axum::{
+    Json, Router,
     extract::{Path, Query, Request, State},
-    http::{header, StatusCode},
+    http::{StatusCode, header},
     middleware::Next,
     response::{
-        sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
     },
     routing::{delete, get, post},
-    Json, Router,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -215,7 +215,9 @@ fn build_settings_view(state: &AppState, has_overrides: bool) -> RuntimeSettings
     }
 }
 
-async fn get_settings_handler(State(state): State<AppState>) -> ApiResult<Json<RuntimeSettingsView>> {
+async fn get_settings_handler(
+    State(state): State<AppState>,
+) -> ApiResult<Json<RuntimeSettingsView>> {
     let overrides = state.db.get_settings_map().map_err(db_err)?;
     Ok(Json(build_settings_view(&state, !overrides.is_empty())))
 }
@@ -237,7 +239,10 @@ async fn update_settings_handler(
     }
 
     if let Some(enabled) = patch.enable_session_tracking {
-        upsert("enable_session_tracking", if enabled { "true" } else { "false" })?;
+        upsert(
+            "enable_session_tracking",
+            if enabled { "true" } else { "false" },
+        )?;
     }
 
     if let Some(secs) = patch.session_window_secs {
@@ -256,7 +261,10 @@ async fn update_settings_handler(
 
     for (key, val_opt) in [
         ("classifier_threshold", patch.classifier_threshold),
-        ("classifier_uncertainty_min", patch.classifier_uncertainty_min),
+        (
+            "classifier_uncertainty_min",
+            patch.classifier_uncertainty_min,
+        ),
     ] {
         if let Some(v) = val_opt {
             if !(0.0..=1.0).contains(&v) || v.is_nan() {
@@ -408,11 +416,12 @@ async fn sse_handler(
         Ok::<_, std::convert::Infallible>(Event::default().data(initial_data))
     });
 
-    let live_stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|msg| async move {
-        let event = msg.ok()?;
-        let json_str = serde_json::to_string(&event_to_json(event)).ok()?;
-        Some(Ok(Event::default().data(json_str)))
-    });
+    let live_stream =
+        tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|msg| async move {
+            let event = msg.ok()?;
+            let json_str = serde_json::to_string(&event_to_json(event)).ok()?;
+            Some(Ok(Event::default().data(json_str)))
+        });
 
     Sse::new(initial_stream.chain(live_stream)).keep_alive(KeepAlive::default())
 }
@@ -517,11 +526,12 @@ async fn review_event_handler(
     let notes = req.review_notes.or(req.notes);
     let add_anchor = req.add_vector_anchor.or(req.add_to_corpus).unwrap_or(false);
 
-    let event = state
-        .db
-        .get_event(&id)
-        .map_err(db_err)?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("Event '{}' not found for review", id)))?;
+    let event = state.db.get_event(&id).map_err(db_err)?.ok_or_else(|| {
+        api_err(
+            StatusCode::NOT_FOUND,
+            format!("Event '{}' not found for review", id),
+        )
+    })?;
 
     let review_result = state
         .db
@@ -549,7 +559,9 @@ async fn review_event_handler(
         ) {
             anchor_added = true;
             if let Some(ref existing_id) = review_result.vector_entry_id {
-                let _ = state.db.update_vector_embedding(existing_id, &item.embedding);
+                let _ = state
+                    .db
+                    .update_vector_embedding(existing_id, &item.embedding);
             } else {
                 let db_entry = crate::models::VectorEntry {
                     id: item.id,
@@ -699,7 +711,11 @@ async fn update_profile_handler(
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("Profile '{}' not found", id)))?;
 
     payload.apply_to(&mut profile);
-    state.db.update_profile(&id, &profile).map(Json).map_err(db_err)
+    state
+        .db
+        .update_profile(&id, &profile)
+        .map(Json)
+        .map_err(db_err)
 }
 
 async fn activate_profile_handler(
@@ -858,9 +874,10 @@ async fn spa_fallback_handler(
             let root_dir = std::path::PathBuf::from(&state.config.frontend_dist_dir);
             let dist_path = root_dir.join(rel);
 
-            if let (Ok(canon_root), Ok(canon_target)) =
-                (std::fs::canonicalize(&root_dir), std::fs::canonicalize(&dist_path))
-                && canon_target.starts_with(&canon_root)
+            if let (Ok(canon_root), Ok(canon_target)) = (
+                std::fs::canonicalize(&root_dir),
+                std::fs::canonicalize(&dist_path),
+            ) && canon_target.starts_with(&canon_root)
                 && canon_target.is_file()
                 && let Ok(content) = std::fs::read(&canon_target)
             {
@@ -884,8 +901,7 @@ async fn spa_fallback_handler(
     }
 
     // 3. For navigation routes (/, /dashboard, /playground, /review, etc.):
-    let index_file =
-        std::path::PathBuf::from(&state.config.frontend_dist_dir).join("index.html");
+    let index_file = std::path::PathBuf::from(&state.config.frontend_dist_dir).join("index.html");
     if index_file.is_file()
         && let Ok(content) = std::fs::read(&index_file)
     {
@@ -1015,7 +1031,10 @@ pub fn create_router(state: AppState) -> Router {
                 .put(update_profile_handler)
                 .delete(delete_profile_handler),
         )
-        .route("/api/profiles/{id}/activate", post(activate_profile_handler))
+        .route(
+            "/api/profiles/{id}/activate",
+            post(activate_profile_handler),
+        )
         .route("/api/rule-stats", get(rule_stats_handler))
         .route(
             "/api/sessions",

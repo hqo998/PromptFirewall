@@ -1,5 +1,8 @@
 # Feature Plan: Topic Policies (Allowlists & Blocklists)
 
+> [!NOTE]
+> **Status: Planned / Design Proposal — Not yet implemented in the codebase.**
+
 > [!IMPORTANT]
 > **Decisions & Review Refinements (2026-11-18):**
 > 1. Every topic block (off-topic **and** restricted) gets a **friendly assistant reply** by default (`RefusalStyle::AssistantMessage`), configurable per profile.
@@ -24,7 +27,7 @@ The existing pipeline (`src/engine/pipeline.rs`) already has the primitives this
 |---|---|
 | `RiskProfile` (per-app settings, selected with `X-Firewall-Profile`) | Each profile chooses its own topics from the shared library |
 | Multi-pass normalizer | Topics are matched on de-obfuscated text, so `b0mb`, homoglyphs and base64 tricks are decoded first |
-| FastEmbed MiniLM + LRU `EmbeddingCache` (1024 entries) | Prompt chunks embedded in step 8 are already in `VectorStore`'s LRU cache; `TopicIndex` calls `vector_store.get_or_embed_batch(&chunks)` for $O(1)$ cache hits and adds only dot products (target < 2 ms) |
+| FastEmbed MiniLM + LRU `EmbeddingCache` (2048 entries) | Prompt chunks embedded in step 8 are already in `VectorStore`'s LRU cache; `TopicIndex` calls `vector_store.get_or_embed_batch(&chunks)` for $O(1)$ cache hits and adds only dot products (target < 2 ms) |
 | Dual-polarity matching (attack vs. benign anchors) | Topics get **examples** and **counter-examples** (for example, "bath bomb recipe" and "the movie bombed") |
 | `MatchedSignal` + `muted_rule_ids` + `rule_stats` + review queue | Standardized rule IDs (`TOP-RES-<SLUG>` and `TOP-OFF-SCOPE`) plug directly into muting, `rule_stats`, SSE, the event drawer, and the review loop |
 | DLP-style mode override (step 9.7) | Topic verdicts are **policy decisions** applied after risk fusion, so attack-scoring calibration and benchmarks are unaffected |

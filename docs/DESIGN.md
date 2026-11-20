@@ -150,9 +150,9 @@ The palette pairs restrained obsidian-slate neutrals with a single interactive a
 - **Ash Ink** (`#667389`): Column headers, timestamps, counts, placeholders, and passive metadata.
 
 ### Semantic Traffic States
-- **Emerald Pass** (`#34d399` over `rgba(52, 211, 153, 0.1)`): `PASSED` verdicts, live SSE connection dot, benign anchors, and false-positive resolution actions.
-- **Amber Warn** (`#fbbf24` over `rgba(251, 191, 36, 0.1)`): Pending review queue counts, length-limit warnings, obfuscation flags, and muted rule chips.
-- **Rose Block** (`#fb7185` over `rgba(251, 113, 133, 0.1)`): `BLOCKED` verdicts, high-risk scores, matched rule IDs, category hit meters, and threat confirmation actions.
+- **Emerald Pass** (`#34d399` over `rgba(52, 211, 153, 0.1)`): `PASSED` verdicts, `Normal` session badges, live SSE connection dot, benign anchors, and false-positive resolution actions.
+- **Amber Warn** (`#fbbf24` over `rgba(251, 191, 36, 0.1)`): `REDACTED` verdicts, `Probing` session states, pending review queue counts, length-limit warnings, obfuscation flags, and muted rule chips.
+- **Rose Block** (`#fb7185` over `rgba(251, 113, 133, 0.1)`): `BLOCKED` verdicts, `Escalated` session states, high-risk scores, matched rule IDs, category hit meters, and threat confirmation actions.
 
 ### Named Rules
 **The Quiet Chrome Rule.** Never use semantic traffic colors (pass, warn, block) or glowing box-shadows as decoration on neutral navigation, headings, or healthy baseline labels.
@@ -179,7 +179,7 @@ The palette pairs restrained obsidian-slate neutrals with a single interactive a
 
 Content lives inside a centered `1440px` maximum-width viewport (`1.5rem` outer padding on desktop, `1rem` below `720px`) anchored by a sticky `52px` top navigation bar. Sections stack vertically with a consistent `1.25rem` gap (`1rem` within tightly coupled forms or traces).
 
-Multi-metric summaries (the 4-column KPI strip and 4-column Playground pipeline trace) share a single outer container divided internally by 1px hairlines rather than floating as separate cards. Secondary panels (`Threat Categories` and `Traffic Timeline`) sit in a balanced 2-column grid (`1.25rem` gap), while the Profile Editor uses an asymmetric `1.2fr 1fr` split.
+Multi-metric summaries (the 4-column KPI strip and 4-column Playground pipeline trace) share a single outer container divided internally by 1px hairlines rather than floating as separate cards. Secondary panels (`Threat Categories` and `Traffic Timeline`) sit in a balanced 2-column grid (`1.25rem` gap), while the Profile Editor (`ProfileManager`) and Runtime Configuration (`SettingsPanel`) use an asymmetric `1.2fr 1fr` split (`.profile-editor-grid`).
 
 At `1024px` and below, 4-column strips collapse to `2×2` grids and 2-column panels stack to a single column. At `720px` and below, the top navigation wraps the tab strip onto a scrollable second row and all multi-column grids collapse to single-column stacks.
 
@@ -221,10 +221,10 @@ Controls are compact, hairline-framed, and consistent across every view, relying
 - **Native Ranges & Checkboxes:** Inherit root `accent-color: #3b82f6` under `color-scheme: dark`.
 
 ### Navigation
-- **Top Bar:** Sticky `52px` header on Obsidian Canvas (`#0b0e14`) with a 1px bottom border; tabs sit flush with a `2px` Signal Cobalt bottom indicator on the active route and a compact numeric badge on Review Queue only when pending items exceed zero.
+- **Top Bar:** Sticky `52px` header on Obsidian Canvas (`#0b0e14`) with a 1px bottom border; 7 primary tabs (`Dashboard`, `Review Queue`, `Sessions`, `Playground`, `Risk Profiles`, `Vector Corpus`, `Settings`) sit flush with a `2px` Signal Cobalt bottom indicator on the active route and a compact numeric badge on Review Queue only when pending items exceed zero.
 
 ### Tables & Inspector Drawer
-- **Sortable Tables:** Full-width `<tbody>` rows on Slate Surface (`#111620`) with Recessed Well (`#0d1119`) headers; sortable headers render full-cell `<button>` elements inside `<th scope="col" aria-sort>`, and data rows are directly clickable (`#1b2232` hover) to open the inspector.
+- **Sortable Tables:** Full-width `<tbody>` rows on Slate Surface (`#111620`) with Recessed Well (`#0d1119`) headers; sortable headers render full-cell `<button>` elements inside `<th scope="col" aria-sort>`, and data rows are directly clickable (`#1b2232` hover) to open the inspector (`EventLogTable` includes a sortable/filterable `Type` column for `prompt_category`, and `SessionsPanel` expands rows inline to inspect linked turn history).
 - **Inspector Drawer:** Native modal `<dialog>` (`660px` width, `100dvh` height) anchored to the right edge with `0.18s cubic-bezier(0.16, 1, 0.3, 1)` slide-in (`animation: none` under `prefers-reduced-motion: reduce`), collapsing duplicate raw/normalized prompt diffs when unchanged.
 
 ## Do's and Don'ts

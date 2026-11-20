@@ -1,20 +1,35 @@
-# E2E Test Suite Ready
+# Test Suite Readiness
 
-## Test Runner
-- Command: `./tests/e2e/run_tests.sh` (or `python3 -m pytest tests/e2e/ -v`)
-- Expected: All tests pass with exit code 0 (live integration tests safely skip when backend server is offline; execute 100% live when `PROMPT_FIREWALL_URL` or server binary is active).
+## Test Runners
+- **E2E Suite:** `./tests/e2e/run_tests.sh` (or `python3 -m pytest tests/e2e/ -v`)
+  - Live integration tests skip cleanly when the backend server is offline and execute 100% live when `PROMPT_FIREWALL_URL` or the built server binary is active.
+- **Rust Fast Suite:** `cargo clippy --all-targets -- -D warnings && cargo test`
+- **Rust Heavyweight Classifier Test:** `cargo test --test classifier_heavy_test -- --ignored --nocapture`
 
-## Coverage Summary
+## E2E Coverage Summary (`tests/e2e/`)
 | Tier | Count | Description |
 |------|------:|-------------|
 | 1. Feature Coverage | 131 | ≥5 granular tests per feature across all 25 features (F01–F25) in `test_tier1_feature_coverage.py` |
-| 2. Boundary & Corner | 126 | ≥5 boundary and corner cases per feature across F01–F25 in `test_tier2_boundary_corner.py` |
-| 3. Cross-Feature | 34 | Pairwise combinatorial interactions covering all major subsystem intersections in `test_tier3_cross_feature.py` |
+| 2. Boundary & Corner | 128 | Boundary and corner cases across F01–F25 in `test_tier2_boundary_corner.py` |
+| 3. Cross-Feature | 32 | Pairwise combinatorial interactions covering major subsystem intersections in `test_tier3_cross_feature.py` |
 | 4. Real-World Application | 27 | Multi-step end-user workflows across all 6 realistic application scenarios in `test_tier4_real_world.py` |
 | Smoke & Infrastructure | 23 | Client contract, mock server lifecycle, and harness validation tests in `test_infra_smoke.py` |
-| **Total Test Cases** | **341** | **Exceeds required ≥290 test case threshold (+51 tests)** |
+| **Total E2E Test Cases** | **341** | **Exceeds required ≥290 test case threshold (+51 tests)** |
 
-## Feature Checklist
+## Rust Test Suite Summary (`src/` & `tests/`)
+| Suite | Count | Notes |
+|-------|------:|-------|
+| Crate Unit Tests (`src/lib.rs`) | 30 | Config, models, classifier logits/cache, DLP & output guards, `SessionTracker` |
+| API & Proxy Integration (`tests/api_test.rs`) | 30 | REST endpoints, OpenAI proxy, streaming SSE guard, sessions, runtime settings |
+| Normalizer (`tests/normalizer_test.rs`) | 20 | 5-pass 10-stage normalization & obfuscation flags |
+| Database (`tests/db_test.rs`) | 13 | SQLite WAL schema, migrations, profiles, events, review loop |
+| Vector Store (`tests/vector_store_test.rs`) | 9 | Embeddings, cache, chunking, benign suppression *(corpus-loading tests expect local `data/attack_corpus.jsonl`)* |
+| Blacklist (`tests/blacklist_test.rs`) | 7 | 124 `RegexSet` rules across 11 categories, `TYPO-OVERRIDE`, weights |
+| Prompt Injection Corpus (`tests/prompt_injection_corpus_test.rs`) | 2 | Benign control & category sweep *(expects local `data/attack_corpus.jsonl`)* |
+| Heavyweight Classifier (`tests/classifier_heavy_test.rs`) | 1 | Marked `#[ignore]`; exercises real DeBERTa ONNX weights |
+| **Total Rust Test Cases** | **112** | **111 fast CI tests + 1 ignored heavyweight classifier test** |
+
+## E2E Feature Checklist
 | Feature # | Feature Name | Tier 1 (≥5) | Tier 2 (≥5) | Tier 3 | Tier 4 |
 |:---:|:---|:---:|:---:|:---:|:---:|
 | F01 | Payload Extraction | 6 | 6 | ✓ | ✓ (Scenarios 1, 2, 3, 5, 6) |
