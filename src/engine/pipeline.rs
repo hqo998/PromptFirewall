@@ -120,6 +120,14 @@ impl InspectionPipeline {
         self
     }
 
+    /// Return the currently attached session tracker, if enabled.
+    pub fn session_tracker(&self) -> Option<Arc<SessionTracker>> {
+        self.session_tracker
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
     /// Attach an uncertainty-gated sequence classifier for gray-zone Stage 3 inspection.
     pub fn with_classifier(
         self,
@@ -363,6 +371,15 @@ impl InspectionPipeline {
         // 2. Payload Extraction with Role Provenance
         let prompt_category = derive_prompt_category(&req);
         let role_payloads = extract_payloads_with_roles(&req);
+        let tracker_opt = self
+            .session_tracker
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let actor_key_opt = SessionTracker::resolve_actor_key(
+            req.metadata.as_ref(),
+            req.messages.as_deref(),
+        );
         let raw_prompt = if role_payloads.is_empty() {
             req.prompt.clone().unwrap_or_default()
         } else {
@@ -391,7 +408,7 @@ impl InspectionPipeline {
             })
             .unwrap_or(0);
 
-        let active_slice_norm = if active_msg_start > 0 {
+        let (active_slice_raw, active_slice_norm) = if active_msg_start > 0 {
             let active_raw = role_payloads
                 .iter()
                 .filter(|p| {
@@ -400,10 +417,40 @@ impl InspectionPipeline {
                 .map(|p| p.content.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            Some(normalizer::normalize(&active_raw))
+            let active_norm = normalizer::normalize(&active_raw);
+            (Some(active_raw), Some(active_norm))
         } else {
-            None
+            (None, None)
         };
+        let active_display_prompt = active_slice_raw
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&raw_prompt)
+            .to_string();
+
+        let mut scan_payloads: Vec<&crate::models::ExtractedPayload> =
+            Vec::with_capacity(role_payloads.len());
+        if role_payloads.len() <= 1 {
+            scan_payloads.extend(role_payloads.iter());
+        } else {
+            for (slice_idx, p) in role_payloads.iter().enumerate() {
+                let is_prior_chat_turn = slice_idx + 1 < role_payloads.len()
+                    && matches!(p.role.as_str(), "user" | "tool")
+                    && tracker_opt.as_ref().zip(actor_key_opt.as_ref()).is_some_and(
+                        |(tracker, actor_key)| {
+                            tracker.has_turn_hash(
+                                actor_key,
+                                SessionTracker::hash_indexed_turn(p.index, &p.content),
+                            )
+                        },
+                    );
+                if !is_prior_chat_turn {
+                    scan_payloads.push(p);
+                }
+            }
+        }
+        let skipped_prior_turns = scan_payloads.len() < role_payloads.len();
+
         let len_norm = active_slice_norm.as_ref().unwrap_or(&norm_result);
         let effective_length = len_norm.raw_chars.max(len_norm.normalized_chars);
 
@@ -497,23 +544,36 @@ impl InspectionPipeline {
 
         // 6 & 7. Per-Message Role-Attributed Scanning + Combined Cross-Message Scan
         let mut signal_map: HashMap<String, MatchedSignal> = HashMap::new();
-        let mut per_msg_norm_texts: Vec<String> = Vec::with_capacity(role_payloads.len());
+        let mut per_msg_norm_texts: Vec<String> = Vec::with_capacity(scan_payloads.len().max(1));
         let mut tool_indirect_injection = false;
+        let mut historical_signal_hit = false;
+        let mut unseen_prior_turns: Vec<(u64, f32, bool, String)> = Vec::new();
 
-        if role_payloads.len() <= 1 {
-            let role_info = role_payloads.first().map(|p| (p.role.as_str(), p.index));
+        if scan_payloads.is_empty() {
             self.collect_text_signals(
                 &raw_prompt,
                 &norm_result.normalized_text,
                 &norm_result.obfuscation_flags,
                 &profile,
-                role_info,
+                None,
                 &mut signal_map,
                 &mut tool_indirect_injection,
             );
             per_msg_norm_texts.push(norm_result.normalized_text.clone());
-        } else {
-            for p in &role_payloads {
+        } else if scan_payloads.len() == 1 {
+            let p = scan_payloads[0];
+            if !skipped_prior_turns {
+                self.collect_text_signals(
+                    &raw_prompt,
+                    &norm_result.normalized_text,
+                    &norm_result.obfuscation_flags,
+                    &profile,
+                    Some((p.role.as_str(), p.index)),
+                    &mut signal_map,
+                    &mut tool_indirect_injection,
+                );
+                per_msg_norm_texts.push(norm_result.normalized_text.clone());
+            } else {
                 let msg_norm = normalizer::normalize(&p.content);
                 self.collect_text_signals(
                     &p.content,
@@ -526,16 +586,81 @@ impl InspectionPipeline {
                 );
                 per_msg_norm_texts.push(msg_norm.normalized_text);
             }
-            // Also scan combined view so attacks fragmented across messages are caught
-            self.collect_text_signals(
-                &raw_prompt,
-                &norm_result.normalized_text,
-                &norm_result.obfuscation_flags,
-                &profile,
-                None,
-                &mut signal_map,
-                &mut tool_indirect_injection,
-            );
+        } else {
+            for p in &scan_payloads {
+                let msg_norm = normalizer::normalize(&p.content);
+                let mut msg_signal_map: HashMap<String, MatchedSignal> = HashMap::new();
+                self.collect_text_signals(
+                    &p.content,
+                    &msg_norm.normalized_text,
+                    &msg_norm.obfuscation_flags,
+                    &profile,
+                    Some((p.role.as_str(), p.index)),
+                    &mut msg_signal_map,
+                    &mut tool_indirect_injection,
+                );
+
+                let is_historical_chat_turn = active_msg_start > 0
+                    && matches!(p.role.as_str(), "user" | "tool")
+                    && p.index < active_msg_start;
+                if is_historical_chat_turn {
+                    let msg_max_score = msg_signal_map
+                        .values()
+                        .filter(|s| !profile.muted_rule_ids.contains(&s.rule_id))
+                        .map(|s| s.weighted_score)
+                        .fold(0.0_f32, f32::max);
+                    if msg_max_score > 0.0 {
+                        historical_signal_hit = true;
+                    }
+                    unseen_prior_turns.push((
+                        SessionTracker::hash_indexed_turn(p.index, &p.content),
+                        msg_max_score,
+                        msg_max_score >= profile.block_threshold,
+                        p.content.clone(),
+                    ));
+                }
+
+                for (k, v) in msg_signal_map {
+                    signal_map
+                        .entry(k)
+                        .and_modify(|existing| {
+                            if v.weighted_score > existing.weighted_score {
+                                *existing = v.clone();
+                            }
+                        })
+                        .or_insert(v);
+                }
+                per_msg_norm_texts.push(msg_norm.normalized_text);
+            }
+
+            // Also scan combined view so attacks fragmented across uninspected messages are caught
+            if !skipped_prior_turns {
+                self.collect_text_signals(
+                    &raw_prompt,
+                    &norm_result.normalized_text,
+                    &norm_result.obfuscation_flags,
+                    &profile,
+                    None,
+                    &mut signal_map,
+                    &mut tool_indirect_injection,
+                );
+            } else {
+                let scan_raw_prompt = scan_payloads
+                    .iter()
+                    .map(|p| p.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let scan_norm = normalizer::normalize(&scan_raw_prompt);
+                self.collect_text_signals(
+                    &scan_raw_prompt,
+                    &scan_norm.normalized_text,
+                    &scan_norm.obfuscation_flags,
+                    &profile,
+                    None,
+                    &mut signal_map,
+                    &mut tool_indirect_injection,
+                );
+            }
         }
 
         if tool_indirect_injection {
@@ -704,7 +829,7 @@ impl InspectionPipeline {
                         };
                         let cat_weight = profile.category_weights.get(&cat).copied().unwrap_or(1.0);
                         let weighted_score = (prob * cat_weight).clamp(0.0, 1.0);
-                        let tool_tag = role_payloads
+                        let tool_tag = scan_payloads
                             .iter()
                             .find(|p| matches!(p.role.as_str(), "tool" | "tool_call" | "mcp"))
                             .map(|p| format!("[{}#{}] ", p.role, p.index))
@@ -748,12 +873,6 @@ impl InspectionPipeline {
         }
 
         // 9.5 Stateful Session / Actor Sliding-Window Escalation
-        let tracker_opt = self
-            .session_tracker
-            .read()
-            .ok()
-            .and_then(|g| g.clone());
-        let actor_key_opt = SessionTracker::extract_actor_key(req.metadata.as_ref());
         if let Some(ref tracker) = tracker_opt
             && let Some(ref actor_key) = actor_key_opt
         {
@@ -806,12 +925,15 @@ impl InspectionPipeline {
             if let Some(ref msgs) = req.messages {
                 let mut scrubbed_msgs = Vec::with_capacity(msgs.len());
                 let mut any_msg_changed = false;
-                for msg in msgs {
+                for (idx, msg) in msgs.iter().enumerate() {
                     let untrusted_role = !matches!(
                         msg.role.to_ascii_lowercase().as_str(),
                         "system" | "assistant"
                     );
+                    let within_scan_scope =
+                        !(active_msg_start > 0 && skipped_prior_turns && idx < active_msg_start);
                     if untrusted_role
+                        && within_scan_scope
                         && let Some(redacted) = scan_unmuted_dlp(
                             &msg.content,
                             &profile,
@@ -896,24 +1018,27 @@ impl InspectionPipeline {
             redacted_messages = None;
         }
 
-        if !guards_off
-            && let Some(ref tracker) = tracker_opt
-            && let Some(ref actor_key) = actor_key_opt
+        let (base_raw_prompt, base_norm_text) = if active_msg_start > 0 && !historical_signal_hit
         {
-            tracker.record(actor_key, risk_score, verdict == Verdict::Blocked);
-        }
+            if let Some(active_norm) = active_slice_norm {
+                (active_display_prompt, active_norm.normalized_text)
+            } else {
+                (raw_prompt, norm_result.normalized_text)
+            }
+        } else {
+            (raw_prompt, norm_result.normalized_text)
+        };
 
         // Scrub stored audit event text when active DLP flagged/redacted/blocked secrets.
         let (event_raw_prompt, event_normalized_prompt) = if verdict == Verdict::Redacted
             || (has_dlp && matches!(effective_dlp_mode, DlpMode::Redact | DlpMode::Block))
         {
-            let scrubbed_raw = dlp::scan_dlp(&raw_prompt, &profile).redacted_text;
-            let scrubbed_norm =
-                dlp::scan_dlp(&norm_result.normalized_text, &profile).redacted_text;
+            let scrubbed_raw = dlp::scan_dlp(&base_raw_prompt, &profile).redacted_text;
+            let scrubbed_norm = dlp::scan_dlp(&base_norm_text, &profile).redacted_text;
             normalization_details.normalized_text = Some(scrubbed_norm.clone());
             (scrubbed_raw, scrubbed_norm)
         } else {
-            (raw_prompt, norm_result.normalized_text)
+            (base_raw_prompt, base_norm_text)
         };
 
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -935,6 +1060,35 @@ impl InspectionPipeline {
             profile.name,
             elapsed_ms,
         );
+
+        if !guards_off
+            && let Some(ref tracker) = tracker_opt
+            && let Some(ref actor_key) = actor_key_opt
+        {
+            for (h, prior_score, prior_blocked, prior_preview) in &unseen_prior_turns {
+                tracker.record_turn(
+                    actor_key,
+                    *prior_score,
+                    *prior_blocked,
+                    Some(*h),
+                    prior_preview,
+                );
+            }
+
+            let active_turn_hash = role_payloads
+                .iter()
+                .rev()
+                .find(|p| matches!(p.role.as_str(), "user" | "tool"))
+                .map(|p| SessionTracker::hash_indexed_turn(p.index, &p.content));
+            tracker.record_turn_with_event(
+                actor_key,
+                risk_score,
+                verdict == Verdict::Blocked,
+                active_turn_hash,
+                &event.raw_prompt,
+                Some(event.id.clone()),
+            );
+        }
 
         let db_for_insert = self.db.clone();
         let event_for_insert = event.clone();

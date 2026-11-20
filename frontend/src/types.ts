@@ -234,3 +234,29 @@ export interface ReviewEventRequest {
 }
 
 export type ReviewActionRequest = ReviewEventRequest;
+
+export interface SessionTurnSnapshot {
+  age_secs: number;
+  risk_score: number;
+  blocked: boolean;
+  preview?: string;
+  event_id?: string | null;
+}
+
+export interface SessionSnapshot {
+  actor_key: string;
+  last_seen_secs_ago: number;
+  turn_count: number;
+  probing_turns: number;
+  blocked_turns: number;
+  cumulative_risk: number;
+  latest_risk: number;
+  escalated: boolean;
+  turns: SessionTurnSnapshot[];
+}
+
+export interface SessionsResponse {
+  enabled: boolean;
+  window_secs: number;
+  sessions: SessionSnapshot[];
+}

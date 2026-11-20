@@ -13,15 +13,17 @@ import { ProfileManager } from './components/ProfileManager';
 import { Playground } from './components/Playground';
 import { CorpusManager } from './components/CorpusManager';
 import { SettingsPanel } from './components/SettingsPanel';
+import { SessionsPanel } from './components/SessionsPanel';
 import { BrandMark } from './components/BrandMark';
 
 import { RefreshCw } from 'lucide-react';
 
-type TabKey = 'dashboard' | 'review' | 'playground' | 'profiles' | 'corpus' | 'settings';
+type TabKey = 'dashboard' | 'review' | 'sessions' | 'playground' | 'profiles' | 'corpus' | 'settings';
 
 const TAB_ROUTES: Record<TabKey, string> = {
   dashboard: '/dashboard',
   review: '/review',
+  sessions: '/sessions',
   playground: '/playground',
   profiles: '/profiles',
   corpus: '/corpus',
@@ -31,6 +33,7 @@ const TAB_ROUTES: Record<TabKey, string> = {
 function getInitialTab(): TabKey {
   const path = window.location.pathname.toLowerCase();
   if (path.startsWith('/review')) return 'review';
+  if (path.startsWith('/sessions')) return 'sessions';
   if (path.startsWith('/playground')) return 'playground';
   if (path.startsWith('/profiles')) return 'profiles';
   if (path.startsWith('/corpus')) return 'corpus';
@@ -215,6 +218,13 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
+            className={`nav-tab-btn ${activeTab === 'sessions' ? 'active' : ''}`}
+            onClick={() => navigateTab('sessions')}
+          >
+            Sessions
+          </button>
+          <button
+            type="button"
             className={`nav-tab-btn ${activeTab === 'playground' ? 'active' : ''}`}
             onClick={() => navigateTab('playground')}
           >
@@ -306,6 +316,13 @@ export const App: React.FC = () => {
             activeProfileId={activeProfileId}
             onSelectEvent={(ev) => setSelectedEventForDrawer(ev)}
             onEventUpdated={handleEventUpdated}
+          />
+        )}
+
+        {activeTab === 'sessions' && (
+          <SessionsPanel
+            events={events}
+            onSelectEvent={(ev) => setSelectedEventForDrawer(ev)}
           />
         )}
 

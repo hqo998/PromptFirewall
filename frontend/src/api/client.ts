@@ -11,6 +11,7 @@ import {
   RuntimeSettingsPatch,
   RuntimeSettingsView,
   SecurityEvent,
+  SessionsResponse,
   UpstreamProbeResult,
 } from '../types';
 
@@ -108,6 +109,8 @@ export const api = {
     if (params?.sort_dir) q.set('sort_dir', params.sort_dir);
     return fetchJson<{ events: SecurityEvent[]; total: number }>(`/api/events?${q.toString()}`);
   },
+  getEvent: (id: string) =>
+    fetchJson<SecurityEvent>(`/api/events/${encodeURIComponent(id)}`),
 
   // Review & False-Positive Refinement
   reviewEvent: (id: string, req: ReviewEventRequest) => {
@@ -175,5 +178,17 @@ export const api = {
   testUpstream: () =>
     fetchJson<UpstreamProbeResult>('/api/settings/test-upstream', {
       method: 'POST',
+    }),
+
+  // Multi-turn Sessions
+  getSessions: () => fetchJson<SessionsResponse>('/api/sessions'),
+  resetSession: (actorKey: string) =>
+    fetchJson<{ success: boolean; actor_key: string }>(
+      `/api/sessions/${encodeURIComponent(actorKey)}`,
+      { method: 'DELETE' }
+    ),
+  clearSessions: () =>
+    fetchJson<{ success: boolean; cleared: number }>('/api/sessions', {
+      method: 'DELETE',
     }),
 };

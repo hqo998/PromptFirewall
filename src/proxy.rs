@@ -35,6 +35,60 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Merge OpenAI-style `user` field and proxy headers (`x-session-id`, `x-forwarded-for`,
+/// `x-real-ip`) into `payload.metadata` when missing so `SessionTracker` can track proxy chats.
+fn build_proxy_metadata(headers: &HeaderMap, payload: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut map = payload
+        .get("metadata")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+
+    if !map.contains_key("session_id")
+        && let Some(sid) = ["session_id", "chat_id", "conversation_id"]
+            .iter()
+            .find_map(|k| {
+                payload
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| header_str(headers, "x-session-id"))
+            .or_else(|| header_str(headers, "x-chat-id"))
+    {
+        map.insert("session_id".to_string(), serde_json::Value::String(sid));
+    }
+
+    if !map.contains_key("user_id")
+        && let Some(user) = payload
+            .get("user")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        map.insert(
+            "user_id".to_string(),
+            serde_json::Value::String(user.to_string()),
+        );
+    }
+
+    if !map.contains_key("source_ip")
+        && let Some(ip) = header_str(headers, "x-forwarded-for")
+            .and_then(|raw| raw.split(',').next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .or_else(|| header_str(headers, "x-real-ip"))
+    {
+        map.insert("source_ip".to_string(), serde_json::Value::String(ip));
+    }
+
+    if map.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(map))
+    }
+}
+
 fn build_upstream_endpoint(base: &str, suffix: &str) -> String {
     let trimmed = base
         .trim()
@@ -535,6 +589,8 @@ pub async fn chat_completions_proxy_handler(
         .get("tool_calls")
         .and_then(|v| serde_json::from_value::<Vec<ToolCallPayload>>(v.clone()).ok());
 
+    let metadata = build_proxy_metadata(&headers, &payload);
+
     let inspect_req = InspectRequest {
         prompt: payload
             .get("prompt")
@@ -542,7 +598,7 @@ pub async fn chat_completions_proxy_handler(
             .map(str::to_string),
         messages: all_messages,
         profile: profile_header.clone(),
-        metadata: payload.get("metadata").cloned(),
+        metadata,
         tool_calls,
         mcp_request: payload.get("mcp_request").cloned(),
         dlp_mode: dlp_mode_override,

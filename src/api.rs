@@ -919,6 +919,75 @@ async fn spa_fallback_handler(
 }
 
 // -----------------------------------------------------------------------------
+// Session Tracking Handlers
+// -----------------------------------------------------------------------------
+
+#[derive(serde::Serialize)]
+pub struct SessionsResponse {
+    pub enabled: bool,
+    pub window_secs: u64,
+    pub sessions: Vec<crate::engine::session::SessionSnapshot>,
+}
+
+async fn list_sessions_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.current_config();
+    match state.pipeline.session_tracker() {
+        Some(tracker) => (
+            StatusCode::OK,
+            Json(SessionsResponse {
+                enabled: true,
+                window_secs: tracker.window_secs(),
+                sessions: tracker.list_sessions(),
+            }),
+        ),
+        None => (
+            StatusCode::OK,
+            Json(SessionsResponse {
+                enabled: false,
+                window_secs: cfg.session_window_secs,
+                sessions: Vec::new(),
+            }),
+        ),
+    }
+}
+
+async fn reset_session_handler(
+    State(state): State<AppState>,
+    Path(actor_key): Path<String>,
+) -> impl IntoResponse {
+    let Some(tracker) = state.pipeline.session_tracker() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Session tracking is disabled" })),
+        );
+    };
+
+    if tracker.reset_session(&actor_key) {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "success": true, "actor_key": actor_key })),
+        )
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Session not found", "actor_key": actor_key })),
+        )
+    }
+}
+
+async fn clear_sessions_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let removed = state
+        .pipeline
+        .session_tracker()
+        .map(|t| t.clear_all())
+        .unwrap_or(0);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "success": true, "cleared": removed })),
+    )
+}
+
+// -----------------------------------------------------------------------------
 // Router Assembly
 // -----------------------------------------------------------------------------
 
@@ -948,6 +1017,11 @@ pub fn create_router(state: AppState) -> Router {
         )
         .route("/api/profiles/{id}/activate", post(activate_profile_handler))
         .route("/api/rule-stats", get(rule_stats_handler))
+        .route(
+            "/api/sessions",
+            get(list_sessions_handler).delete(clear_sessions_handler),
+        )
+        .route("/api/sessions/{actor_key}", delete(reset_session_handler))
         .route(
             "/api/settings",
             get(get_settings_handler).put(update_settings_handler),

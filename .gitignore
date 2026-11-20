@@ -7,3 +7,4 @@ frontend/node_modules/
 prompt_firewall.db*
 graphify-out/
 __pycache__/
+frontend/dist/*
