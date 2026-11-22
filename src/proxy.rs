@@ -3,27 +3,42 @@ use crate::config::Config;
 use crate::engine::dlp::{self, DlpScanResult};
 use crate::engine::pipeline::InspectionPipeline;
 use crate::models::{
-    ChatMessage, DlpMode, InspectRequest, OutputInspectRequest, RiskProfile, ToolCallPayload,
-    Verdict,
+    ChatMessage, DlpMode, InspectRequest, MatchedSignal, OutputInspectRequest, RiskProfile,
+    ToolCallPayload, Verdict,
 };
+use crate::rate_limit::{PeerIp, resolve_client_ip};
+use crate::telemetry::Telemetry;
 use axum::{
+    Extension, Json,
     body::{Body, Bytes},
     extract::State,
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    Json,
 };
 use futures_util::{Stream, StreamExt};
 use serde_json::json;
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const MAX_UPSTREAM_ERROR_BYTES: usize = 64 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+const STREAM_TAIL_BYTES: usize = 4096;
 
 static PROXY_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn proxy_http_client() -> &'static reqwest::Client {
-    PROXY_HTTP_CLIENT.get_or_init(reqwest::Client::new)
+    PROXY_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(16)
+            .build()
+            .expect("valid proxy HTTP client")
+    })
 }
 
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -35,9 +50,14 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Merge OpenAI-style `user` field and proxy headers (`x-session-id`, `x-forwarded-for`,
-/// `x-real-ip`) into `payload.metadata` when missing so `SessionTracker` can track proxy chats.
-fn build_proxy_metadata(headers: &HeaderMap, payload: &serde_json::Value) -> Option<serde_json::Value> {
+/// Merge OpenAI-style `user` field, `x-session-id`, and trusted-proxy-resolved client IP into
+/// `payload.metadata` when missing so `SessionTracker` can track proxy chats safely.
+fn build_proxy_metadata(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+    payload: &serde_json::Value,
+) -> Option<serde_json::Value> {
     let mut map = payload
         .get("metadata")
         .and_then(|v| v.as_object())
@@ -75,11 +95,9 @@ fn build_proxy_metadata(headers: &HeaderMap, payload: &serde_json::Value) -> Opt
     }
 
     if !map.contains_key("source_ip")
-        && let Some(ip) = header_str(headers, "x-forwarded-for")
-            .and_then(|raw| raw.split(',').next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-            .or_else(|| header_str(headers, "x-real-ip"))
+        && let Some(ip) = resolve_client_ip(peer_ip, headers, trusted_proxies)
     {
-        map.insert("source_ip".to_string(), serde_json::Value::String(ip));
+        map.insert("source_ip".to_string(), serde_json::Value::String(ip.to_string()));
     }
 
     if map.is_empty() {
@@ -116,7 +134,7 @@ fn resolve_upstream_auth(headers: &HeaderMap, config: &Config) -> Option<String>
             }
         });
 
-    if config.firewall_api_key.is_some() {
+    if config.firewall_api_key.is_some() || config.firewall_admin_key.is_some() {
         configured
     } else {
         incoming.or(configured)
@@ -142,6 +160,7 @@ fn extract_openai_text_content(val: &serde_json::Value) -> String {
 fn rewrite_openai_messages_redactions(
     payload: &mut serde_json::Value,
     redacted_msgs: &[ChatMessage],
+    profile: &RiskProfile,
 ) {
     let Some(arr) = payload.get_mut("messages").and_then(|v| v.as_array_mut()) else {
         return;
@@ -150,17 +169,37 @@ fn rewrite_openai_messages_redactions(
         let Some(obj) = msg_val.as_object_mut() else {
             continue;
         };
-        if let Some(orig_val) = obj.get("content")
-            && matches!(
-                orig_val,
-                serde_json::Value::String(_) | serde_json::Value::Array(_)
-            )
-            && extract_openai_text_content(orig_val) != scrubbed.content
-        {
-            obj.insert(
-                "content".to_string(),
-                serde_json::Value::String(scrubbed.content.clone()),
-            );
+        let Some(orig_val) = obj.get_mut("content") else {
+            continue;
+        };
+        match orig_val {
+            serde_json::Value::String(orig_str) => {
+                if *orig_str != scrubbed.content {
+                    *orig_str = scrubbed.content.clone();
+                }
+            }
+            serde_json::Value::Array(items) => {
+                // Preserve multimodal structure (such as `image_url` parts) while redacting text parts in place.
+                for item in items.iter_mut() {
+                    if let Some(s) = item.as_str() {
+                        let dlp_res = dlp::scan_dlp(s, profile);
+                        if dlp_res.changed {
+                            *item = serde_json::Value::String(dlp_res.redacted_text);
+                        }
+                    } else if let Some(part_obj) = item.as_object_mut()
+                        && let Some(text_str) = part_obj.get("text").and_then(|t| t.as_str())
+                    {
+                        let dlp_res = dlp::scan_dlp(text_str, profile);
+                        if dlp_res.changed {
+                            part_obj.insert(
+                                "text".to_string(),
+                                serde_json::Value::String(dlp_res.redacted_text),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -241,9 +280,15 @@ struct SseProxyState {
     raw_line_buf: Vec<u8>,
     pending_delta: String,
     history_tail: String,
+    tool_call_tail: String,
     last_template: Option<serde_json::Value>,
     queued_frames: VecDeque<Bytes>,
     done: bool,
+    stream_redacted: bool,
+    redacted_audit_tail: String,
+    redacted_signals: Vec<MatchedSignal>,
+    stream_started: Instant,
+    telemetry: Arc<Telemetry>,
     pipeline: Arc<InspectionPipeline>,
     profile: RiskProfile,
     effective_dlp_mode: DlpMode,
@@ -252,6 +297,51 @@ struct SseProxyState {
 }
 
 impl SseProxyState {
+    fn has_unmuted_dlp(&self, dlp_res: &DlpScanResult) -> bool {
+        dlp_res.changed
+            && dlp_res
+                .signals
+                .iter()
+                .any(|s| !self.profile.muted_rule_ids.contains(&s.rule_id))
+    }
+
+    fn record_redacted_hit(&mut self, dlp_res: &DlpScanResult) {
+        self.stream_redacted = true;
+        append_bounded_tail(
+            &mut self.redacted_audit_tail,
+            &dlp_res.redacted_text,
+            STREAM_TAIL_BYTES,
+        );
+        for sig in &dlp_res.signals {
+            if !self.profile.muted_rule_ids.contains(&sig.rule_id)
+                && !self
+                    .redacted_signals
+                    .iter()
+                    .any(|existing| existing.rule_id == sig.rule_id)
+            {
+                self.redacted_signals.push(sig.clone());
+            }
+        }
+    }
+
+    fn spawn_redaction_audit_if_needed(&mut self) {
+        if !self.stream_redacted {
+            return;
+        }
+        self.stream_redacted = false;
+        self.telemetry.inc_sse_redaction();
+        let pipeline = self.pipeline.clone();
+        let text = std::mem::take(&mut self.redacted_audit_tail);
+        let profile = self.profile.clone();
+        let signals = std::mem::take(&mut self.redacted_signals);
+        let latency_ms = self.stream_started.elapsed().as_secs_f64() * 1000.0;
+        tokio::spawn(async move {
+            pipeline
+                .record_output_redaction_event(text, &profile, signals, latency_ms)
+                .await;
+        });
+    }
+
     fn scan_unmuted_guards(&self, text: &str) -> (DlpScanResult, bool, bool) {
         let guards_off = self.profile.is_guards_off();
         let run_dlp = self.effective_dlp_mode != DlpMode::Off;
@@ -263,15 +353,62 @@ impl SseProxyState {
             self.canary_tokens.as_deref(),
         );
         guard_signals.retain(|s| !self.profile.muted_rule_ids.contains(&s.rule_id));
-        let dlp_hit = dlp_res.changed
-            && dlp_res
-                .signals
-                .iter()
-                .any(|s| !self.profile.muted_rule_ids.contains(&s.rule_id));
+        let dlp_hit = self.has_unmuted_dlp(&dlp_res);
         let should_block = !guards_off
             && (!guard_signals.is_empty()
                 || (self.effective_dlp_mode == DlpMode::Block && dlp_hit));
         (dlp_res, dlp_hit, should_block)
+    }
+
+    fn inspect_tool_call_obj(
+        &mut self,
+        fn_obj: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> bool {
+        let name = fn_obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_default();
+        if !name.is_empty() {
+            append_bounded_tail(&mut self.tool_call_tail, &name, STREAM_TAIL_BYTES);
+        }
+
+        let args = fn_obj
+            .get("arguments")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_default();
+        if !args.is_empty() {
+            append_bounded_tail(&mut self.tool_call_tail, &args, STREAM_TAIL_BYTES);
+        }
+
+        if name.is_empty() && args.is_empty() {
+            return true;
+        }
+
+        let (_, _, should_block) = self.scan_unmuted_guards(&self.tool_call_tail);
+        if should_block {
+            let snapshot = self.tool_call_tail.clone();
+            self.pending_delta.clear();
+            self.queue_termination_and_audit(snapshot);
+            return false;
+        }
+
+        if !self.profile.is_guards_off()
+            && self.effective_dlp_mode == DlpMode::Redact
+            && !args.is_empty()
+        {
+            let dlp_res = dlp::scan_dlp(&args, &self.profile);
+            if self.has_unmuted_dlp(&dlp_res) {
+                self.record_redacted_hit(&dlp_res);
+                fn_obj.insert(
+                    "arguments".to_string(),
+                    serde_json::Value::String(dlp_res.redacted_text),
+                );
+            }
+        }
+
+        true
     }
 
     fn flush_pending(&mut self) -> bool {
@@ -288,6 +425,7 @@ impl SseProxyState {
         }
 
         let to_emit = if !guards_off && self.effective_dlp_mode == DlpMode::Redact && dlp_hit {
+            self.record_redacted_hit(&dlp_res);
             dlp_res.redacted_text
         } else {
             std::mem::take(&mut self.pending_delta)
@@ -301,6 +439,8 @@ impl SseProxyState {
     }
 
     fn queue_termination_and_audit(&mut self, tail_snapshot: String) {
+        self.stream_redacted = false;
+        self.telemetry.inc_sse_block();
         for frame in build_sse_filter_termination(self.last_template.as_ref()) {
             self.queued_frames.push_back(frame);
         }
@@ -342,6 +482,7 @@ impl SseProxyState {
         let data = rest.trim();
         if data == "[DONE]" {
             if self.flush_pending() {
+                self.spawn_redaction_audit_if_needed();
                 self.queued_frames
                     .push_back(Bytes::from_static(b"data: [DONE]\n\n"));
                 self.done = true;
@@ -349,13 +490,50 @@ impl SseProxyState {
             return;
         }
 
-        let Ok(chunk_json) = serde_json::from_str::<serde_json::Value>(data) else {
+        let Ok(mut chunk_json) = serde_json::from_str::<serde_json::Value>(data) else {
             self.queued_frames
                 .push_back(Bytes::from(format!("data: {}\n\n", data)));
             return;
         };
 
         self.last_template = Some(chunk_json.clone());
+
+        // Inspect assistant `delta.tool_calls` and `delta.function_call` when present
+        if let Some(choices) = chunk_json
+            .get_mut("choices")
+            .and_then(|c| c.as_array_mut())
+            && let Some(delta_obj) = choices
+                .first_mut()
+                .and_then(|c| c.get_mut("delta"))
+                .and_then(|d| d.as_object_mut())
+        {
+            let mut tc_indices_ok = true;
+            if let Some(tool_calls) = delta_obj
+                .get_mut("tool_calls")
+                .and_then(|t| t.as_array_mut())
+            {
+                for tc in tool_calls.iter_mut() {
+                    if let Some(fn_obj) =
+                        tc.get_mut("function").and_then(|f| f.as_object_mut())
+                        && !self.inspect_tool_call_obj(fn_obj)
+                    {
+                        tc_indices_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !tc_indices_ok {
+                return;
+            }
+            if let Some(fn_obj) = delta_obj
+                .get_mut("function_call")
+                .and_then(|f| f.as_object_mut())
+                && !self.inspect_tool_call_obj(fn_obj)
+            {
+                return;
+            }
+        }
+
         let first_choice = chunk_json
             .get("choices")
             .and_then(|c| c.as_array())
@@ -368,11 +546,12 @@ impl SseProxyState {
         let delta_text = first_choice
             .and_then(|c| c.get("delta"))
             .and_then(|d| d.get("content"))
-            .and_then(|s| s.as_str());
+            .and_then(|s| s.as_str())
+            .map(str::to_string);
 
         if let Some(text) = delta_text {
-            append_bounded_tail(&mut self.history_tail, text, 2048);
-            self.pending_delta.push_str(text);
+            append_bounded_tail(&mut self.history_tail, &text, 2048);
+            self.pending_delta.push_str(&text);
 
             let (_, _, should_block) = self.scan_unmuted_guards(&self.history_tail);
             if should_block {
@@ -391,12 +570,8 @@ impl SseProxyState {
             } else {
                 if self.effective_dlp_mode == DlpMode::Redact {
                     let dlp_res = dlp::scan_dlp(&self.pending_delta, &self.profile);
-                    let unmuted_hit = dlp_res.changed
-                        && dlp_res
-                            .signals
-                            .iter()
-                            .any(|s| !self.profile.muted_rule_ids.contains(&s.rule_id));
-                    if unmuted_hit {
+                    if self.has_unmuted_dlp(&dlp_res) {
+                        self.record_redacted_hit(&dlp_res);
                         self.pending_delta = dlp_res.redacted_text;
                     }
                 }
@@ -448,33 +623,58 @@ impl SseProxyState {
     }
 }
 
+/// Read an upstream HTTP response body up to `max_bytes`, aborting cleanly on oversized payloads.
+async fn read_bounded_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if let Some(len) = resp.content_length()
+        && (len as usize) > max_bytes
+    {
+        return Err("Upstream response exceeded configured byte limit");
+    }
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|_| "Upstream response stream read failed")?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("Upstream response exceeded configured byte limit");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// Returns the trimmed upstream base URL or a 503 OpenAI-style error response if unset.
-fn require_upstream_base_url(cfg: &Config) -> Result<&str, Response> {
+fn require_upstream_base_url(cfg: &Config) -> Result<&str, Box<Response>> {
     cfg.upstream_llm_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "error": {
-                        "message": "UPSTREAM_LLM_URL is not configured on this Prompt Firewall instance",
-                        "type": "service_unavailable",
-                        "code": "upstream_not_configured"
-                    }
-                })),
+            Box::new(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": {
+                            "message": "UPSTREAM_LLM_URL is not configured on this Prompt Firewall instance",
+                            "type": "service_unavailable",
+                            "code": "upstream_not_configured"
+                        }
+                    })),
+                )
+                    .into_response(),
             )
-                .into_response()
         })
 }
 
 fn upstream_unreachable_response(err: impl std::fmt::Display) -> Response {
+    tracing::warn!("Upstream LLM request failed: {}", err);
     (
         StatusCode::BAD_GATEWAY,
         Json(json!({
             "error": {
-                "message": format!("Upstream LLM request failed: {}", err),
+                "message": "Upstream LLM service unavailable",
                 "type": "upstream_error",
                 "code": "upstream_unreachable"
             }
@@ -483,25 +683,102 @@ fn upstream_unreachable_response(err: impl std::fmt::Display) -> Response {
         .into_response()
 }
 
+fn bad_gateway_response(message: &str, code: &str) -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({
+            "error": {
+                "message": message,
+                "type": "upstream_error",
+                "code": code
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn output_blocked_response(out_res: &crate::models::OutputInspectResponse) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": {
+                "message": "Assistant output blocked by Prompt Firewall",
+                "type": "firewall_blocked",
+                "code": "output_blocked",
+                "event_id": out_res.event_id,
+                "primary_category": out_res.primary_category,
+                "matched_signals": out_res.matched_signals
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Inspect a mutable JSON text field via `pipeline.inspect_output`, returning `Err(Response)`
+/// on block or writing the redacted replacement back into `slot` when `Verdict::Redacted`.
+#[allow(clippy::too_many_arguments)]
+async fn inspect_and_redact_text_slot(
+    pipeline: &InspectionPipeline,
+    text: String,
+    profile_header: &Option<String>,
+    dlp_mode_override: Option<DlpMode>,
+    system_prompt: &Option<String>,
+    canary_tokens: &Option<Vec<String>>,
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    field_key: &str,
+) -> Result<(), Box<Response>> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    let out_res = pipeline
+        .inspect_output(OutputInspectRequest {
+            text,
+            profile: profile_header.clone(),
+            dlp_mode: dlp_mode_override,
+            system_prompt: system_prompt.clone(),
+            canary_tokens: canary_tokens.clone(),
+            metadata: None,
+        })
+        .await;
+
+    if out_res.verdict == Verdict::Blocked {
+        return Err(Box::new(output_blocked_response(&out_res)));
+    }
+    if out_res.verdict == Verdict::Redacted
+        && let Some(redacted) = out_res.redacted_text
+    {
+        obj.insert(
+            field_key.to_string(),
+            serde_json::Value::String(redacted),
+        );
+    }
+    Ok(())
+}
+
 async fn relay_upstream_error(upstream_resp: reqwest::Response) -> Response {
     let status =
         StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let body_text = upstream_resp.text().await.unwrap_or_default();
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body_text) {
+    let body_bytes = match read_bounded_bytes(upstream_resp, MAX_UPSTREAM_ERROR_BYTES).await {
+        Ok(b) => b,
+        Err(msg) => return bad_gateway_response(msg, "upstream_error_too_large"),
+    };
+    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
         return (status, Json(parsed)).into_response();
     }
+    let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
     (status, body_text).into_response()
 }
 
 pub async fn chat_completions_proxy_handler(
     State(state): State<AppState>,
+    peer_ip: Option<Extension<PeerIp>>,
     headers: HeaderMap,
     Json(mut payload): Json<serde_json::Value>,
 ) -> Response {
     let live_cfg = state.current_config();
     let raw_base_url = match require_upstream_base_url(&live_cfg) {
         Ok(url) => url,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let profile_header = header_str(&headers, "x-firewall-profile");
@@ -589,7 +866,12 @@ pub async fn chat_completions_proxy_handler(
         .get("tool_calls")
         .and_then(|v| serde_json::from_value::<Vec<ToolCallPayload>>(v.clone()).ok());
 
-    let metadata = build_proxy_metadata(&headers, &payload);
+    let metadata = build_proxy_metadata(
+        peer_ip.and_then(|e| e.0.0),
+        &headers,
+        &live_cfg.trusted_proxies,
+        &payload,
+    );
 
     let inspect_req = InspectRequest {
         prompt: payload
@@ -622,10 +904,41 @@ pub async fn chat_completions_proxy_handler(
             .into_response();
     }
 
+    let db_for_prof = state.db.clone();
+    let req_prof_name = profile_header.clone();
+    let resolved_profile = tokio::task::spawn_blocking(move || {
+        req_prof_name
+            .as_deref()
+            .and_then(|p| db_for_prof.get_profile(p).ok().flatten())
+            .unwrap_or_else(|| {
+                db_for_prof
+                    .get_active_profile()
+                    .unwrap_or_else(|_| RiskProfile::default_preset())
+            })
+    })
+    .await
+    .unwrap_or_else(|_| RiskProfile::default_preset());
+
     if inbound.verdict == Verdict::Redacted
         && let Some(ref scrubbed_msgs) = inbound.redacted_messages
     {
-        rewrite_openai_messages_redactions(&mut payload, scrubbed_msgs);
+        rewrite_openai_messages_redactions(&mut payload, scrubbed_msgs, &resolved_profile);
+    }
+
+    if let Err(ssrf_msg) =
+        crate::ssrf::validate_upstream_url(raw_base_url, &live_cfg.upstream_allowed_hosts).await
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": {
+                    "message": ssrf_msg,
+                    "type": "invalid_request_error",
+                    "code": "upstream_forbidden"
+                }
+            })),
+        )
+            .into_response();
     }
 
     let upstream_url = build_upstream_endpoint(raw_base_url, "chat/completions");
@@ -640,40 +953,38 @@ pub async fn chat_completions_proxy_handler(
 
     let upstream_resp = match req_builder.send().await {
         Ok(resp) => resp,
-        Err(err) => return upstream_unreachable_response(err),
+        Err(err) => {
+            state.telemetry.inc_upstream_error();
+            return upstream_unreachable_response(err);
+        }
     };
 
     let upstream_status = upstream_resp.status();
     if !upstream_status.is_success() {
+        state.telemetry.inc_upstream_error();
         return relay_upstream_error(upstream_resp).await;
     }
 
-    let resolved_profile = profile_header
-        .as_deref()
-        .and_then(|p| state.db.get_profile(p).ok().flatten())
-        .unwrap_or_else(|| {
-            state
-                .db
-                .get_active_profile()
-                .unwrap_or_else(|_| RiskProfile::default_preset())
-        });
     let effective_dlp_mode = dlp_mode_override.unwrap_or(resolved_profile.dlp_mode);
 
     if !is_stream {
-        let mut upstream_json = match upstream_resp.json::<serde_json::Value>().await {
+        let max_bytes = live_cfg.max_upstream_response_bytes.max(1024);
+        let body_bytes = match read_bounded_bytes(upstream_resp, max_bytes).await {
+            Ok(b) => b,
+            Err(msg) => {
+                state.telemetry.inc_upstream_error();
+                return bad_gateway_response(msg, "upstream_response_too_large");
+            }
+        };
+        let mut upstream_json = match serde_json::from_slice::<serde_json::Value>(&body_bytes) {
             Ok(v) => v,
             Err(err) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({
-                        "error": {
-                            "message": format!("Invalid upstream JSON response: {}", err),
-                            "type": "upstream_error",
-                            "code": "invalid_upstream_json"
-                        }
-                    })),
-                )
-                    .into_response();
+                state.telemetry.inc_upstream_error();
+                tracing::warn!("Invalid upstream JSON response: {}", err);
+                return bad_gateway_response(
+                    "Invalid JSON response from upstream LLM",
+                    "invalid_upstream_json",
+                );
             }
         };
 
@@ -682,61 +993,133 @@ pub async fn chat_completions_proxy_handler(
             .and_then(|c| c.as_array_mut())
         {
             for choice in choices {
-                let maybe_content = choice
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| c.as_str())
-                    .map(str::to_string)
-                    .or_else(|| choice.get("text").and_then(|t| t.as_str()).map(str::to_string));
-
-                let Some(text) = maybe_content else {
-                    continue;
-                };
-                if text.trim().is_empty() {
-                    continue;
-                }
-
-                let out_res = state
-                    .pipeline
-                    .inspect_output(OutputInspectRequest {
-                        text,
-                        profile: profile_header.clone(),
-                        dlp_mode: dlp_mode_override,
-                        system_prompt: system_prompt.clone(),
-                        canary_tokens: canary_tokens.clone(),
-                        metadata: None,
-                    })
-                    .await;
-
-                if out_res.verdict == Verdict::Blocked {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({
-                            "error": {
-                                "message": "Assistant output blocked by Prompt Firewall",
-                                "type": "firewall_blocked",
-                                "code": "output_blocked",
-                                "event_id": out_res.event_id,
-                                "primary_category": out_res.primary_category,
-                                "matched_signals": out_res.matched_signals
-                            }
-                        })),
-                    )
-                        .into_response();
-                }
-
-                if out_res.verdict == Verdict::Redacted
-                    && let Some(redacted) = out_res.redacted_text
-                {
-                    if let Some(msg_obj) = choice.get_mut("message").and_then(|m| m.as_object_mut())
+                if let Some(msg_obj) = choice.get_mut("message").and_then(|m| m.as_object_mut()) {
+                    if let Some(text) = msg_obj
+                        .get("content")
+                        .and_then(|c| c.as_str())
+                        .map(str::to_string)
+                        && let Err(resp) = inspect_and_redact_text_slot(
+                            &state.pipeline,
+                            text,
+                            &profile_header,
+                            dlp_mode_override,
+                            &system_prompt,
+                            &canary_tokens,
+                            msg_obj,
+                            "content",
+                        )
+                        .await
                     {
-                        msg_obj.insert(
-                            "content".to_string(),
-                            serde_json::Value::String(redacted),
-                        );
-                    } else if let Some(choice_obj) = choice.as_object_mut() {
-                        choice_obj.insert("text".to_string(), serde_json::Value::String(redacted));
+                        return *resp;
                     }
+
+                    if let Some(tool_calls) = msg_obj
+                        .get_mut("tool_calls")
+                        .and_then(|t| t.as_array_mut())
+                    {
+                        for tc in tool_calls.iter_mut() {
+                            if let Some(fn_obj) =
+                                tc.get_mut("function").and_then(|f| f.as_object_mut())
+                            {
+                                if let Some(fn_name) = fn_obj
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                                    && let Err(resp) = inspect_and_redact_text_slot(
+                                        &state.pipeline,
+                                        fn_name,
+                                        &profile_header,
+                                        dlp_mode_override,
+                                        &system_prompt,
+                                        &canary_tokens,
+                                        fn_obj,
+                                        "name",
+                                    )
+                                    .await
+                                {
+                                    return *resp;
+                                }
+                                if let Some(fn_args) = fn_obj
+                                    .get("arguments")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                                    && let Err(resp) = inspect_and_redact_text_slot(
+                                        &state.pipeline,
+                                        fn_args,
+                                        &profile_header,
+                                        dlp_mode_override,
+                                        &system_prompt,
+                                        &canary_tokens,
+                                        fn_obj,
+                                        "arguments",
+                                    )
+                                    .await
+                                {
+                                    return *resp;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(fn_obj) = msg_obj
+                        .get_mut("function_call")
+                        .and_then(|f| f.as_object_mut())
+                    {
+                        if let Some(fn_name) = fn_obj
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            && let Err(resp) = inspect_and_redact_text_slot(
+                                &state.pipeline,
+                                fn_name,
+                                &profile_header,
+                                dlp_mode_override,
+                                &system_prompt,
+                                &canary_tokens,
+                                fn_obj,
+                                "name",
+                            )
+                            .await
+                        {
+                            return *resp;
+                        }
+                        if let Some(fn_args) = fn_obj
+                            .get("arguments")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            && let Err(resp) = inspect_and_redact_text_slot(
+                                &state.pipeline,
+                                fn_args,
+                                &profile_header,
+                                dlp_mode_override,
+                                &system_prompt,
+                                &canary_tokens,
+                                fn_obj,
+                                "arguments",
+                            )
+                            .await
+                        {
+                            return *resp;
+                        }
+                    }
+                } else if let Some(choice_obj) = choice.as_object_mut()
+                    && let Some(text) = choice_obj
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string)
+                    && let Err(resp) = inspect_and_redact_text_slot(
+                        &state.pipeline,
+                        text,
+                        &profile_header,
+                        dlp_mode_override,
+                        &system_prompt,
+                        &canary_tokens,
+                        choice_obj,
+                        "text",
+                    )
+                    .await
+                {
+                    return *resp;
                 }
             }
         }
@@ -749,9 +1132,15 @@ pub async fn chat_completions_proxy_handler(
         raw_line_buf: Vec::new(),
         pending_delta: String::new(),
         history_tail: String::new(),
+        tool_call_tail: String::new(),
         last_template: None,
         queued_frames: VecDeque::new(),
         done: false,
+        stream_redacted: false,
+        redacted_audit_tail: String::new(),
+        redacted_signals: Vec::new(),
+        stream_started: Instant::now(),
+        telemetry: state.telemetry.clone(),
         pipeline: state.pipeline.clone(),
         profile: resolved_profile,
         effective_dlp_mode,
@@ -771,18 +1160,41 @@ pub async fn chat_completions_proxy_handler(
                 Some(Ok(chunk)) => {
                     st.raw_line_buf.extend_from_slice(&chunk);
                     while let Some(nl_pos) = st.raw_line_buf.iter().position(|&b| b == b'\n') {
+                        if nl_pos > MAX_SSE_LINE_BYTES {
+                            st.raw_line_buf.clear();
+                            tracing::warn!(
+                                "SSE line exceeded {} bytes limit; terminating stream",
+                                MAX_SSE_LINE_BYTES
+                            );
+                            st.queue_termination_and_audit(
+                                "[oversized SSE line terminated]".to_string(),
+                            );
+                            break;
+                        }
                         let line_bytes: Vec<u8> = st.raw_line_buf.drain(..=nl_pos).collect();
                         let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
                         st.process_sse_line(&line);
                     }
+                    if !st.done && st.raw_line_buf.len() > MAX_SSE_LINE_BYTES {
+                        st.raw_line_buf.clear();
+                        tracing::warn!(
+                            "SSE partial line buffer exceeded {} bytes limit; terminating stream",
+                            MAX_SSE_LINE_BYTES
+                        );
+                        st.queue_termination_and_audit(
+                            "[oversized SSE buffer terminated]".to_string(),
+                        );
+                    }
                 }
                 Some(Err(_)) | None => {
-                    if !st.raw_line_buf.is_empty() {
+                    if !st.done && !st.raw_line_buf.is_empty() {
                         let rem = std::mem::take(&mut st.raw_line_buf);
                         let line = String::from_utf8_lossy(&rem);
                         st.process_sse_line(&line);
                     }
-                    let _ = st.flush_pending();
+                    if !st.done && st.flush_pending() {
+                        st.spawn_redaction_audit_if_needed();
+                    }
                     st.done = true;
                 }
             }
@@ -815,6 +1227,15 @@ pub async fn test_upstream_handler(
         }));
     };
 
+    if let Err(ssrf_msg) =
+        crate::ssrf::validate_upstream_url(raw_base, &live_cfg.upstream_allowed_hosts).await
+    {
+        return Json(json!({
+            "ok": false,
+            "message": ssrf_msg,
+        }));
+    }
+
     let probe_url = build_upstream_endpoint(raw_base, "models");
     let start = std::time::Instant::now();
     let mut req = proxy_http_client()
@@ -826,6 +1247,9 @@ pub async fn test_upstream_handler(
 
     match req.send().await {
         Ok(resp) => {
+            if !resp.status().is_success() {
+                state.telemetry.inc_upstream_error();
+            }
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
             let status = resp.status().as_u16();
             Json(json!({
@@ -841,12 +1265,14 @@ pub async fn test_upstream_handler(
             }))
         }
         Err(err) => {
+            state.telemetry.inc_upstream_error();
+            tracing::warn!("Upstream LLM connection test failed: {}", err);
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
             Json(json!({
                 "ok": false,
                 "target_url": probe_url,
                 "latency_ms": latency_ms,
-                "message": format!("Connection failed: {}", err),
+                "message": "Connection to upstream LLM failed",
             }))
         }
     }
@@ -860,8 +1286,24 @@ pub async fn models_proxy_handler(
     let live_cfg = state.current_config();
     let raw_base_url = match require_upstream_base_url(&live_cfg) {
         Ok(url) => url,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
+
+    if let Err(ssrf_msg) =
+        crate::ssrf::validate_upstream_url(raw_base_url, &live_cfg.upstream_allowed_hosts).await
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": {
+                    "message": ssrf_msg,
+                    "type": "invalid_request_error",
+                    "code": "upstream_forbidden"
+                }
+            })),
+        )
+            .into_response();
+    }
 
     let upstream_url = build_upstream_endpoint(raw_base_url, "models");
     let mut req_builder = proxy_http_client()
@@ -874,25 +1316,35 @@ pub async fn models_proxy_handler(
 
     let upstream_resp = match req_builder.send().await {
         Ok(resp) => resp,
-        Err(err) => return upstream_unreachable_response(err),
+        Err(err) => {
+            state.telemetry.inc_upstream_error();
+            return upstream_unreachable_response(err);
+        }
     };
 
     if !upstream_resp.status().is_success() {
+        state.telemetry.inc_upstream_error();
         return relay_upstream_error(upstream_resp).await;
     }
 
-    match upstream_resp.json::<serde_json::Value>().await {
+    let max_bytes = live_cfg.max_upstream_response_bytes.max(1024);
+    let body_bytes = match read_bounded_bytes(upstream_resp, max_bytes).await {
+        Ok(b) => b,
+        Err(msg) => {
+            state.telemetry.inc_upstream_error();
+            return bad_gateway_response(msg, "upstream_response_too_large");
+        }
+    };
+
+    match serde_json::from_slice::<serde_json::Value>(&body_bytes) {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({
-                "error": {
-                    "message": format!("Invalid JSON response from upstream LLM: {}", err),
-                    "type": "upstream_error",
-                    "code": "invalid_upstream_response"
-                }
-            })),
-        )
-            .into_response(),
+        Err(err) => {
+            state.telemetry.inc_upstream_error();
+            tracing::warn!("Invalid JSON response from upstream /v1/models: {}", err);
+            bad_gateway_response(
+                "Invalid JSON response from upstream LLM",
+                "invalid_upstream_response",
+            )
+        }
     }
 }

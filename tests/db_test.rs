@@ -635,3 +635,160 @@ fn test_legacy_db_migrates_prompt_category_before_index() {
         .expect("legacy event exists");
     assert_eq!(ev.prompt_category, "input");
 }
+
+fn make_sample_event(id: &str, verdict: Verdict, created_at: &str) -> SecurityEvent {
+    SecurityEvent {
+        id: id.to_string(),
+        raw_prompt: format!("prompt {}", id),
+        normalized_prompt: format!("prompt {}", id),
+        verdict,
+        confidence: 0.9,
+        risk_score: if verdict == Verdict::Blocked { 0.92 } else { 0.1 },
+        primary_category: if verdict == Verdict::Blocked {
+            ThreatCategory::InstructionOverride
+        } else {
+            ThreatCategory::Benign
+        },
+        prompt_category: "input".to_string(),
+        matched_signals: Vec::new(),
+        vector_matches: Vec::new(),
+        normalization_flags: Vec::new(),
+        flagged_for_review: verdict == Verdict::Blocked,
+        review_status: "unreviewed".to_string(),
+        review_notes: None,
+        profile_name: "default".to_string(),
+        latency_ms: 2.5,
+        created_at: created_at.to_string(),
+    }
+}
+
+#[test]
+fn test_read_write_pool_concurrent_stress() {
+    let path = std::env::temp_dir().join(format!(
+        "test_firewall_pool_stress_{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let db = Database::new_with_read_pool(path.to_str().unwrap(), 4).expect("pool db init");
+
+    let handles: Vec<_> = (0..50)
+        .map(|i| {
+            let db_clone = db.clone();
+            std::thread::spawn(move || {
+                for j in 0..4 {
+                    let ts = chrono::Utc::now().to_rfc3339();
+                    let ev = make_sample_event(
+                        &format!("stress-{}-{}", i, j),
+                        if (i + j) % 3 == 0 {
+                            Verdict::Blocked
+                        } else {
+                            Verdict::Passed
+                        },
+                        &ts,
+                    );
+                    db_clone.insert_event(&ev).expect("concurrent insert_event");
+                    let _ = db_clone.get_metrics().expect("concurrent get_metrics");
+                    let _ = db_clone
+                        .list_events_paged(&EventFilter {
+                            limit: Some(10),
+                            ..Default::default()
+                        })
+                        .expect("concurrent list_events_paged");
+                    let _ = db_clone
+                        .get_active_profile()
+                        .expect("concurrent get_active_profile");
+                }
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().expect("worker thread completed cleanly");
+    }
+
+    let metrics = db.get_metrics().expect("final metrics");
+    assert_eq!(metrics.total_requests, 200);
+}
+
+#[test]
+fn test_list_events_paged_clamps_limit() {
+    let db = create_temp_db();
+    for i in 0..505 {
+        let ts = format!("2026-11-22T00:{:02}:{:02}Z", i / 60, i % 60);
+        db.insert_event(&make_sample_event(
+            &format!("evt-clamp-{:03}", i),
+            Verdict::Passed,
+            &ts,
+        ))
+        .expect("insert event");
+    }
+
+    let (min_events, min_total) = db
+        .list_events_paged(&EventFilter {
+            limit: Some(0),
+            ..Default::default()
+        })
+        .expect("list_events_paged clamp min");
+    assert_eq!(min_total, 505);
+    assert_eq!(min_events.len(), 1);
+
+    let (max_events, max_total) = db
+        .list_events_paged(&EventFilter {
+            limit: Some(10_000),
+            ..Default::default()
+        })
+        .expect("list_events_paged clamp max");
+    assert_eq!(max_total, 505);
+    assert_eq!(max_events.len(), 500);
+}
+
+#[test]
+fn test_prune_events_by_age_and_max_rows() {
+    let db = create_temp_db();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::days(60)).to_rfc3339();
+    for i in 0..3 {
+        db.insert_event(&make_sample_event(
+            &format!("old-{}", i),
+            Verdict::Passed,
+            &old_ts,
+        ))
+        .expect("insert old event");
+    }
+    let fresh_base = chrono::Utc::now();
+    for i in 0..3 {
+        let ts = (fresh_base + chrono::Duration::seconds(i)).to_rfc3339();
+        db.insert_event(&make_sample_event(
+            &format!("fresh-{}", i),
+            Verdict::Blocked,
+            &ts,
+        ))
+        .expect("insert fresh event");
+    }
+
+    let deleted_old = db.prune_events(30, 0, 2).expect("prune old events");
+    assert_eq!(deleted_old, 3);
+    let (remaining, total) = db
+        .list_events_paged(&EventFilter::default())
+        .expect("list after age prune");
+    assert_eq!(total, 3);
+    assert!(remaining.iter().all(|e| e.id.starts_with("fresh-")));
+
+    // Add 7 more fresh events (10 total) and enforce max_rows = 4
+    for i in 3..10 {
+        let ts = (fresh_base + chrono::Duration::seconds(i)).to_rfc3339();
+        db.insert_event(&make_sample_event(
+            &format!("fresh-{}", i),
+            Verdict::Passed,
+            &ts,
+        ))
+        .expect("insert extra fresh event");
+    }
+
+    let deleted_excess = db.prune_events(0, 4, 3).expect("prune max_rows");
+    assert_eq!(deleted_excess, 6);
+    let (newest, total_after_max) = db
+        .list_events_paged(&EventFilter::default())
+        .expect("list after max_rows prune");
+    assert_eq!(total_after_max, 4);
+    let kept_ids: Vec<&str> = newest.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(kept_ids, vec!["fresh-9", "fresh-8", "fresh-7", "fresh-6"]);
+}

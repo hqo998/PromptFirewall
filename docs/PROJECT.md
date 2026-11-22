@@ -58,7 +58,7 @@ Final Verdict (PASSED / BLOCKED / REDACTED) & Calibrated Confidence
 | F15 | Chunked Dual-Polarity Cosine Matching | Sentence-first `chunk_text` (`280` chars, `80` overlap, max `20` chunks) against malicious prototypes and benign anchors | M2 | R1 |
 | F16 | Per-Chunk Benign Suppression | Evaluates `top_benign_sim >= threshold` per chunk so earlier benign prose never suppresses a tail-buried attack | M2 | R1 |
 | F17 | Probabilistic Noisy-OR Risk Fusion | Combines weighted signal scores via `1 - Π(1 - w_i)` with deduplication, benign attenuation, and soft-flood clamping | M3 | R1 |
-| F18 | SQLite Schema & WAL Mode | 5 tables (`profiles`, `security_events`, `vector_entries`, `rule_stats`, `settings`) with idempotent `PRAGMA table_info` migrations | M2 | R2 |
+| F18 | SQLite WAL Read/Write Pool & Rollups | 1 writer + `DB_READ_POOL_SIZE` `query_only` readers, O(1) `metrics_*` rollup tables, `seed_embedding_cache`, and 15-min `prune_events` retention reaper | M2–M6 | R2 |
 | F19 | Risk Profile Presets | 4 built-in presets (`default`, `coding_assistant`, `strict_enterprise`, `guards_off`) + custom CRUD and activation | M2 | R2 |
 | F20 | False-Positive Refinement Loop | `POST /api/events/{id}/review`: adds benign/malicious anchors, mutes rules, adjusts category weights, and increments FP stats | M2 | R2 |
 | F21 | Server-Sent Events (SSE) | Real-time broadcast channel on `GET /api/events/stream` emitting serialized `SecurityEvent` frames | M3 | R2 |
@@ -67,7 +67,7 @@ Final Verdict (PASSED / BLOCKED / REDACTED) & Calibrated Confidence
 | F24 | Frontend Vite React 19 TS Dashboard | 7-tab operator console (`Dashboard`, `Review Queue`, `Sessions`, `Playground`, `Risk Profiles`, `Vector Corpus`, `Settings`) | M4 | R3 |
 | F25 | Axum Static Serving with SPA Fallback | Serves `frontend/dist` with canonical path-traversal guards and built-in HTML fallback when unbuilt | M3 | R3 |
 | F26 | E2E Integration Suite | 4-Tier requirement-driven opaque-box verification test suite (`341` tests across Tiers 1–4 + Smoke) | M5 | R4 |
-| F27 | Rust Unit & Integration Suites | `111` fast Rust tests across `src/lib.rs` and `tests/*.rs` plus `1` `#[ignore]` heavyweight DeBERTa integration test | M5 | R4 |
+| F27 | Rust Unit & Integration Suites | `129` fast Rust tests across `src/lib.rs` and `tests/*.rs` plus `1` `#[ignore]` heavyweight DeBERTa integration test | M5–M6 | R4 |
 | F28 | Agentic & Tool/MCP Security | `McpToolAbuse`, `MemoryPoisoning`, `DataExfiltration` rules, role-prefixed telemetry, and `1.10×` indirect injection score boost | M5 | R5 |
 | F29 | Typo Fuzzy & Fallback Detectors | `TYPO-OVERRIDE` (5-token Damerau-Levenshtein window) and 5 resilient fallback regexes (`SQLI-DROP-TABLE`, `IO-IGNORE-PREV`, `IO-DISREGARD`, `SPS-DAN`, `SQLI-SELECT-FROM`) | M5 | R5 |
 | F30 | Stage 3 ONNX Sequence Classifier | Uncertainty-gated local DeBERTa (`ort` + `tokenizers` + `hf-hub`) with 2,048-entry LRU `ScoreCache` and live runtime hot-loading | M5 | R5 |
@@ -102,12 +102,17 @@ Final Verdict (PASSED / BLOCKED / REDACTED) & Calibrated Confidence
 
 ### HTTP API & SSE Contracts (`src/api.rs` & `src/proxy.rs`)
 - **Inspection & Proxy:**
+- **Inspection, Auth & Observability Endpoints:**
+  - `GET /healthz`: Liveness probe (`200 { status: "alive" }`).
+  - `GET /readyz`: Readiness probe checking DB ping, warmed FastEmbed pool, and optional classifier readiness (`200` / `503`).
+  - `GET /metrics`: Prometheus text format (`v0.0.4`) counters + 12-bucket inspection latency histogram (`FIREWALL_ADMIN_KEY` required unless `METRICS_ALLOW_UNAUTHENTICATED=true`).
+  - `GET /api/auth/session`, `POST /api/auth/login`, `POST /api/auth/logout`: Operator session status and `HttpOnly; SameSite=Strict` HMAC-SHA256 `pf_admin_session` cookie login/logout.
   - `POST /v1/inspect`: Accepts `{ prompt?, messages?, profile?, metadata?, tool_calls?, mcp_request?, dlp_mode? }`; returns `InspectResponse` (including `redacted_prompt` / `redacted_messages` on `REDACTED`).
   - `POST /v1/inspect/output`: Accepts `{ text, profile?, dlp_mode?, system_prompt?, canary_tokens?, metadata? }`; returns `OutputInspectResponse`.
-  - `POST /v1/chat/completions`: OpenAI-compatible reverse proxy (`stream: false` and `stream: true`); supports `X-Firewall-Profile`, `X-Firewall-Dlp`, `X-Firewall-Canary`, `X-Upstream-Authorization`, `X-Session-Id`, `X-Chat-Id`, `X-Forwarded-For`, `X-Real-Ip`. Returns `HTTP 403` (`firewall_blocked`) when blocked, `503` if unconfigured, `502` on upstream failure.
-  - `GET /v1/models`, `GET /models`: Proxies upstream `/v1/models` discovery.
-  - `GET /v1/health`: `{ status, active_profile, model_warmed, vector_count, classifier_enabled, classifier_warmed }`.
-  - `POST /v1/corpus`: Adds a dynamic malicious or benign vector entry.
+  - `POST /v1/chat/completions`: OpenAI-compatible reverse proxy (`stream: false` and `stream: true`) with SSRF validation, no HTTP redirects, bounded response reads, multimodal `image_url` preservation, assistant `tool_calls`/`function_call` inspection, and SSE redaction audit logging. Returns `HTTP 403` (`firewall_blocked`) when blocked, `503` if unconfigured, `502` on upstream failure.
+  - `GET /v1/models`, `GET /models`: Proxies upstream `/v1/models` discovery (SSRF-checked & byte-bounded).
+  - `GET /v1/health`: Data-plane authenticated health check (`db`, `active_profile`, `model_warmed`, `vector_count`, `classifier_*`).
+  - `POST /v1/corpus`: Admin-plane dynamic malicious or benign vector entry creation.
 - **Dashboard & Control Plane (`/api/*`):**
   - `GET /api/events/stream`: `text/event-stream` emitting `SecurityEvent` JSON (with `event_id` alias).
   - `GET /api/metrics`: `{ total_requests, blocked_requests, block_rate, flagged_for_review_count, avg_latency_ms, p95_latency_ms, category_stats, rule_stats, timeline }`.
@@ -136,14 +141,21 @@ Prompt_Firewall/
 │   ├── TEST_READY.md
 │   ├── TOPIC_POLICY_PLAN.md
 │   └── screenshots/
+├── data/
+│   └── attack_corpus.jsonl
 ├── src/
 │   ├── lib.rs
 │   ├── main.rs
+│   ├── auth.rs
 │   ├── config.rs
+│   ├── crypto.rs
 │   ├── models.rs
 │   ├── db.rs
 │   ├── api.rs
 │   ├── proxy.rs
+│   ├── rate_limit.rs
+│   ├── ssrf.rs
+│   ├── telemetry.rs
 │   └── engine/
 │       ├── mod.rs
 │       ├── normalizer.rs
@@ -205,4 +217,4 @@ Prompt_Firewall/
             └── SettingsPanel.tsx
 ```
 
-*(Note: Seed corpus `data/attack_corpus.jsonl` and benchmark datasets under `data/benchmarks/` are stored locally outside Git.)*
+*(Note: `data/attack_corpus.jsonl` contains the curated seed corpus; benchmark datasets under `data/benchmarks/` remain stored locally outside Git.)*

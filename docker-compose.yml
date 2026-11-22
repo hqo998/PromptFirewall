@@ -5,8 +5,19 @@ services:
       - "3000:3000"
     volumes:
       - prompt_firewall_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
     environment:
       - RUST_LOG=prompt_firewall=info,tower_http=info
+      - LOG_FORMAT=json
+      # Recommended production configuration:
+      # - FIREWALL_API_KEY=<data-plane-bearer-token>
+      # - FIREWALL_ADMIN_KEY=<admin-console-bearer-token>
+      # - SETTINGS_ENCRYPTION_KEY=<64-hex-or-32-byte-base64-key>
+      # - UPSTREAM_ALLOWED_HOSTS=host.docker.internal,ollama
     restart: unless-stopped
 
 volumes:

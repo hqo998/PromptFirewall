@@ -1,21 +1,27 @@
 import { useEffect, useState, useRef } from 'react';
 import { SecurityEvent } from '../types';
 
-export function useEventStream(onEvent: (event: SecurityEvent) => void) {
+export function useEventStream(onEvent: (event: SecurityEvent) => void, enabled: boolean = true) {
   const [isConnected, setIsConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
 
   useEffect(() => {
+    if (!enabled) {
+      setIsConnected(false);
+      setError(null);
+      return;
+    }
+
     let es: EventSource | null = null;
     let reconnectTimeout: number | undefined;
     let isDisposed = false;
 
     const connect = () => {
-      if (isDisposed) return;
+      if (isDisposed || !enabled) return;
       try {
-        es = new EventSource('/api/events/stream');
+        es = new EventSource('/api/events/stream', { withCredentials: true });
 
         es.onopen = () => {
           if (isDisposed) {
@@ -64,7 +70,7 @@ export function useEventStream(onEvent: (event: SecurityEvent) => void) {
       es?.close();
       es = null;
     };
-  }, []);
+  }, [enabled]);
 
   return { isConnected, error };
 }

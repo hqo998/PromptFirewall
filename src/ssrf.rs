@@ -1,0 +1,174 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// Returns `true` when `ip` targets loopback, private/RFC1918, link-local/cloud metadata,
+/// CGNAT, multicast, broadcast, documentation, or unspecified network ranges.
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ipv4(mapped_v4);
+            }
+            is_forbidden_ipv6(v6)
+        }
+    }
+}
+
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    v4.is_loopback() // 127.0.0.0/8
+        || v4.is_private() // 10/8, 172.16/12, 192.168/16
+        || v4.is_link_local() // 169.254.0.0/16 (includes AWS/GCP/Azure metadata 169.254.169.254)
+        || v4.is_multicast() // 224.0.0.0/4
+        || v4.is_broadcast() // 255.255.255.255
+        || v4.is_unspecified() // 0.0.0.0/8
+        || octets[0] == 0 // "this network" 0.0.0.0/8
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0) // IETF protocol 192.0.0.0/24
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2) // TEST-NET-1 192.0.2.0/24
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)) // Benchmarking 198.18.0.0/15
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100) // TEST-NET-2 198.51.100.0/24
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113) // TEST-NET-3 203.0.113.0/24
+        || octets[0] >= 240 // Reserved / future use 240.0.0.0/4
+}
+
+fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    v6.is_loopback() // ::1
+        || v6.is_unspecified() // ::
+        || v6.is_multicast() // ff00::/8
+        || (segs[0] & 0xfe00) == 0xfc00 // Unique local fc00::/7
+        || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // Documentation 2001:db8::/32
+}
+
+/// Checks if `host` matches an explicit entry in `allowed_hosts` (exact host or `.suffix` match).
+pub fn host_is_allowlisted(host: &str, allowed_hosts: &[String]) -> bool {
+    let normalized_host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if normalized_host.is_empty() {
+        return false;
+    }
+
+    allowed_hosts.iter().any(|entry| {
+        let pat = entry
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        if pat.is_empty() {
+            return false;
+        }
+        if let Some(suffix) = pat.strip_prefix('.') {
+            normalized_host == suffix || normalized_host.ends_with(&format!(".{}", suffix))
+        } else {
+            normalized_host == pat
+        }
+    })
+}
+
+/// Validates an outbound upstream URL against SSRF rules before saving or connecting.
+/// Allows private/loopback hosts only when explicitly listed in `allowed_hosts`.
+pub async fn validate_upstream_url(
+    raw_url: &str,
+    allowed_hosts: &[String],
+) -> Result<reqwest::Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid upstream URL: {}", e))?;
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("upstream_llm_url must use http:// or https://".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("upstream_llm_url must not contain embedded credentials".to_string());
+    }
+
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| "upstream_llm_url must include a valid host".to_string())?;
+
+    if host_is_allowlisted(raw_host, allowed_hosts) {
+        return Ok(parsed);
+    }
+
+    let host_no_brackets = raw_host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host_no_brackets.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err(format!(
+                "Upstream host '{}' targets a restricted private/loopback/metadata IP; add it to UPSTREAM_ALLOWED_HOSTS if intentional",
+                raw_host
+            ));
+        }
+        return Ok(parsed);
+    }
+
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "upstream_llm_url missing valid port".to_string())?;
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_no_brackets, port))
+        .await
+        .map_err(|e| format!("Failed resolving upstream host '{}': {}", raw_host, e))?
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(format!("Upstream host '{}' resolved to no IP addresses", raw_host));
+    }
+
+    for addr in addrs {
+        if is_forbidden_ip(addr.ip()) {
+            return Err(format!(
+                "Upstream host '{}' resolved to restricted IP '{}'; add it to UPSTREAM_ALLOWED_HOSTS if intentional",
+                raw_host,
+                addr.ip()
+            ));
+        }
+    }
+
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_ssrf_blocks_metadata_loopback_private_and_creds() {
+        let empty: Vec<String> = Vec::new();
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:11434",
+            "http://localhost:11434",
+            "http://10.0.0.5:8000",
+            "http://172.16.10.2/v1",
+            "http://192.168.1.10/v1",
+            "http://[::1]:11434",
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://[fe80::1]/",
+            "http://user:pass@93.184.216.34/v1",
+            "ftp://93.184.216.34/file",
+        ] {
+            assert!(
+                validate_upstream_url(bad, &empty).await.is_err(),
+                "Expected SSRF validator to block '{}'",
+                bad
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ssrf_allows_explicit_allowlisted_local_hosts_and_public_ips() {
+        let allow = vec![
+            "127.0.0.1".to_string(),
+            "host.docker.internal".to_string(),
+            ".corp.internal".to_string(),
+        ];
+        assert!(validate_upstream_url("http://127.0.0.1:11434", &allow).await.is_ok());
+        assert!(validate_upstream_url("http://host.docker.internal:11434", &allow).await.is_ok());
+        assert!(validate_upstream_url("https://llm.corp.internal/v1", &allow).await.is_ok());
+        assert!(validate_upstream_url("https://93.184.216.34/v1", &[]).await.is_ok());
+    }
+}

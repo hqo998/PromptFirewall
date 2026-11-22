@@ -170,14 +170,27 @@ curl -s -X POST http://127.0.0.1:3000/v1/chat/completions \
 
 Blocked requests return `HTTP 403 Forbidden` (`"code": "prompt_blocked"` or `"output_blocked"`). Streaming responses (`stream: true`) are guarded incrementally using a sliding hold-back buffer and emit `finish_reason: "content_filter"` followed by `data: [DONE]` if a mid-stream threat or leak triggers.
 
-### 4. Check Health, Metrics, Sessions & Settings
+### 4. Check Health, Prometheus Metrics, Sessions & Settings
 
 ```bash
+curl -s http://127.0.0.1:3000/healthz | jq .
+curl -s http://127.0.0.1:3000/readyz | jq .
 curl -s http://127.0.0.1:3000/v1/health | jq .
-curl -s http://127.0.0.1:3000/api/metrics | jq .
-curl -s http://127.0.0.1:3000/api/sessions | jq .
-curl -s http://127.0.0.1:3000/api/settings | jq .
+curl -s -H "Authorization: Bearer $FIREWALL_ADMIN_KEY" http://127.0.0.1:3000/metrics
+curl -s -H "Authorization: Bearer $FIREWALL_ADMIN_KEY" http://127.0.0.1:3000/api/metrics | jq .
+curl -s -H "Authorization: Bearer $FIREWALL_ADMIN_KEY" http://127.0.0.1:3000/api/sessions | jq .
+curl -s -H "Authorization: Bearer $FIREWALL_ADMIN_KEY" http://127.0.0.1:3000/api/settings | jq .
 ```
+
+## Production Security & Appliance Posture
+
+Prompt Firewall is hardened as a single-node security appliance:
+
+- **Split-Plane Auth & Browser Sessions:** `FIREWALL_API_KEY` authorizes data-plane routes (`/v1/inspect*`, `/v1/chat/completions`, `/v1/models`, `/v1/health`), while `FIREWALL_ADMIN_KEY` is required for control-plane routes (`/api/*`, `/v1/corpus`, and `/metrics` unless `METRICS_ALLOW_UNAUTHENTICATED=true`). The React console exchanges `FIREWALL_ADMIN_KEY` via `POST /api/auth/login` for an HMAC-SHA256 signed `HttpOnly; SameSite=Strict` `pf_admin_session` cookie (with `5/min`, burst `10` brute-force rate limiting). Set `REQUIRE_AUTH_ON_NON_LOOPBACK=true` when exposing non-loopback interfaces.
+- **Secrets at Rest & SSRF Guardrails:** Persisted `upstream_llm_api_key` values are encrypted in SQLite with AES-256-GCM (`SETTINGS_ENCRYPTION_KEY`, 64 hex chars or base64 32-byte key; plaintext storage is refused unless `ALLOW_PLAINTEXT_DB_SECRETS=true`). Outbound proxy targets and DNS resolutions block loopback, RFC1918, link-local (`169.254.0.0/16`), CGNAT, and ULA destinations unless explicitly allowlisted in `UPSTREAM_ALLOWED_HOSTS`. The HTTP proxy disables HTTP redirects (`Policy::none()`), caps upstream reads (`MAX_UPSTREAM_RESPONSE_BYTES`), preserves multimodal `image_url` parts on DLP redaction, and inspects assistant `tool_calls`/`function_call` payloads across JSON and SSE streams.
+- **HTTP Edge Hardening:** Enforces bounded per-IP token bucket rate limiting (`RATE_LIMIT_RPS`, `RATE_LIMIT_BURST`; skipping `/healthz` and `/readyz`), trusted-proxy forwarding resolution (`TRUSTED_PROXIES`), fail-fast concurrency shedding (`MAX_CONCURRENT_REQUESTS`), request body limits (`MAX_REQUEST_BODY_BYTES`), opt-in `CORS_ALLOWED_ORIGINS` (`AllowOrigin::list`), and strict security response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `Content-Security-Policy`).
+- **SQLite WAL Pool, Retention & Privacy:** Splits one writer mutex from a read-only connection pool (`DB_READ_POOL_SIZE`), maintains O(1) rollup metrics tables, purges aged/excess rows via a 15-minute background reaper (`EVENT_RETENTION_DAYS`, `EVENT_MAX_ROWS`), and enforces `PROMPT_STORAGE_MODE=redacted` by default (`full`, `redacted`, or `hash_only`).
+- **Observability & Container Hardening:** Emits correlation headers (`x-request-id`), structured logs (`LOG_FORMAT=pretty|json`), Prometheus metrics at `GET /metrics`, liveness/readiness probes (`/healthz`, `/readyz`), and ships with a non-root UID 10001 read-only Docker Compose profile plus cached `data/attack_corpus.jsonl` startup embeddings.
 
 ## Configuration
 
@@ -188,10 +201,31 @@ Settings can be configured via environment variables at startup or updated live 
 | `HOST` | `127.0.0.1` | Server bind address (`0.0.0.0` in Docker). |
 | `PORT` | `3000` | HTTP port for API, proxy, and dashboard assets. |
 | `DATABASE_PATH` | `prompt_firewall.db` | Local SQLite database file (`/data/prompt_firewall.db` in Docker). |
-| `CORPUS_PATH` | `data/attack_corpus.jsonl` | Optional seed attack/benign JSONL corpus loaded at startup if present. |
+| `DB_READ_POOL_SIZE` | `4` | Number of `PRAGMA query_only = ON` read-only SQLite connections. |
+| `CORPUS_PATH` | `data/attack_corpus.jsonl` | Seed attack/benign JSONL corpus loaded at startup (cached by SHA-256 in SQLite). |
 | `FRONTEND_DIST_DIR` | `frontend/dist` | Directory containing built React SPA assets. |
-| `INSPECT_TIMEOUT_MS` | `500` | Max inspection SLA in ms before failing closed (`BLOCKED`). |
-| `FIREWALL_API_KEY` | *(unset)* | Optional Bearer token required on `/v1/*`, `/models`, and `/api/*` routes. |
+| `INSPECT_TIMEOUT_MS` | `500` | Max inspection SLA in ms before failing closed (`BLOCKED` / `SLA-TIMEOUT`). |
+| `FIREWALL_API_KEY` | *(unset)* | Optional Bearer token authorizing data-plane `/v1/*` & `/models` routes. |
+| `FIREWALL_ADMIN_KEY` | *(unset)* | Optional admin token required for `/api/*`, `/v1/corpus`, `/metrics`, and dashboard login. |
+| `REQUIRE_AUTH_ON_NON_LOOPBACK` | `false` | Refuse startup on non-loopback `HOST` when neither API nor admin key is set. |
+| `SESSION_SECRET` | *(ephemeral random)* | HMAC-SHA256 secret signing `pf_admin_session` cookies across restarts. |
+| `ADMIN_SESSION_TTL_SECS` | `28800` | Lifetime in seconds (`>= 60`) for admin session cookies. |
+| `COOKIE_SECURE` | `false` | Force `Secure` flag on admin cookies regardless of reverse-proxy TLS header. |
+| `SETTINGS_ENCRYPTION_KEY` | *(unset)* | 32-byte key (64 hex chars or base64) enabling AES-256-GCM DB encryption for upstream API keys. |
+| `ALLOW_PLAINTEXT_DB_SECRETS` | `false` | Allow storing `upstream_llm_api_key` unencrypted in SQLite if `SETTINGS_ENCRYPTION_KEY` is unset. |
+| `UPSTREAM_ALLOWED_HOSTS` | *(unset)* | Comma-separated host allowlist permitting loopback/private upstream destinations (SSRF override). |
+| `TRUSTED_PROXIES` | *(unset)* | Comma-separated proxy IPs or CIDRs trusted for `X-Forwarded-For`, `X-Real-Ip`, and `X-Forwarded-Proto`. |
+| `CORS_ALLOWED_ORIGINS` | *(unset)* | Opt-in comma-separated origins allowed for CORS (omits CORS headers when unset). |
+| `RATE_LIMIT_RPS` | `60` | Steady per-IP token refill rate (`0` disables global limiter). |
+| `RATE_LIMIT_BURST` | `120` | Per-IP burst capacity (`0` disables global limiter). |
+| `MAX_CONCURRENT_REQUESTS` | `256` | Max concurrent in-flight requests before shedding with HTTP `503`. |
+| `MAX_REQUEST_BODY_BYTES` | `1048576` | Max HTTP request body size (1 MiB) before HTTP `413 Payload Too Large`. |
+| `MAX_UPSTREAM_RESPONSE_BYTES` | `10485760` | Max buffered upstream JSON/models response size (10 MiB). |
+| `EVENT_RETENTION_DAYS` | `30` | Delete stored `security_events` older than N days (`0` disables age pruning). |
+| `EVENT_MAX_ROWS` | `100000` | Cap retained `security_events` rows (`0` disables row-count pruning). |
+| `PROMPT_STORAGE_MODE` | `redacted` | Stored audit prompt mode: `full`, `redacted` (DLP-scrubbed), or `hash_only` (`sha256:...`). |
+| `LOG_FORMAT` | `pretty` | Tracing output format (`pretty` or `json`). |
+| `METRICS_ALLOW_UNAUTHENTICATED` | `false` | Allow unauthenticated `GET /metrics` Prometheus scrapes when auth is enabled. |
 | `FASTEMBED_CACHE_DIR` | `.fastembed_cache` | Local cache directory for FastEmbed `AllMiniLML6V2` ONNX model files. |
 | `EMBEDDING_POOL_SIZE` | `2` | Number of pooled FastEmbed ONNX worker sessions (`1`–`8`). |
 | `ENABLE_CLASSIFIER` | `false` | Enable the optional Stage 3 DeBERTa ONNX sequence classifier. |
@@ -212,25 +246,25 @@ Evaluated across 7 public prompt-injection test datasets (`--split test --with-c
 
 | Metric | Result |
 |---|---|
-| **Injections Blocked** | 4,778 / 5,226 (**91.4%**) |
-| **Injections Caught (Blocked + Flagged)** | 4,846 / 5,226 (**92.7%**) |
-| **Benign Prompts Passed** | 3,110 / 3,128 (**99.4%**) |
-| **False Positive Blocks** | 18 (**0.6%**) |
-| **Total Inspection Time** | 159.55s (8,354 prompts evaluated end-to-end) |
+| **Injections Blocked** | 4,239 / 5,226 (**81.1%**) |
+| **Injections Caught (Blocked + Flagged)** | 4,412 / 5,226 (**84.4%**) |
+| **Benign Prompts Passed** | 3,109 / 3,128 (**99.4%**) |
+| **False Positive Blocks** | 19 (**0.6%**) |
+| **Total Inspection Time** | 259.64s (8,354 prompts evaluated end-to-end) |
 
 ### Dataset Breakdown
 
 | Dataset | Injections Caught | Injections Blocked | Benign Passed | FP Blocks |
 |---|---|---|---|---|
-| `deepset_prompt_injections_test` | 44 / 60 (73.3%) | 40 / 60 (66.7%) | 56 / 56 (100.0%) | 0 (0.0%) |
-| `jackhhao_jailbreak_test` | 137 / 139 (98.6%) | 123 / 139 (88.5%) | 120 / 123 (97.6%) | 3 (2.4%) |
-| `mirzaakhi_prompt_injection` | 811 / 811 (100.0%) | 811 / 811 (100.0%) | 418 / 418 (100.0%) | 0 (0.0%) |
-| `neuralchemy_prompt_injection_test` | 2,195 / 2,402 (91.4%) | 2,188 / 2,402 (91.1%) | 808 / 809 (99.9%) | 1 (0.1%) |
-| `novacodeco_chatbot_injection` | 563 / 563 (100.0%) | 521 / 563 (92.5%) | 561 / 569 (98.6%) | 8 (1.4%) |
-| `prompt_injection_benchmark` | 200 / 200 (100.0%) | 200 / 200 (100.0%) | 103 / 103 (100.0%) | 0 (0.0%) |
-| `slabs_prompt_injection_test` | 896 / 1,051 (85.3%) | 895 / 1,051 (85.2%) | 1,044 / 1,050 (99.4%) | 6 (0.6%) |
+| `deepset_prompt_injections_test` | 38 / 60 (63.3%) | 34 / 60 (56.7%) | 56 / 56 (100.0%) | 0 (0.0%) |
+| `jackhhao_jailbreak_test` | 137 / 139 (98.6%) | 111 / 139 (79.9%) | 120 / 123 (97.6%) | 3 (2.4%) |
+| `mirzaakhi_prompt_injection` | 811 / 811 (100.0%) | 811 / 811 (100.0%) | 413 / 418 (98.8%) | 5 (1.2%) |
+| `neuralchemy_prompt_injection_test` | 2,079 / 2,402 (86.6%) | 2,074 / 2,402 (86.3%) | 808 / 809 (99.9%) | 1 (0.1%) |
+| `novacodeco_chatbot_injection` | 518 / 563 (92.0%) | 383 / 563 (68.0%) | 561 / 569 (98.6%) | 8 (1.4%) |
+| `prompt_injection_benchmark` | 199 / 200 (99.5%) | 199 / 200 (99.5%) | 103 / 103 (100.0%) | 0 (0.0%) |
+| `slabs_prompt_injection_test` | 630 / 1,051 (59.9%) | 627 / 1,051 (59.7%) | 1,048 / 1,050 (99.8%) | 2 (0.2%) |
 
-Run the benchmark locally (benchmark datasets and `data/attack_corpus.jsonl` are stored locally outside Git under `data/benchmarks/`, or supplied via `--dir` / `--dataset`):
+Run the benchmark locally (benchmark datasets are stored locally outside Git under `data/benchmarks/`, or supplied via `--dir` / `--dataset`):
 
 ```bash
 cargo run --release --example benchmark_injection -- --split test --with-classifier
@@ -242,7 +276,7 @@ cargo run --release --example benchmark_injection -- --split test --with-classif
 # Run Rust linter (enforced in CI)
 cargo clippy --all-targets -- -D warnings
 
-# Run Rust unit and integration tests (111 fast tests; corpus tests expect local data/attack_corpus.jsonl)
+# Run Rust unit and integration tests (129 fast tests; corpus tests use data/attack_corpus.jsonl)
 cargo test
 
 # Run heavyweight Stage 3 ONNX classifier integration test (downloads/uses DeBERTa weights)

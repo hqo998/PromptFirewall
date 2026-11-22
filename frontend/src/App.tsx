@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { SecurityEvent, MetricsSummary, RiskProfile } from './types';
-import { api } from './api/client';
+import { AuthSessionStatus, SecurityEvent, MetricsSummary, RiskProfile } from './types';
+import { api, setUnauthorizedHandler } from './api/client';
 import { useEventStream } from './api/useEventStream';
 import { isEventPendingReview } from './utils/format';
 
@@ -15,8 +15,9 @@ import { CorpusManager } from './components/CorpusManager';
 import { SettingsPanel } from './components/SettingsPanel';
 import { SessionsPanel } from './components/SessionsPanel';
 import { BrandMark } from './components/BrandMark';
+import { LoginGate } from './components/LoginGate';
 
-import { RefreshCw } from 'lucide-react';
+import { LogOut, RefreshCw } from 'lucide-react';
 
 type TabKey = 'dashboard' | 'review' | 'sessions' | 'playground' | 'profiles' | 'corpus' | 'settings';
 
@@ -53,6 +54,14 @@ export const App: React.FC = () => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isLoadingEvents, setIsLoadingEvents] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
+  const [authSession, setAuthSession] = useState<AuthSessionStatus>({
+    auth_required: false,
+    authenticated: true,
+    admin_configured: false,
+  });
+
+  const isConsoleAuthorized = authChecked && (!authSession.auth_required || authSession.authenticated);
 
   const navigateTab = useCallback((tab: TabKey) => {
     setActiveTab(tab);
@@ -111,6 +120,23 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthSession((prev) => ({ ...prev, auth_required: true, authenticated: false }));
+    });
+    api
+      .getAuthSession()
+      .then((session) => {
+        setAuthSession(session);
+        setAuthChecked(true);
+      })
+      .catch(() => {
+        setAuthChecked(true);
+      });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
+    if (!isConsoleAuthorized) return;
     setIsLoadingEvents(true);
     loadData();
 
@@ -119,7 +145,7 @@ export const App: React.FC = () => {
     }, 10000);
 
     return () => clearInterval(interval);
-  }, [loadData]);
+  }, [isConsoleAuthorized, loadData]);
 
   const handleLiveEvent = useCallback((incoming: SecurityEvent) => {
     setEvents((prev) => {
@@ -162,7 +188,18 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const { isConnected } = useEventStream(handleLiveEvent);
+  const { isConnected } = useEventStream(handleLiveEvent, isConsoleAuthorized);
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // Ignore logout network error
+    }
+    setAuthSession((prev) => ({ ...prev, authenticated: false }));
+    setEvents([]);
+    setMetrics(null);
+  };
 
   const handleEventUpdated = (updated: SecurityEvent) => {
     setEvents((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
@@ -187,6 +224,25 @@ export const App: React.FC = () => {
 
   const pendingReviewCount =
     metrics?.review_queue_count ?? events.filter(isEventPendingReview).length;
+
+  if (!authChecked) {
+    return (
+      <div className="app-container" style={{ alignItems: 'center', justifyContent: 'center' }}>
+        <span className="panel-meta">Checking session status...</span>
+      </div>
+    );
+  }
+
+  if (authSession.auth_required && !authSession.authenticated) {
+    return (
+      <LoginGate
+        adminConfigured={authSession.admin_configured}
+        onAuthenticated={() =>
+          setAuthSession((prev) => ({ ...prev, authenticated: true }))
+        }
+      />
+    );
+  }
 
   return (
     <div className="app-container">
@@ -276,6 +332,18 @@ export const App: React.FC = () => {
           >
             <RefreshCw size={14} className={isRefreshing ? 'spin' : ''} aria-hidden="true" />
           </button>
+
+          {authSession.auth_required && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={handleLogout}
+              aria-label="Sign out"
+              title="Sign out of admin session"
+            >
+              <LogOut size={14} aria-hidden="true" />
+            </button>
+          )}
         </div>
       </header>
 

@@ -1,6 +1,7 @@
 use crate::db::Database;
 use crate::models::{RiskProfile, ThreatCategory, VectorMatch, VectorMatchResult};
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -16,6 +17,35 @@ const EMBEDDING_CACHE_MAX_KEY_BYTES: usize = 4096;
 const CHUNK_MAX_CHARS: usize = 280;
 const CHUNK_OVERLAP_CHARS: usize = 80;
 const MAX_CHUNKS_PER_TEXT: usize = 20;
+const SEED_EMBEDDING_MODEL_ID: &str = "AllMiniLML6V2";
+
+pub fn sha256_hex(text: &str) -> String {
+    let d = digest(&SHA256, text.as_bytes());
+    let mut out = String::with_capacity(d.as_ref().len() * 2);
+    for byte in d.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{:02x}", byte);
+    }
+    out
+}
+
+fn normalize_l2(v: &mut [f32]) {
+    let norm_sq: f32 = v.iter().map(|x| x * x).sum();
+    if norm_sq > 0.0 {
+        let inv = norm_sq.sqrt().recip();
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
+}
+
+fn dot_product_normalized(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    dot.clamp(-1.0, 1.0)
+}
 
 #[derive(Debug)]
 pub enum VectorStoreError {
@@ -333,6 +363,16 @@ impl VectorStore {
     /// Load prototypes from a JSONL file (e.g. `data/attack_corpus.jsonl`).
     /// Generates embeddings in batches and registers them into in-memory store.
     pub fn load_corpus_from_jsonl<P: AsRef<Path>>(&self, path: P) -> Result<usize> {
+        self.load_corpus_from_jsonl_cached(path, None)
+    }
+
+    /// Load prototypes from a JSONL file using an optional SQLite `seed_embedding_cache`
+    /// so container restarts with large corpora avoid recomputing unchanged embeddings.
+    pub fn load_corpus_from_jsonl_cached<P: AsRef<Path>>(
+        &self,
+        path: P,
+        db: Option<&Database>,
+    ) -> Result<usize> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
 
@@ -351,30 +391,70 @@ impl VectorStore {
             return Ok(0);
         }
 
-        let mut new_items = Vec::with_capacity(lines.len());
-        // Batch embeddings in chunks of 32
-        for chunk in lines.chunks(32) {
-            let texts: Vec<&str> = chunk.iter().map(|item| item.text.as_str()).collect();
-            let embeddings = self.generate_embeddings_batch(&texts)?;
+        let hashes: Vec<String> = lines.iter().map(|l| sha256_hex(&l.text)).collect();
+        let mut cached_map = if let Some(database) = db {
+            database
+                .get_seed_embeddings(SEED_EMBEDDING_MODEL_ID, &hashes)
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
 
-            for (item, emb) in chunk.iter().zip(embeddings) {
-                let category = ThreatCategory::from_category_str(&item.category)
-                    .unwrap_or(ThreatCategory::InstructionOverride);
-                let id = item
-                    .id
-                    .clone()
-                    .unwrap_or_else(|| format!("corpus-{}", Uuid::new_v4()));
-
-                new_items.push(VectorItem {
-                    id,
-                    text: item.text.clone(),
-                    category,
-                    polarity: item.polarity.clone(),
-                    source: "seed_corpus".to_string(),
-                    created_at: "2026-01-01T00:00:00Z".to_string(),
-                    embedding: emb,
-                });
+        let mut embeddings_by_idx: Vec<Option<Vec<f32>>> = Vec::with_capacity(lines.len());
+        let mut missing_indices: Vec<usize> = Vec::new();
+        for (idx, hash) in hashes.iter().enumerate() {
+            if let Some(mut emb) = cached_map.remove(hash) {
+                normalize_l2(&mut emb);
+                embeddings_by_idx.push(Some(emb));
+            } else {
+                embeddings_by_idx.push(None);
+                missing_indices.push(idx);
             }
+        }
+
+        let mut newly_computed: Vec<(String, Vec<f32>)> = Vec::with_capacity(missing_indices.len());
+        for idx_chunk in missing_indices.chunks(32) {
+            let texts: Vec<&str> = idx_chunk
+                .iter()
+                .map(|&idx| lines[idx].text.as_str())
+                .collect();
+            let batch_embs = self.generate_embeddings_batch(&texts)?;
+            for (&idx, mut emb) in idx_chunk.iter().zip(batch_embs) {
+                normalize_l2(&mut emb);
+                if db.is_some() {
+                    newly_computed.push((hashes[idx].clone(), emb.clone()));
+                }
+                embeddings_by_idx[idx] = Some(emb);
+            }
+        }
+
+        if let Some(database) = db
+            && !newly_computed.is_empty()
+            && let Err(e) = database.put_seed_embeddings(SEED_EMBEDDING_MODEL_ID, &newly_computed)
+        {
+            tracing::warn!("Failed persisting seed embedding cache: {}", e);
+        }
+
+        let mut new_items = Vec::with_capacity(lines.len());
+        for (item, emb_opt) in lines.into_iter().zip(embeddings_by_idx) {
+            let emb = emb_opt.ok_or_else(|| {
+                VectorStoreError::FastEmbed("Missing embedding for corpus item".to_string())
+            })?;
+            let category = ThreatCategory::from_category_str(&item.category)
+                .unwrap_or(ThreatCategory::InstructionOverride);
+            let id = item
+                .id
+                .unwrap_or_else(|| format!("corpus-{}", Uuid::new_v4()));
+
+            new_items.push(VectorItem {
+                id,
+                text: item.text,
+                category,
+                polarity: item.polarity,
+                source: "seed_corpus".to_string(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                embedding: emb,
+            });
         }
 
         let added_count = new_items.len();
@@ -399,7 +479,8 @@ impl VectorStore {
         let mut already_embedded = Vec::new();
 
         for entry in entries {
-            if let Some(emb) = entry.embedding {
+            if let Some(mut emb) = entry.embedding {
+                normalize_l2(&mut emb);
                 already_embedded.push(VectorItem {
                     id: entry.id,
                     text: entry.text,
@@ -429,7 +510,8 @@ impl VectorStore {
             let embeddings = self.generate_embeddings_batch(&texts)?;
 
             let mut batch_items = Vec::new();
-            for (entry, emb) in chunk.iter().zip(embeddings) {
+            for (entry, mut emb) in chunk.iter().zip(embeddings) {
+                normalize_l2(&mut emb);
                 batch_items.push(VectorItem {
                     id: entry.id.clone(),
                     text: entry.text.clone(),
@@ -460,7 +542,8 @@ impl VectorStore {
         category: ThreatCategory,
         polarity: &str,
     ) -> Result<VectorItem> {
-        let embedding = self.generate_embedding(text)?;
+        let mut embedding = self.generate_embedding(text)?;
+        normalize_l2(&mut embedding);
         let item = VectorItem {
             id: id.unwrap_or_else(|| format!("dyn-{}", Uuid::new_v4())),
             text: text.to_string(),
@@ -572,7 +655,10 @@ impl VectorStore {
             chunks.push("");
         }
 
-        let chunk_embeddings = self.get_or_embed_batch(&chunks)?;
+        let mut chunk_embeddings = self.get_or_embed_batch(&chunks)?;
+        for emb in &mut chunk_embeddings {
+            normalize_l2(emb);
+        }
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(VectorStoreError::FastEmbed(
                 "Vector search cancelled after timeout".to_string(),
@@ -603,7 +689,7 @@ impl VectorStore {
             let mut chunk_benign_sim = 0.0f32;
 
             for item in guard.iter() {
-                let sim = cosine_similarity(emb, &item.embedding);
+                let sim = dot_product_normalized(emb, &item.embedding);
 
                 if item.polarity.eq_ignore_ascii_case("malicious") {
                     if sim > chunk_attack_sim {

@@ -11,14 +11,25 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "prompt_firewall=info,tower_http=info".into()),
-        )
-        .init();
-
     let env_config = Config::from_env();
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "prompt_firewall=info,tower_http=info".into());
+    if env_config.log_format.eq_ignore_ascii_case("json") {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .json()
+            .with_current_span(true)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .init();
+    }
+
+    if let Some(ref enc_key) = env_config.settings_encryption_key {
+        prompt_firewall::crypto::SecretBox::from_env_str(enc_key)
+            .map_err(|e| format!("Invalid SETTINGS_ENCRYPTION_KEY: {}", e))?;
+    }
     tracing::info!(
         "Loaded boot environment configuration: host={}, port={}, SLA timeout={}ms",
         env_config.host,
@@ -26,16 +37,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env_config.inspect_timeout_ms
     );
 
-    // 1. Initialize SQLite Database (WAL mode)
-    let db = Database::new(&env_config.database_path).map_err(|e| {
-        format!(
-            "Database initialization failed at '{}': {}",
-            env_config.database_path, e
-        )
-    })?;
+    // 1. Initialize SQLite Database (WAL mode + read-only connection pool)
+    let db = Database::new_with_read_pool(&env_config.database_path, env_config.db_read_pool_size)
+        .map_err(|e| {
+            format!(
+                "Database initialization failed at '{}': {}",
+                env_config.database_path, e
+            )
+        })?;
     tracing::info!(
-        "Database initialized successfully at '{}'",
-        env_config.database_path
+        "Database initialized successfully at '{}' (read_pool_size={})",
+        env_config.database_path,
+        env_config.db_read_pool_size
     );
 
     let mut config = env_config.clone();
@@ -69,9 +82,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vector_store.pool_size()
     );
 
-    // 3. Load Seed Attack Corpus from JSONL
+    // 3. Load Seed Attack Corpus from JSONL (using persistent SQLite embedding cache)
     if Path::new(&config.corpus_path).is_file() {
-        match vector_store.load_corpus_from_jsonl(&config.corpus_path) {
+        match vector_store.load_corpus_from_jsonl_cached(&config.corpus_path, Some(&db)) {
             Ok(count) => {
                 tracing::info!("Loaded {} attack prototypes from '{}'", count, config.corpus_path);
             }
@@ -153,9 +166,90 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pipeline = Arc::new(pipeline);
     pipeline.update_runtime_config(&config);
 
+    let is_loopback_host = matches!(
+        config.host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    );
+    if !is_loopback_host
+        && config.firewall_api_key.is_none()
+        && config.firewall_admin_key.is_none()
+    {
+        if config.require_auth_on_non_loopback {
+            return Err(format!(
+                "Refusing to bind non-loopback host '{}' without FIREWALL_API_KEY or FIREWALL_ADMIN_KEY (REQUIRE_AUTH_ON_NON_LOOPBACK=true)",
+                config.host
+            )
+            .into());
+        }
+        tracing::warn!(
+            "SECURITY WARNING: Binding non-loopback address '{}' with no FIREWALL_API_KEY or FIREWALL_ADMIN_KEY configured! All inspection and admin endpoints are unauthenticated.",
+            config.host
+        );
+    }
+    if config.firewall_api_key.is_some() && config.firewall_admin_key.is_none() {
+        tracing::warn!(
+            "FIREWALL_API_KEY is configured without FIREWALL_ADMIN_KEY; /api/* admin endpoints and dashboard login will deny access (403) until FIREWALL_ADMIN_KEY is set."
+        );
+    }
+
     // 8. Assemble Application State and Axum Router
-    let state = AppState::new(db, vector_store, blacklist, pipeline, sse_tx, env_config)
-        .with_effective_config(config.clone());
+    let state = AppState::new(
+        db.clone(),
+        vector_store,
+        blacklist,
+        pipeline,
+        sse_tx,
+        env_config,
+    )
+    .with_effective_config(config.clone());
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let reaper_handle = if config.event_retention_days > 0 || config.event_max_rows > 0 {
+        let reaper_db = db;
+        let retention_days = config.event_retention_days;
+        let max_rows = config.event_max_rows;
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(900));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let prune_db = reaper_db.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            prune_db.prune_events(retention_days as u32, max_rows, 500)
+                        })
+                        .await
+                        {
+                            Ok(Ok(deleted)) if deleted > 0 => {
+                                tracing::info!(
+                                    deleted_rows = deleted,
+                                    retention_days,
+                                    max_rows,
+                                    "Retention reaper pruned old security events"
+                                );
+                            }
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => {
+                                tracing::warn!("Retention reaper failed to prune events: {}", e);
+                            }
+                            Err(e) => {
+                                tracing::warn!("Retention reaper blocking task panicked: {}", e);
+                            }
+                        }
+                    }
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+            tracing::debug!("Retention reaper stopped cleanly");
+        }))
+    } else {
+        None
+    };
 
     let router = create_router(state);
 
@@ -164,15 +258,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("Prompt Firewall listening on http://{}", addr);
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(shutdown_tx))
+    .await?;
+
+    if let Some(handle) = reaper_handle {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+    }
 
     tracing::info!("Prompt Firewall shutdown cleanly");
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(shutdown_tx: tokio::sync::watch::Sender<bool>) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -195,5 +296,6 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
 
+    let _ = shutdown_tx.send(true);
     tracing::info!("Shutdown signal received, gracefully draining connections...");
 }

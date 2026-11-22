@@ -3,11 +3,16 @@ use crate::models::{
     SecurityEvent, ThreatCategory, TimelinePoint, VectorEntry, Verdict,
 };
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+const DEFAULT_READ_POOL_SIZE: usize = 4;
+const MAX_EVENT_PAGE_LIMIT: usize = 500;
+const P95_LATENCY_WINDOW: i64 = 1000;
 
 const PROFILE_COLS: &str = "id, name, description, is_active, is_builtin,
     soft_char_limit, hard_char_limit, block_threshold,
@@ -60,31 +65,60 @@ pub type Result<T> = std::result::Result<T, DbError>;
 
 #[derive(Clone)]
 pub struct Database {
-    conn: Arc<Mutex<Connection>>,
+    writer: Arc<Mutex<Connection>>,
+    readers: Arc<Vec<Mutex<Connection>>>,
+    reader_rr: Arc<AtomicUsize>,
     path: String,
 }
 
 impl Database {
     /// Initialize a new Database instance at the given path (or ":memory:")
-    /// Configures SQLite in WAL mode with normalized synchrony and foreign keys.
+    /// Configures SQLite in WAL mode with normalized synchrony, foreign keys,
+    /// and a read-only connection pool for concurrent reads.
     pub fn new(path: &str) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        Self::new_with_read_pool(path, DEFAULT_READ_POOL_SIZE)
+    }
+
+    /// Initialize a new Database instance with an explicit read-only connection pool size.
+    /// In-memory databases (`:memory:`) or `read_pool_size == 0` fall back to the writer connection.
+    pub fn new_with_read_pool(path: &str, read_pool_size: usize) -> Result<Self> {
+        let writer = Connection::open(path)?;
 
         // Apply WAL mode and durability pragmas
-        conn.execute_batch(
+        writer.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
 
-        let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
+        let mut db = Self {
+            writer: Arc::new(Mutex::new(writer)),
+            readers: Arc::new(Vec::new()),
+            reader_rr: Arc::new(AtomicUsize::new(0)),
             path: path.to_string(),
         };
 
         db.init_schema()?;
         db.seed_default_profiles()?;
+
+        let is_memory = path == ":memory:" || path.contains(":memory:");
+        if !is_memory && read_pool_size > 0 {
+            let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            if path.starts_with("file:") {
+                flags |= OpenFlags::SQLITE_OPEN_URI;
+            }
+            let mut pool = Vec::with_capacity(read_pool_size);
+            for _ in 0..read_pool_size {
+                let reader = Connection::open_with_flags(path, flags)?;
+                reader.execute_batch(
+                    "PRAGMA query_only = ON;
+                     PRAGMA busy_timeout = 5000;",
+                )?;
+                pool.push(Mutex::new(reader));
+            }
+            db.readers = Arc::new(pool);
+        }
 
         Ok(db)
     }
@@ -94,15 +128,48 @@ impl Database {
         &self.path
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
-        self.conn
+    /// Lightweight database liveness check for readiness probes.
+    pub fn ping(&self) -> Result<()> {
+        let conn = self.lock_reader()?;
+        let val: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
+        if val != 1 {
+            return Err(DbError::Validation(
+                "Database ping returned unexpected value".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.writer
             .lock()
-            .map_err(|e| DbError::LockError(format!("Mutex poisoned: {}", e)))
+            .map_err(|e| DbError::LockError(format!("Writer mutex poisoned: {}", e)))
+    }
+
+    fn lock_reader(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        if self.readers.is_empty() {
+            return self.lock_writer();
+        }
+        let len = self.readers.len();
+        let start = self.reader_rr.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let slot = &self.readers[(start + offset) % len];
+            match slot.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    return Err(DbError::LockError(format!("Reader mutex poisoned: {}", e)));
+                }
+            }
+        }
+        self.readers[start]
+            .lock()
+            .map_err(|e| DbError::LockError(format!("Reader mutex poisoned: {}", e)))
     }
 
     /// Creates all required tables if they don't already exist.
     pub fn init_schema(&self) -> Result<()> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_writer()?;
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS profiles (
@@ -169,10 +236,41 @@ impl Database {
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS seed_embedding_cache (
+                text_hash TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                embedding BLOB NOT NULL,
+                PRIMARY KEY (text_hash, model_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS metrics_totals (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                total_requests INTEGER NOT NULL DEFAULT 0,
+                blocked_requests INTEGER NOT NULL DEFAULT 0,
+                flagged_for_review_count INTEGER NOT NULL DEFAULT 0,
+                sum_latency_ms REAL NOT NULL DEFAULT 0.0
+            );
+
+            INSERT OR IGNORE INTO metrics_totals (id) VALUES (1);
+
+            CREATE TABLE IF NOT EXISTS metrics_category_totals (
+                primary_category TEXT PRIMARY KEY,
+                count INTEGER NOT NULL DEFAULT 0,
+                blocked INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS metrics_minute_buckets (
+                bucket TEXT PRIMARY KEY,
+                passed INTEGER NOT NULL DEFAULT 0,
+                blocked INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE INDEX IF NOT EXISTS idx_events_created_at ON security_events (created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_events_verdict ON security_events (verdict);
             CREATE INDEX IF NOT EXISTS idx_events_primary_category ON security_events (primary_category);
             CREATE INDEX IF NOT EXISTS idx_events_review_status ON security_events (review_status);
+            CREATE INDEX IF NOT EXISTS idx_events_flagged_review ON security_events (created_at DESC) WHERE flagged_for_review = 1;
+            CREATE INDEX IF NOT EXISTS idx_events_verdict_created ON security_events (verdict, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_vector_entries_polarity ON vector_entries (polarity);
             CREATE INDEX IF NOT EXISTS idx_vector_entries_category ON vector_entries (category);",
         )?;
@@ -227,17 +325,35 @@ impl Database {
             RiskProfile::guards_off_preset(),
         ];
 
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for preset in &presets {
-            if self.get_profile(&preset.name)?.is_none() {
-                self.insert_profile_internal(preset)?;
+            let exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM profiles WHERE name = ?1 LIMIT 1",
+                    params![preset.name],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !exists {
+                Self::insert_profile_tx(&tx, preset)?;
             }
         }
 
-        // Ensure at least one profile is marked active
-        if self.get_active_profile().is_err() {
-            self.activate_profile("default")?;
+        let has_active: bool = tx
+            .query_row(
+                "SELECT 1 FROM profiles WHERE is_active = 1 LIMIT 1",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_active {
+            tx.execute("UPDATE profiles SET is_active = 1 WHERE name = 'default'", [])?;
         }
 
+        tx.commit()?;
         Ok(())
     }
 
@@ -311,8 +427,7 @@ impl Database {
         })
     }
 
-    fn insert_profile_internal(&self, profile: &RiskProfile) -> Result<()> {
-        let conn = self.lock_conn()?;
+    fn insert_profile_tx(conn: &Connection, profile: &RiskProfile) -> Result<()> {
         let weights_json = serde_json::to_string(&profile.category_weights)?;
         let muted_json = serde_json::to_string(&profile.muted_rule_ids)?;
 
@@ -351,7 +466,7 @@ impl Database {
     // =========================================================================
 
     pub fn get_profile(&self, id_or_name: &str) -> Result<Option<RiskProfile>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_reader()?;
         let sql = format!(
             "SELECT {} FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
             PROFILE_COLS
@@ -363,7 +478,7 @@ impl Database {
     }
 
     pub fn get_active_profile(&self) -> Result<RiskProfile> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_reader()?;
         let sql = format!(
             "SELECT {} FROM profiles WHERE is_active = 1 LIMIT 1",
             PROFILE_COLS
@@ -375,7 +490,7 @@ impl Database {
     }
 
     pub fn list_profiles(&self) -> Result<Vec<RiskProfile>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_reader()?;
         let sql = format!(
             "SELECT {} FROM profiles ORDER BY is_active DESC, is_builtin DESC, name ASC",
             PROFILE_COLS
@@ -388,13 +503,6 @@ impl Database {
     }
 
     pub fn create_profile(&self, profile: &RiskProfile) -> Result<RiskProfile> {
-        if self.get_profile(&profile.name)?.is_some() {
-            return Err(DbError::Validation(format!(
-                "Profile with name '{}' already exists",
-                profile.name
-            )));
-        }
-
         let now = Utc::now().to_rfc3339();
         let mut new_profile = profile.clone();
         if new_profile.id.is_empty() {
@@ -405,28 +513,53 @@ impl Database {
         }
         new_profile.updated_at = now;
 
-        if new_profile.is_active {
-            let conn = self.lock_conn()?;
-            conn.execute("UPDATE profiles SET is_active = 0", [])?;
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
+                params![new_profile.name],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            return Err(DbError::Validation(format!(
+                "Profile with name '{}' already exists",
+                new_profile.name
+            )));
         }
-        self.insert_profile_internal(&new_profile)?;
+
+        if new_profile.is_active {
+            tx.execute("UPDATE profiles SET is_active = 0", [])?;
+        }
+        Self::insert_profile_tx(&tx, &new_profile)?;
+        tx.commit()?;
         Ok(new_profile)
     }
 
     pub fn update_profile(&self, id: &str, profile: &RiskProfile) -> Result<RiskProfile> {
-        if self.get_profile(id)?.is_none() {
-            return Err(DbError::NotFound(format!("Profile '{}' not found", id)));
-        }
-
         let now = Utc::now().to_rfc3339();
         let weights_json = serde_json::to_string(&profile.category_weights)?;
         let muted_json = serde_json::to_string(&profile.muted_rule_ids)?;
 
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let target_id =
+            existing_id.ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found", id)))?;
+
         if profile.is_active {
-            conn.execute("UPDATE profiles SET is_active = 0", [])?;
+            tx.execute("UPDATE profiles SET is_active = 0", [])?;
         }
-        conn.execute(
+        tx.execute(
             "UPDATE profiles SET
                 name = ?1,
                 description = ?2,
@@ -441,7 +574,7 @@ impl Database {
                 muted_rule_ids = ?11,
                 dlp_mode = ?12,
                 updated_at = ?13
-             WHERE id = ?14 OR name = ?14",
+             WHERE id = ?14",
             params![
                 profile.name,
                 profile.description,
@@ -456,53 +589,62 @@ impl Database {
                 muted_json,
                 profile.dlp_mode.as_str(),
                 now,
-                id,
+                target_id,
             ],
         )?;
-        drop(conn);
 
-        self.get_profile(&profile.id)?.map_or_else(
-            || {
-                self.get_profile(id)?.ok_or_else(|| {
-                    DbError::NotFound(format!("Profile '{}' not found after update", id))
-                })
-            },
-            Ok,
-        )
+        let fetch_sql = format!("SELECT {} FROM profiles WHERE id = ?1 LIMIT 1", PROFILE_COLS);
+        let updated = tx.query_row(&fetch_sql, params![target_id], Self::row_to_risk_profile)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn activate_profile(&self, id_or_name: &str) -> Result<RiskProfile> {
-        let profile = self
-            .get_profile(id_or_name)?
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let lookup_sql = format!(
+            "SELECT {} FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
+            PROFILE_COLS
+        );
+        let mut profile = tx
+            .query_row(&lookup_sql, params![id_or_name], Self::row_to_risk_profile)
+            .optional()?
             .ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found", id_or_name)))?;
 
-        let conn = self.lock_conn()?;
-        conn.execute("UPDATE profiles SET is_active = 0", [])?;
-        conn.execute(
+        tx.execute("UPDATE profiles SET is_active = 0", [])?;
+        tx.execute(
             "UPDATE profiles SET is_active = 1 WHERE id = ?1",
             params![profile.id],
         )?;
-        drop(conn);
-
-        self.get_profile(&profile.id)?
-            .ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found", profile.id)))
+        tx.commit()?;
+        profile.is_active = true;
+        Ok(profile)
     }
 
     pub fn delete_profile(&self, id_or_name: &str) -> Result<bool> {
-        let profile = self
-            .get_profile(id_or_name)?
-            .ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found", id_or_name)))?;
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT id, name, is_builtin FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
+                params![id_or_name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
 
-        if profile.is_builtin {
+        let (id, name, is_builtin) =
+            row.ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found", id_or_name)))?;
+
+        if is_builtin != 0 {
             return Err(DbError::Validation(format!(
                 "Builtin profile '{}' cannot be deleted",
-                profile.name
+                name
             )));
         }
 
-        let conn = self.lock_conn()?;
-        let affected = conn.execute("DELETE FROM profiles WHERE id = ?1", params![profile.id])?;
-
+        let affected = tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 
@@ -511,7 +653,6 @@ impl Database {
     // =========================================================================
 
     pub fn insert_event(&self, event: &SecurityEvent) -> Result<()> {
-        let conn = self.lock_conn()?;
         let matched_signals_json = serde_json::to_string(&event.matched_signals)?;
         let vector_matches_json = serde_json::to_string(&event.vector_matches)?;
         let norm_flags_json = serde_json::to_string(&event.normalization_flags)?;
@@ -528,7 +669,10 @@ impl Database {
                 (event.raw_prompt.clone(), event.normalized_prompt.clone())
             };
 
-        conn.execute(
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute(
             "INSERT INTO security_events (
                 id, raw_prompt, normalized_prompt, verdict, confidence,
                 risk_score, primary_category, matched_signals, vector_matches,
@@ -558,7 +702,7 @@ impl Database {
 
         // Update rule trigger stats for matched signals
         for sig in &event.matched_signals {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO rule_stats (rule_id, rule_name, category, trigger_count, false_positive_count, is_muted, last_triggered_at)
                  VALUES (?1, ?2, ?3, 1, 0, 0, ?4)
                  ON CONFLICT(rule_id) DO UPDATE SET
@@ -573,11 +717,56 @@ impl Database {
             )?;
         }
 
+        // Maintain O(1) greenfield metrics rollup tables inside the same transaction
+        let is_blocked = i64::from(event.verdict == Verdict::Blocked);
+        let is_passed = 1 - is_blocked;
+        let is_flagged = i64::from(event.flagged_for_review);
+
+        tx.execute(
+            "UPDATE metrics_totals
+             SET total_requests = total_requests + 1,
+                 blocked_requests = blocked_requests + ?1,
+                 flagged_for_review_count = flagged_for_review_count + ?2,
+                 sum_latency_ms = sum_latency_ms + ?3
+             WHERE id = 1",
+            params![is_blocked, is_flagged, event.latency_ms],
+        )?;
+
+        tx.execute(
+            "INSERT INTO metrics_category_totals (primary_category, count, blocked)
+             VALUES (?1, 1, ?2)
+             ON CONFLICT(primary_category) DO UPDATE SET
+                 count = count + 1,
+                 blocked = blocked + excluded.blocked",
+            params![event.primary_category.as_str(), is_blocked],
+        )?;
+
+        let bucket_opt = if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&event.created_at) {
+            Some(dt.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:00Z").to_string())
+        } else {
+            tx.query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:00Z', ?1)",
+                params![event.created_at],
+                |r| r.get::<_, Option<String>>(0),
+            )?
+        };
+        if let Some(bucket) = bucket_opt {
+            tx.execute(
+                "INSERT INTO metrics_minute_buckets (bucket, passed, blocked)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(bucket) DO UPDATE SET
+                     passed = passed + excluded.passed,
+                     blocked = blocked + excluded.blocked",
+                params![bucket, is_passed, is_blocked],
+            )?;
+        }
+
+        tx.commit()?;
         Ok(())
     }
 
     pub fn get_event(&self, id: &str) -> Result<Option<SecurityEvent>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_reader()?;
         let sql = format!(
             "SELECT {} FROM security_events WHERE id = ?1 LIMIT 1",
             EVENT_COLS
@@ -594,7 +783,7 @@ impl Database {
     }
 
     pub fn list_events_paged(&self, filter: &EventFilter) -> Result<(Vec<SecurityEvent>, usize)> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_reader()?;
 
         let mut conditions = Vec::new();
         let mut param_values: Vec<rusqlite::types::Value> = Vec::new();
@@ -678,7 +867,7 @@ impl Database {
             |r| r.get(0),
         )?;
 
-        let limit = filter.limit.unwrap_or(50);
+        let limit = filter.limit.unwrap_or(50).clamp(1, MAX_EVENT_PAGE_LIMIT);
         let offset = filter.offset.unwrap_or(0);
         let sort_col = match filter.sort_by.as_deref() {
             Some("verdict") => "verdict",
@@ -736,14 +925,20 @@ impl Database {
         mute_rule: Option<&str>,
         add_vector_anchor: bool,
     ) -> Result<ReviewResult> {
-        let event = self
-            .get_event(id)?
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let event_sql = format!(
+            "SELECT {} FROM security_events WHERE id = ?1 LIMIT 1",
+            EVENT_COLS
+        );
+        let event = tx
+            .query_row(&event_sql, params![id], Self::row_to_security_event)
+            .optional()?
             .ok_or_else(|| DbError::NotFound(format!("Event '{}' not found for review", id)))?;
 
-        let now = Utc::now().to_rfc3339();
-        let conn = self.lock_conn()?;
-
-        conn.execute(
+        tx.execute(
             "UPDATE security_events
              SET review_status = ?1, review_notes = ?2
              WHERE id = ?3",
@@ -756,7 +951,7 @@ impl Database {
         if action == "false_positive" {
             if add_vector_anchor {
                 let vector_id = format!("anchor-{}", Uuid::new_v4());
-                conn.execute(
+                tx.execute(
                     "INSERT INTO vector_entries (id, text, category, polarity, embedding, created_at)
                      VALUES (?1, ?2, ?3, 'benign', NULL, ?4)",
                     params![
@@ -771,7 +966,7 @@ impl Database {
             }
 
             for sig in &event.matched_signals {
-                conn.execute(
+                tx.execute(
                     "UPDATE rule_stats
                      SET false_positive_count = false_positive_count + 1
                      WHERE rule_id = ?1",
@@ -782,26 +977,42 @@ impl Database {
 
         let mut muted_rule_id = None;
         if let Some(rule_id) = mute_rule {
-            conn.execute(
+            tx.execute(
                 "UPDATE rule_stats SET is_muted = 1 WHERE rule_id = ?1",
                 params![rule_id],
             )?;
             muted_rule_id = Some(rule_id.to_string());
+
+            let prof_sql = format!(
+                "SELECT {} FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
+                PROFILE_COLS
+            );
+            let active_sql = format!(
+                "SELECT {} FROM profiles WHERE is_active = 1 LIMIT 1",
+                PROFILE_COLS
+            );
+            let target_prof = tx
+                .query_row(&prof_sql, params![event.profile_name], Self::row_to_risk_profile)
+                .optional()?
+                .or_else(|| {
+                    tx.query_row(&active_sql, [], Self::row_to_risk_profile)
+                        .optional()
+                        .ok()
+                        .flatten()
+                });
+            if let Some(mut prof) = target_prof
+                && !prof.muted_rule_ids.contains(&rule_id.to_string())
+            {
+                prof.muted_rule_ids.push(rule_id.to_string());
+                let muted_json = serde_json::to_string(&prof.muted_rule_ids)?;
+                tx.execute(
+                    "UPDATE profiles SET muted_rule_ids = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![muted_json, now, prof.id],
+                )?;
+            }
         }
 
-        drop(conn);
-
-        if let Some(rule_id) = mute_rule
-            && let Some(mut target_prof) = self
-                .get_profile(&event.profile_name)
-                .ok()
-                .flatten()
-                .or_else(|| self.get_active_profile().ok())
-            && !target_prof.muted_rule_ids.contains(&rule_id.to_string())
-        {
-            target_prof.muted_rule_ids.push(rule_id.to_string());
-            let _ = self.update_profile(&target_prof.id, &target_prof);
-        }
+        tx.commit()?;
 
         Ok(ReviewResult {
             success: true,
@@ -818,8 +1029,7 @@ impl Database {
     // Rule Statistics Management
     // =========================================================================
 
-    pub fn get_rule_stats(&self) -> Result<Vec<RuleStat>> {
-        let conn = self.lock_conn()?;
+    fn query_rule_stats(conn: &Connection) -> Result<Vec<RuleStat>> {
         let mut stmt = conn.prepare(
             "SELECT rule_id, rule_name, category, trigger_count, false_positive_count, is_muted, last_triggered_at
              FROM rule_stats
@@ -843,12 +1053,17 @@ impl Database {
         Ok(stats)
     }
 
+    pub fn get_rule_stats(&self) -> Result<Vec<RuleStat>> {
+        let conn = self.lock_reader()?;
+        Self::query_rule_stats(&conn)
+    }
+
     // =========================================================================
     // Vector Entries CRUD (Database-backed dynamic anchors)
     // =========================================================================
 
     pub fn insert_vector_entry(&self, entry: &VectorEntry) -> Result<()> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_writer()?;
         let embedding_json = entry
             .embedding
             .as_ref()
@@ -877,7 +1092,7 @@ impl Database {
     }
 
     pub fn update_vector_embedding(&self, id: &str, embedding: &[f32]) -> Result<()> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_writer()?;
         let embedding_json = serde_json::to_string(embedding)?;
         conn.execute(
             "UPDATE vector_entries SET embedding = ?1 WHERE id = ?2",
@@ -892,7 +1107,7 @@ impl Database {
         category: Option<&str>,
         search: Option<&str>,
     ) -> Result<Vec<VectorEntry>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_reader()?;
         let mut conditions = Vec::new();
         let mut param_values: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -936,7 +1151,7 @@ impl Database {
     }
 
     pub fn get_vector_entry(&self, id: &str) -> Result<Option<VectorEntry>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_reader()?;
         let sql = format!(
             "SELECT {} FROM vector_entries WHERE id = ?1 LIMIT 1",
             VECTOR_COLS
@@ -948,7 +1163,7 @@ impl Database {
     }
 
     pub fn delete_vector_entry(&self, id: &str) -> Result<bool> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_writer()?;
         let affected = conn.execute("DELETE FROM vector_entries WHERE id = ?1", params![id])?;
         Ok(affected > 0)
     }
@@ -958,54 +1173,47 @@ impl Database {
     // =========================================================================
 
     pub fn get_metrics(&self) -> Result<MetricsSummary> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_reader()?;
 
-        let total_requests: i64 =
-            conn.query_row("SELECT COUNT(*) FROM security_events", [], |r| r.get(0))?;
-
-        let blocked_requests: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM security_events WHERE verdict = 'BLOCKED'",
+        let (total_requests, blocked_requests, flagged_for_review_count, sum_latency_ms): (
+            i64,
+            i64,
+            i64,
+            f64,
+        ) = conn.query_row(
+            "SELECT total_requests, blocked_requests, flagged_for_review_count, sum_latency_ms
+             FROM metrics_totals
+             WHERE id = 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
 
-        let flagged_for_review_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM security_events WHERE flagged_for_review = 1",
-            [],
-            |r| r.get(0),
-        )?;
+        let avg_latency_ms = if total_requests > 0 {
+            sum_latency_ms / total_requests as f64
+        } else {
+            0.0
+        };
 
-        let avg_latency_ms: f64 = conn.query_row(
-            "SELECT COALESCE(AVG(latency_ms), 0.0) FROM security_events",
-            [],
-            |r| r.get(0),
-        )?;
-
-        // Compute P95 latency over a bounded recent window (last 10,000 events)
+        // Compute P95 latency over a bounded recent window (last 1,000 events)
         let mut p95_stmt = conn.prepare(
-            "SELECT latency_ms FROM (
-                 SELECT latency_ms FROM security_events ORDER BY created_at DESC LIMIT 10000
-             ) ORDER BY latency_ms ASC",
+            "SELECT latency_ms FROM security_events ORDER BY created_at DESC LIMIT ?1",
         )?;
-        let latencies: Vec<f64> = p95_stmt
-            .query_map([], |r| r.get(0))?
+        let mut latencies: Vec<f64> = p95_stmt
+            .query_map(params![P95_LATENCY_WINDOW], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<f64>>>()?;
+        drop(p95_stmt);
 
         let p95_latency_ms = if latencies.is_empty() {
             0.0
         } else {
+            latencies.sort_by(f64::total_cmp);
             let idx = ((latencies.len() as f64) * 0.95).floor() as usize;
             latencies[idx.min(latencies.len() - 1)]
         };
-        drop(p95_stmt);
 
-        // Category distribution with blocked counts & rates
+        // Category distribution from O(1) rollup table
         let mut cat_stmt = conn.prepare(
-            "SELECT primary_category,
-                    COUNT(*),
-                    COALESCE(SUM(CASE WHEN verdict = 'BLOCKED' THEN 1 ELSE 0 END), 0)
-             FROM security_events
-             GROUP BY primary_category",
+            "SELECT primary_category, count, blocked FROM metrics_category_totals",
         )?;
         let category_stats = cat_stmt
             .query_map([], |r| {
@@ -1029,14 +1237,10 @@ impl Database {
             .collect::<rusqlite::Result<HashMap<_, _>>>()?;
         drop(cat_stmt);
 
-        // Minute-bucketed timeline (last 60 active buckets, chronological)
+        // Minute-bucketed timeline from O(1) rollup table (last 60 active buckets, chronological)
         let mut tl_stmt = conn.prepare(
-            "SELECT strftime('%Y-%m-%dT%H:%M:00Z', created_at) AS bucket,
-                    COALESCE(SUM(CASE WHEN verdict != 'BLOCKED' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN verdict = 'BLOCKED' THEN 1 ELSE 0 END), 0)
-             FROM security_events
-             GROUP BY bucket
-             HAVING bucket IS NOT NULL
+            "SELECT bucket, passed, blocked
+             FROM metrics_minute_buckets
              ORDER BY bucket DESC
              LIMIT 60",
         )?;
@@ -1051,9 +1255,8 @@ impl Database {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         timeline.reverse();
         drop(tl_stmt);
-        drop(conn);
 
-        let rule_stats = self.get_rule_stats()?;
+        let rule_stats = Self::query_rule_stats(&conn)?;
         let block_rate = if total_requests > 0 {
             blocked_requests as f64 / total_requests as f64
         } else {
@@ -1074,11 +1277,92 @@ impl Database {
     }
 
     // -------------------------------------------------------------------------
+    // Retention & WAL Maintenance
+    // -------------------------------------------------------------------------
+
+    /// Prune security events older than `retention_days` (when > 0) and trim oldest rows
+    /// down to `max_rows` (when > 0) in bounded batches so writers are not starved.
+    /// Returns the total number of deleted event rows.
+    pub fn prune_events(
+        &self,
+        retention_days: u32,
+        max_rows: usize,
+        batch_size: usize,
+    ) -> Result<usize> {
+        let batch = batch_size.max(1);
+        let mut total_deleted: usize = 0;
+
+        if retention_days > 0 {
+            let cutoff_dt = Utc::now() - chrono::Duration::days(i64::from(retention_days));
+            let cutoff_iso = cutoff_dt.to_rfc3339();
+            let cutoff_bucket = cutoff_dt.format("%Y-%m-%dT%H:%M:00Z").to_string();
+
+            loop {
+                let mut conn = self.lock_writer()?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let deleted = tx.execute(
+                    "DELETE FROM security_events WHERE id IN (
+                        SELECT id FROM security_events WHERE created_at < ?1 ORDER BY created_at ASC LIMIT ?2
+                    )",
+                    params![cutoff_iso, batch as i64],
+                )?;
+                tx.commit()?;
+                total_deleted += deleted;
+                if deleted < batch {
+                    break;
+                }
+            }
+
+            let mut conn = self.lock_writer()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM metrics_minute_buckets
+                 WHERE bucket < ?1
+                   AND bucket NOT IN (SELECT bucket FROM metrics_minute_buckets ORDER BY bucket DESC LIMIT 60)",
+                params![cutoff_bucket],
+            )?;
+            tx.commit()?;
+        }
+
+        if max_rows > 0 {
+            loop {
+                let mut conn = self.lock_writer()?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let count: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM security_events", [], |r| r.get(0))?;
+                if (count as usize) <= max_rows {
+                    tx.commit()?;
+                    break;
+                }
+                let to_delete = ((count as usize) - max_rows).min(batch);
+                let deleted = tx.execute(
+                    "DELETE FROM security_events WHERE id IN (
+                        SELECT id FROM security_events ORDER BY created_at ASC LIMIT ?1
+                    )",
+                    params![to_delete as i64],
+                )?;
+                tx.commit()?;
+                total_deleted += deleted;
+                if deleted == 0 {
+                    break;
+                }
+            }
+        }
+
+        if total_deleted > 0 {
+            let conn = self.lock_writer()?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+
+        Ok(total_deleted)
+    }
+
+    // -------------------------------------------------------------------------
     // Runtime Settings Key/Value Persistence
     // -------------------------------------------------------------------------
 
     pub fn get_settings_map(&self) -> Result<HashMap<String, String>> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_reader()?;
         let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
         let map = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -1087,7 +1371,7 @@ impl Database {
     }
 
     pub fn upsert_setting(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_writer()?;
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO settings (key, value, updated_at)
@@ -1099,8 +1383,73 @@ impl Database {
     }
 
     pub fn clear_all_settings(&self) -> Result<()> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_writer()?;
         conn.execute("DELETE FROM settings", [])?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Seed Embedding Cache (Precomputed Compact Binary Vectors)
+    // -------------------------------------------------------------------------
+
+    pub fn get_seed_embeddings(
+        &self,
+        model_id: &str,
+        hashes: &[String],
+    ) -> Result<HashMap<String, Vec<f32>>> {
+        if hashes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let wanted: std::collections::HashSet<&str> = hashes.iter().map(String::as_str).collect();
+        let conn = self.lock_reader()?;
+        let mut stmt = conn.prepare(
+            "SELECT text_hash, embedding FROM seed_embedding_cache WHERE model_id = ?1",
+        )?;
+        let mut out = HashMap::with_capacity(wanted.len());
+        let rows = stmt.query_map(params![model_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row_res in rows {
+            let (hash, bytes) = row_res?;
+            if wanted.contains(hash.as_str()) && bytes.len().is_multiple_of(4) && !bytes.is_empty()
+            {
+                let vec: Vec<f32> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c))
+                    .collect();
+                out.insert(hash, vec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn put_seed_embeddings(
+        &self,
+        model_id: &str,
+        entries: &[(String, Vec<f32>)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO seed_embedding_cache (text_hash, model_id, embedding)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(text_hash, model_id) DO UPDATE SET embedding = excluded.embedding",
+            )?;
+            for (hash, vec) in entries {
+                let mut bytes = Vec::with_capacity(vec.len() * 4);
+                for &val in vec {
+                    bytes.extend_from_slice(&val.to_le_bytes());
+                }
+                stmt.execute(params![hash, model_id, bytes])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 }

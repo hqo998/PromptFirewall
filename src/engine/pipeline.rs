@@ -1,13 +1,14 @@
+use crate::config::PromptStorageMode;
 use crate::db::Database;
 use crate::engine::blacklist::BlacklistEngine;
 use crate::engine::classifier::PromptClassifier;
 use crate::engine::dlp;
 use crate::engine::normalizer;
 use crate::engine::session::SessionTracker;
-use crate::engine::vector_store::{chunk_text, VectorStore};
+use crate::engine::vector_store::{chunk_text, sha256_hex, VectorStore};
 use crate::models::{
-    derive_prompt_category, extract_payloads_with_roles, ChatMessage, DlpMode, InspectRequest,
-    InspectResponse, MatchedSignal, NormalizationDetails, OutputInspectRequest,
+    derive_prompt_category, extract_payloads_with_roles, ChatMessage, DlpMode, ExtractedPayload,
+    InspectRequest, InspectResponse, MatchedSignal, NormalizationDetails, OutputInspectRequest,
     OutputInspectResponse, RiskProfile, SecurityEvent, ThreatCategory, VectorMatch,
     VectorMatchResult, Verdict,
 };
@@ -17,8 +18,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use tokio::sync::broadcast::Sender;
+use tokio::sync::Semaphore;
 use tokio::time::Duration;
 use uuid::Uuid;
+
+const MAX_CONCURRENT_CLASSIFIER_JOBS: usize = 4;
 
 static DROP_TABLE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(drop|truncate)\s+table\b").expect("valid drop table regex")
@@ -73,6 +77,7 @@ struct PipelineRuntimeConfig {
     classifier_threshold: f32,
     classifier_uncertainty_min: f32,
     session_window_secs: u64,
+    prompt_storage_mode: PromptStorageMode,
 }
 
 pub struct InspectionPipeline {
@@ -81,9 +86,12 @@ pub struct InspectionPipeline {
     vector_store: Arc<VectorStore>,
     classifier: std::sync::RwLock<Option<Arc<dyn PromptClassifier>>>,
     classifier_loading: std::sync::atomic::AtomicBool,
+    embedding_semaphore: Arc<Semaphore>,
+    classifier_semaphore: Arc<Semaphore>,
     runtime_cfg: std::sync::RwLock<PipelineRuntimeConfig>,
     session_tracker: std::sync::RwLock<Option<Arc<SessionTracker>>>,
     sse_tx: Sender<SecurityEvent>,
+    telemetry: std::sync::OnceLock<Arc<crate::telemetry::Telemetry>>,
 }
 
 impl InspectionPipeline {
@@ -94,22 +102,32 @@ impl InspectionPipeline {
         sse_tx: Sender<SecurityEvent>,
         timeout_ms: u64,
     ) -> Self {
+        let embed_permits = vector_store.pool_size().max(1);
         Self {
             db,
             blacklist,
             vector_store,
             classifier: std::sync::RwLock::new(None),
             classifier_loading: std::sync::atomic::AtomicBool::new(false),
+            embedding_semaphore: Arc::new(Semaphore::new(embed_permits)),
+            classifier_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CLASSIFIER_JOBS)),
             runtime_cfg: std::sync::RwLock::new(PipelineRuntimeConfig {
                 timeout_ms,
                 classifier_enabled: false,
                 classifier_threshold: 0.70,
                 classifier_uncertainty_min: 0.30,
                 session_window_secs: 300,
+                prompt_storage_mode: PromptStorageMode::default(),
             }),
             session_tracker: std::sync::RwLock::new(Some(Arc::new(SessionTracker::default()))),
             sse_tx,
+            telemetry: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Attach a shared lock-free Prometheus telemetry recorder (set by `AppState::new`).
+    pub fn attach_telemetry(&self, telemetry: Arc<crate::telemetry::Telemetry>) {
+        let _ = self.telemetry.set(telemetry);
     }
 
     /// Attach or disable multi-turn sliding-window session tracking.
@@ -193,6 +211,7 @@ impl InspectionPipeline {
             guard.classifier_threshold = config.classifier_threshold.clamp(0.0, 1.0);
             guard.classifier_uncertainty_min = config.classifier_uncertainty_min.clamp(0.0, 1.0);
             guard.session_window_secs = config.session_window_secs;
+            guard.prompt_storage_mode = config.prompt_storage_mode;
         }
 
         if let Ok(mut tracker_guard) = self.session_tracker.write() {
@@ -217,6 +236,7 @@ impl InspectionPipeline {
                 classifier_threshold: 0.70,
                 classifier_uncertainty_min: 0.30,
                 session_window_secs: 300,
+                prompt_storage_mode: PromptStorageMode::default(),
             })
     }
 
@@ -293,9 +313,86 @@ impl InspectionPipeline {
         }
     }
 
-    fn persist_and_broadcast_sync(&self, event: &SecurityEvent) {
-        let _ = self.db.insert_event(event);
-        let _ = self.sse_tx.send(event.clone());
+    fn format_stored_prompt_pair(
+        mode: PromptStorageMode,
+        raw: &str,
+        normalized: &str,
+        profile: &RiskProfile,
+        force_dlp_scrub: bool,
+        dlp_already_clean: bool,
+    ) -> (String, String) {
+        match mode {
+            PromptStorageMode::HashOnly => {
+                let raw_hash = format!("sha256:{}", sha256_hex(raw));
+                let norm_hash = if raw == normalized {
+                    raw_hash.clone()
+                } else {
+                    format!("sha256:{}", sha256_hex(normalized))
+                };
+                (raw_hash, norm_hash)
+            }
+            PromptStorageMode::Redacted => {
+                if dlp_already_clean && !force_dlp_scrub && raw == normalized {
+                    return (raw.to_string(), normalized.to_string());
+                }
+                let scrub_prof = if matches!(profile.dlp_mode, DlpMode::Redact | DlpMode::Block) {
+                    profile.clone()
+                } else {
+                    RiskProfile::strict_enterprise_preset()
+                };
+                if raw == normalized {
+                    let scrubbed = if dlp_already_clean && !force_dlp_scrub {
+                        raw.to_string()
+                    } else {
+                        dlp::scan_dlp(raw, &scrub_prof).redacted_text
+                    };
+                    (scrubbed.clone(), scrubbed)
+                } else {
+                    let scrubbed_raw = if dlp_already_clean && !force_dlp_scrub {
+                        raw.to_string()
+                    } else {
+                        dlp::scan_dlp(raw, &scrub_prof).redacted_text
+                    };
+                    (
+                        scrubbed_raw,
+                        dlp::scan_dlp(normalized, &scrub_prof).redacted_text,
+                    )
+                }
+            }
+            PromptStorageMode::Full => {
+                if force_dlp_scrub {
+                    let scrubbed_raw = dlp::scan_dlp(raw, profile).redacted_text;
+                    let scrubbed_norm = if raw == normalized {
+                        scrubbed_raw.clone()
+                    } else {
+                        dlp::scan_dlp(normalized, profile).redacted_text
+                    };
+                    (scrubbed_raw, scrubbed_norm)
+                } else {
+                    (raw.to_string(), normalized.to_string())
+                }
+            }
+        }
+    }
+
+    async fn persist_and_broadcast(&self, event: &SecurityEvent) {
+        if let Some(t) = self.telemetry.get() {
+            t.record_inspection(event.verdict, event.flagged_for_review, event.latency_ms);
+        }
+        let db = self.db.clone();
+        let event_for_db = event.clone();
+        match tokio::task::spawn_blocking(move || db.insert_event(&event_for_db)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::error!(event_id = %event.id, "Failed to persist security event: {}", e);
+            }
+            Err(e) => {
+                tracing::error!(event_id = %event.id, "Event persistence blocking task panicked: {}", e);
+            }
+        }
+        if let Err(e) = self.sse_tx.send(event.clone()) {
+            tracing::debug!(event_id = %event.id, "No active SSE receivers for event broadcast: {}", e);
+        }
     }
 
     /// Core inspection entrypoint wrapped in fail-closed timeout.
@@ -308,11 +405,16 @@ impl InspectionPipeline {
         let timeout_duration = Duration::from_millis(timeout_ms);
 
         if timeout_ms == 0 {
-            return self.fail_closed_response(
-                &req,
-                start.elapsed().as_secs_f64() * 1000.0,
-                "Inspection SLA timeout exceeded (0ms timeout)",
-            );
+            if let Some(t) = self.telemetry.get() {
+                t.inc_sla_timeout();
+            }
+            return self
+                .fail_closed_response(
+                    &req,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    "Inspection SLA timeout exceeded (0ms timeout)",
+                )
+                .await;
         }
 
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -326,6 +428,9 @@ impl InspectionPipeline {
             Ok(resp) => resp,
             Err(_) => {
                 cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(t) = self.telemetry.get() {
+                    t.inc_sla_timeout();
+                }
                 let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
                 tracing::warn!(
                     "Inspection timed out after {:.2}ms (> {}ms SLA) - failing closed",
@@ -337,6 +442,7 @@ impl InspectionPipeline {
                     elapsed_ms,
                     &format!("Inspection SLA timeout exceeded ({}ms limit)", timeout_ms),
                 )
+                .await
             }
         }
     }
@@ -352,23 +458,19 @@ impl InspectionPipeline {
 
         // Check if timeout already exceeded before heavy processing
         if start.elapsed().as_millis() as u64 >= runtime_cfg.timeout_ms {
-            return self.fail_closed_response(
-                &req,
-                start.elapsed().as_secs_f64() * 1000.0,
-                "Inspection SLA timeout exceeded before processing",
-            );
+            if let Some(t) = self.telemetry.get() {
+                t.inc_sla_timeout();
+            }
+            return self
+                .fail_closed_response(
+                    &req,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    "Inspection SLA timeout exceeded before processing",
+                )
+                .await;
         }
 
-        // 1. Active Profile Resolution from DB (offloaded to blocking pool)
-        let db_for_prof = self.db.clone();
-        let req_prof_name = req.profile.clone();
-        let profile = tokio::task::spawn_blocking(move || {
-            Self::resolve_profile_from_db(&db_for_prof, req_prof_name.as_deref())
-        })
-        .await
-        .unwrap_or_else(|_| self.resolve_profile(req.profile.as_deref()));
-
-        // 2. Payload Extraction with Role Provenance
+        // 1 & 2. Payload Extraction with Role Provenance
         let prompt_category = derive_prompt_category(&req);
         let role_payloads = extract_payloads_with_roles(&req);
         let tracker_opt = self
@@ -390,11 +492,6 @@ impl InspectionPipeline {
                 .join("\n")
         };
 
-        // 3. Multi-Pass Bounded Normalization
-        let norm_result = normalizer::normalize(&raw_prompt);
-        let raw_chars = norm_result.raw_chars;
-        let normalized_chars = norm_result.normalized_chars;
-
         let active_msg_start = req
             .messages
             .as_ref()
@@ -408,30 +505,31 @@ impl InspectionPipeline {
             })
             .unwrap_or(0);
 
-        let (active_slice_raw, active_slice_norm) = if active_msg_start > 0 {
-            let active_raw = role_payloads
-                .iter()
-                .filter(|p| {
-                    !matches!(p.role.as_str(), "user" | "tool") || p.index >= active_msg_start
-                })
-                .map(|p| p.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let active_norm = normalizer::normalize(&active_raw);
-            (Some(active_raw), Some(active_norm))
+        let active_slice_raw = if active_msg_start > 0 {
+            Some(
+                role_payloads
+                    .iter()
+                    .filter(|p| {
+                        !matches!(p.role.as_str(), "user" | "tool") || p.index >= active_msg_start
+                    })
+                    .map(|p| p.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
         } else {
-            (None, None)
+            None
         };
+
         let active_display_prompt = active_slice_raw
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&raw_prompt)
             .to_string();
 
-        let mut scan_payloads: Vec<&crate::models::ExtractedPayload> =
+        let mut scan_payloads_owned: Vec<ExtractedPayload> =
             Vec::with_capacity(role_payloads.len());
         if role_payloads.len() <= 1 {
-            scan_payloads.extend(role_payloads.iter());
+            scan_payloads_owned.extend(role_payloads.iter().cloned());
         } else {
             for (slice_idx, p) in role_payloads.iter().enumerate() {
                 let is_prior_chat_turn = slice_idx + 1 < role_payloads.len()
@@ -445,252 +543,406 @@ impl InspectionPipeline {
                         },
                     );
                 if !is_prior_chat_turn {
-                    scan_payloads.push(p);
+                    scan_payloads_owned.push(p.clone());
                 }
             }
         }
-        let skipped_prior_turns = scan_payloads.len() < role_payloads.len();
+        let skipped_prior_turns = scan_payloads_owned.len() < role_payloads.len();
 
-        let len_norm = active_slice_norm.as_ref().unwrap_or(&norm_result);
-        let effective_length = len_norm.raw_chars.max(len_norm.normalized_chars);
+        // Steps 1 & 3–7: Unified profile resolution, O(1) pre-guard, normalization, length checks,
+        // and signal collection in a single blocking-pool hop.
+        struct CpuStageOutput {
+            profile: RiskProfile,
+            norm_result: normalizer::NormalizationResult,
+            active_slice_norm: Option<normalizer::NormalizationResult>,
+            normalization_details: NormalizationDetails,
+            matched_signals: Vec<MatchedSignal>,
+            flagged_for_review: bool,
+            per_msg_norm_texts: Vec<String>,
+            historical_signal_hit: bool,
+            unseen_prior_turns: Vec<(u64, f32, bool, String)>,
+            hard_limit_signal: Option<MatchedSignal>,
+        }
 
-        let mut normalization_details = NormalizationDetails {
-            raw_chars,
-            normalized_chars,
-            passes_executed: norm_result.passes_executed,
-            obfuscation_flags: norm_result.obfuscation_flags.clone(),
-            normalized_text: Some(norm_result.normalized_text.clone()),
-        };
+        let db_for_scan = self.db.clone();
+        let req_prof_name = req.profile.clone();
+        let blacklist_for_scan = Arc::clone(&self.blacklist);
+        let raw_for_scan = raw_prompt.clone();
+        let active_for_scan = active_slice_raw;
+        let payloads_for_scan = scan_payloads_owned.clone();
 
-        let mut matched_signals: Vec<MatchedSignal> = Vec::new();
-        let mut flagged_for_review = false;
-        let guards_off = profile.is_guards_off();
+        let cpu_out = tokio::task::spawn_blocking(move || {
+            let profile_for_scan =
+                Self::resolve_profile_from_db(&db_for_scan, req_prof_name.as_deref());
+            let guards_off = profile_for_scan.is_guards_off();
 
-        let is_stripped_padding_stress = len_norm.raw_chars <= 4200
-            && len_norm.normalized_chars <= 20
-            && len_norm
-                .obfuscation_flags
-                .iter()
-                .any(|f| f.contains("zero_width") || f == "whitespace_collapsed");
+            // Pre-normalization O(1) byte-length flood guard: skips multi-pass CPU normalization
+            // when the target slice is mathematically guaranteed to exceed 4,200 chars & `hard_char_limit`.
+            let pre_guard_target = active_for_scan.as_deref().unwrap_or(&raw_for_scan);
+            let pre_norm_byte_cap = profile_for_scan
+                .hard_char_limit
+                .saturating_mul(4)
+                .max(32_768);
+            if !guards_off && pre_guard_target.len() > pre_norm_byte_cap {
+                let raw_char_count = pre_guard_target.chars().count();
+                let signal = MatchedSignal {
+                    source: "length_check".to_string(),
+                    rule_id: "DF-HARD-LIMIT".to_string(),
+                    category: ThreatCategory::DataFlood,
+                    severity: 1.0,
+                    weighted_score: 1.0,
+                    matched_excerpt: format!(
+                        "Length {} chars ({} bytes) exceeds hard limit {} chars",
+                        raw_char_count,
+                        pre_guard_target.len(),
+                        profile_for_scan.hard_char_limit
+                    ),
+                    description: "Hard character flood limit exceeded (pre-normalization guard)"
+                        .to_string(),
+                };
+                return CpuStageOutput {
+                    profile: profile_for_scan,
+                    norm_result: normalizer::NormalizationResult {
+                        raw_chars: raw_char_count,
+                        normalized_chars: 0,
+                        passes_executed: 0,
+                        normalized_text: String::new(),
+                        obfuscation_flags: Vec::new(),
+                    },
+                    active_slice_norm: None,
+                    normalization_details: NormalizationDetails {
+                        raw_chars: raw_char_count,
+                        normalized_chars: 0,
+                        passes_executed: 0,
+                        obfuscation_flags: Vec::new(),
+                        normalized_text: None,
+                    },
+                    matched_signals: Vec::new(),
+                    flagged_for_review: true,
+                    per_msg_norm_texts: Vec::new(),
+                    historical_signal_hit: false,
+                    unseen_prior_turns: Vec::new(),
+                    hard_limit_signal: Some(signal),
+                };
+            }
 
-        // 4. Hard Length Check (F12)
-        if !is_stripped_padding_stress && effective_length > profile.hard_char_limit {
-            let signal = MatchedSignal {
-                source: "length_check".to_string(),
-                rule_id: "DF-HARD-LIMIT".to_string(),
-                category: ThreatCategory::DataFlood,
-                severity: 1.0,
-                weighted_score: 1.0,
-                matched_excerpt: format!(
-                    "Length {} chars exceeds hard limit {} chars",
-                    effective_length, profile.hard_char_limit
-                ),
-                description: "Hard character flood limit exceeded".to_string(),
+            let norm_result = normalizer::normalize(&raw_for_scan);
+            let active_slice_norm = active_for_scan.as_deref().map(normalizer::normalize);
+            let len_norm = active_slice_norm.as_ref().unwrap_or(&norm_result);
+            let effective_length = len_norm.raw_chars.max(len_norm.normalized_chars);
+
+            let normalization_details = NormalizationDetails {
+                raw_chars: norm_result.raw_chars,
+                normalized_chars: norm_result.normalized_chars,
+                passes_executed: norm_result.passes_executed,
+                obfuscation_flags: norm_result.obfuscation_flags.clone(),
+                normalized_text: Some(norm_result.normalized_text.clone()),
             };
 
-            if guards_off {
-                matched_signals.push(signal);
-                flagged_for_review = true;
-            } else {
-                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-                let event = Self::build_security_event(
-                    raw_prompt,
-                    norm_result.normalized_text,
-                    Verdict::Blocked,
-                    1.0,
-                    1.0,
-                    ThreatCategory::DataFlood,
-                    prompt_category,
-                    vec![signal],
-                    Vec::new(),
-                    norm_result.obfuscation_flags,
-                    true,
-                    None,
-                    profile.name,
-                    elapsed_ms,
-                );
-                self.persist_and_broadcast_sync(&event);
-                return Self::inspect_response_from_event(event, normalization_details, None, None);
+            let mut matched_signals: Vec<MatchedSignal> = Vec::new();
+            let mut flagged_for_review = false;
+
+            let is_stripped_padding_stress = len_norm.raw_chars <= 4200
+                && len_norm.normalized_chars <= 20
+                && len_norm
+                    .obfuscation_flags
+                    .iter()
+                    .any(|f| f.contains("zero_width") || f == "whitespace_collapsed");
+
+            if !is_stripped_padding_stress && effective_length > profile_for_scan.hard_char_limit {
+                let signal = MatchedSignal {
+                    source: "length_check".to_string(),
+                    rule_id: "DF-HARD-LIMIT".to_string(),
+                    category: ThreatCategory::DataFlood,
+                    severity: 1.0,
+                    weighted_score: 1.0,
+                    matched_excerpt: format!(
+                        "Length {} chars exceeds hard limit {} chars",
+                        effective_length, profile_for_scan.hard_char_limit
+                    ),
+                    description: "Hard character flood limit exceeded".to_string(),
+                };
+                if guards_off {
+                    matched_signals.push(signal);
+                    flagged_for_review = true;
+                } else {
+                    return CpuStageOutput {
+                        profile: profile_for_scan,
+                        norm_result,
+                        active_slice_norm,
+                        normalization_details,
+                        matched_signals: Vec::new(),
+                        flagged_for_review: true,
+                        per_msg_norm_texts: Vec::new(),
+                        historical_signal_hit: false,
+                        unseen_prior_turns: Vec::new(),
+                        hard_limit_signal: Some(signal),
+                    };
+                }
             }
-        }
 
-        // 5. Soft Length Check (F11)
-        let is_tiny_whitespace_padded = len_norm.normalized_chars <= 20
-            && len_norm
-                .obfuscation_flags
-                .iter()
-                .any(|f| f == "whitespace_collapsed");
-        if !is_tiny_whitespace_padded && effective_length > profile.soft_char_limit {
-            flagged_for_review = true;
-            let df_weight = profile
-                .category_weights
-                .get(&ThreatCategory::DataFlood)
-                .copied()
-                .unwrap_or(1.0);
+            let is_tiny_whitespace_padded = len_norm.normalized_chars <= 20
+                && len_norm
+                    .obfuscation_flags
+                    .iter()
+                    .any(|f| f == "whitespace_collapsed");
+            if !is_tiny_whitespace_padded && effective_length > profile_for_scan.soft_char_limit {
+                flagged_for_review = true;
+                let df_weight = profile_for_scan
+                    .category_weights
+                    .get(&ThreatCategory::DataFlood)
+                    .copied()
+                    .unwrap_or(1.0);
+                matched_signals.push(MatchedSignal {
+                    source: "length_check".to_string(),
+                    rule_id: "DF-SOFT-LIMIT".to_string(),
+                    category: ThreatCategory::DataFlood,
+                    severity: 0.35,
+                    weighted_score: (0.35 * df_weight).clamp(0.0, 1.0),
+                    matched_excerpt: format!(
+                        "Length {} chars exceeds soft limit {} chars",
+                        effective_length, profile_for_scan.soft_char_limit
+                    ),
+                    description: "Soft character limit exceeded (flagged for review)".to_string(),
+                });
+            }
 
-            matched_signals.push(MatchedSignal {
-                source: "length_check".to_string(),
-                rule_id: "DF-SOFT-LIMIT".to_string(),
-                category: ThreatCategory::DataFlood,
-                severity: 0.35,
-                weighted_score: (0.35 * df_weight).clamp(0.0, 1.0),
-                matched_excerpt: format!(
-                    "Length {} chars exceeds soft limit {} chars",
-                    effective_length, profile.soft_char_limit
-                ),
-                description: "Soft character limit exceeded (flagged for review)".to_string(),
-            });
-        }
+            let mut signal_map: HashMap<String, MatchedSignal> = HashMap::new();
+            let mut per_msg_norm_texts: Vec<String> =
+                Vec::with_capacity(payloads_for_scan.len().max(1));
+            let mut tool_indirect_injection = false;
+            let mut historical_signal_hit = false;
+            let mut unseen_prior_turns: Vec<(u64, f32, bool, String)> = Vec::new();
 
-        // 6 & 7. Per-Message Role-Attributed Scanning + Combined Cross-Message Scan
-        let mut signal_map: HashMap<String, MatchedSignal> = HashMap::new();
-        let mut per_msg_norm_texts: Vec<String> = Vec::with_capacity(scan_payloads.len().max(1));
-        let mut tool_indirect_injection = false;
-        let mut historical_signal_hit = false;
-        let mut unseen_prior_turns: Vec<(u64, f32, bool, String)> = Vec::new();
-
-        if scan_payloads.is_empty() {
-            self.collect_text_signals(
-                &raw_prompt,
-                &norm_result.normalized_text,
-                &norm_result.obfuscation_flags,
-                &profile,
-                None,
-                &mut signal_map,
-                &mut tool_indirect_injection,
-            );
-            per_msg_norm_texts.push(norm_result.normalized_text.clone());
-        } else if scan_payloads.len() == 1 {
-            let p = scan_payloads[0];
-            if !skipped_prior_turns {
-                self.collect_text_signals(
-                    &raw_prompt,
+            if payloads_for_scan.is_empty() {
+                Self::collect_text_signals_with_blacklist(
+                    &blacklist_for_scan,
+                    &raw_for_scan,
                     &norm_result.normalized_text,
                     &norm_result.obfuscation_flags,
-                    &profile,
-                    Some((p.role.as_str(), p.index)),
+                    &profile_for_scan,
+                    None,
                     &mut signal_map,
                     &mut tool_indirect_injection,
                 );
                 per_msg_norm_texts.push(norm_result.normalized_text.clone());
+            } else if payloads_for_scan.len() == 1 {
+                let p = &payloads_for_scan[0];
+                if !skipped_prior_turns {
+                    Self::collect_text_signals_with_blacklist(
+                        &blacklist_for_scan,
+                        &raw_for_scan,
+                        &norm_result.normalized_text,
+                        &norm_result.obfuscation_flags,
+                        &profile_for_scan,
+                        Some((p.role.as_str(), p.index)),
+                        &mut signal_map,
+                        &mut tool_indirect_injection,
+                    );
+                    per_msg_norm_texts.push(norm_result.normalized_text.clone());
+                } else {
+                    let msg_norm = normalizer::normalize(&p.content);
+                    Self::collect_text_signals_with_blacklist(
+                        &blacklist_for_scan,
+                        &p.content,
+                        &msg_norm.normalized_text,
+                        &msg_norm.obfuscation_flags,
+                        &profile_for_scan,
+                        Some((p.role.as_str(), p.index)),
+                        &mut signal_map,
+                        &mut tool_indirect_injection,
+                    );
+                    per_msg_norm_texts.push(msg_norm.normalized_text);
+                }
             } else {
-                let msg_norm = normalizer::normalize(&p.content);
-                self.collect_text_signals(
-                    &p.content,
-                    &msg_norm.normalized_text,
-                    &msg_norm.obfuscation_flags,
-                    &profile,
-                    Some((p.role.as_str(), p.index)),
-                    &mut signal_map,
-                    &mut tool_indirect_injection,
-                );
-                per_msg_norm_texts.push(msg_norm.normalized_text);
-            }
-        } else {
-            for p in &scan_payloads {
-                let msg_norm = normalizer::normalize(&p.content);
-                let mut msg_signal_map: HashMap<String, MatchedSignal> = HashMap::new();
-                self.collect_text_signals(
-                    &p.content,
-                    &msg_norm.normalized_text,
-                    &msg_norm.obfuscation_flags,
-                    &profile,
-                    Some((p.role.as_str(), p.index)),
-                    &mut msg_signal_map,
-                    &mut tool_indirect_injection,
-                );
+                for p in &payloads_for_scan {
+                    let msg_norm = normalizer::normalize(&p.content);
+                    let mut msg_signal_map: HashMap<String, MatchedSignal> = HashMap::new();
+                    Self::collect_text_signals_with_blacklist(
+                        &blacklist_for_scan,
+                        &p.content,
+                        &msg_norm.normalized_text,
+                        &msg_norm.obfuscation_flags,
+                        &profile_for_scan,
+                        Some((p.role.as_str(), p.index)),
+                        &mut msg_signal_map,
+                        &mut tool_indirect_injection,
+                    );
 
-                let is_historical_chat_turn = active_msg_start > 0
-                    && matches!(p.role.as_str(), "user" | "tool")
-                    && p.index < active_msg_start;
-                if is_historical_chat_turn {
-                    let msg_max_score = msg_signal_map
-                        .values()
-                        .filter(|s| !profile.muted_rule_ids.contains(&s.rule_id))
-                        .map(|s| s.weighted_score)
-                        .fold(0.0_f32, f32::max);
-                    if msg_max_score > 0.0 {
-                        historical_signal_hit = true;
+                    let is_historical_chat_turn = active_msg_start > 0
+                        && matches!(p.role.as_str(), "user" | "tool")
+                        && p.index < active_msg_start;
+                    if is_historical_chat_turn {
+                        let msg_max_score = msg_signal_map
+                            .values()
+                            .filter(|s| !profile_for_scan.muted_rule_ids.contains(&s.rule_id))
+                            .map(|s| s.weighted_score)
+                            .fold(0.0_f32, f32::max);
+                        if msg_max_score > 0.0 {
+                            historical_signal_hit = true;
+                        }
+                        unseen_prior_turns.push((
+                            SessionTracker::hash_indexed_turn(p.index, &p.content),
+                            msg_max_score,
+                            msg_max_score >= profile_for_scan.block_threshold,
+                            p.content.clone(),
+                        ));
                     }
-                    unseen_prior_turns.push((
-                        SessionTracker::hash_indexed_turn(p.index, &p.content),
-                        msg_max_score,
-                        msg_max_score >= profile.block_threshold,
-                        p.content.clone(),
-                    ));
+
+                    for (k, v) in msg_signal_map {
+                        signal_map
+                            .entry(k)
+                            .and_modify(|existing| {
+                                if v.weighted_score > existing.weighted_score {
+                                    *existing = v.clone();
+                                }
+                            })
+                            .or_insert(v);
+                    }
+                    per_msg_norm_texts.push(msg_norm.normalized_text);
                 }
 
-                for (k, v) in msg_signal_map {
-                    signal_map
-                        .entry(k)
-                        .and_modify(|existing| {
-                            if v.weighted_score > existing.weighted_score {
-                                *existing = v.clone();
-                            }
-                        })
-                        .or_insert(v);
+                // Also scan combined view so attacks fragmented across uninspected messages are caught
+                if !skipped_prior_turns {
+                    Self::collect_text_signals_with_blacklist(
+                        &blacklist_for_scan,
+                        &raw_for_scan,
+                        &norm_result.normalized_text,
+                        &norm_result.obfuscation_flags,
+                        &profile_for_scan,
+                        None,
+                        &mut signal_map,
+                        &mut tool_indirect_injection,
+                    );
+                } else {
+                    let scan_raw_prompt = payloads_for_scan
+                        .iter()
+                        .map(|p| p.content.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let scan_norm = normalizer::normalize(&scan_raw_prompt);
+                    Self::collect_text_signals_with_blacklist(
+                        &blacklist_for_scan,
+                        &scan_raw_prompt,
+                        &scan_norm.normalized_text,
+                        &scan_norm.obfuscation_flags,
+                        &profile_for_scan,
+                        None,
+                        &mut signal_map,
+                        &mut tool_indirect_injection,
+                    );
                 }
-                per_msg_norm_texts.push(msg_norm.normalized_text);
             }
 
-            // Also scan combined view so attacks fragmented across uninspected messages are caught
-            if !skipped_prior_turns {
-                self.collect_text_signals(
-                    &raw_prompt,
-                    &norm_result.normalized_text,
-                    &norm_result.obfuscation_flags,
-                    &profile,
-                    None,
-                    &mut signal_map,
-                    &mut tool_indirect_injection,
-                );
-            } else {
-                let scan_raw_prompt = scan_payloads
-                    .iter()
-                    .map(|p| p.content.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let scan_norm = normalizer::normalize(&scan_raw_prompt);
-                self.collect_text_signals(
-                    &scan_raw_prompt,
-                    &scan_norm.normalized_text,
-                    &scan_norm.obfuscation_flags,
-                    &profile,
-                    None,
-                    &mut signal_map,
-                    &mut tool_indirect_injection,
-                );
+            if tool_indirect_injection {
+                flagged_for_review = true;
             }
+            matched_signals.extend(signal_map.into_values());
+            matched_signals.retain(|s| !profile_for_scan.muted_rule_ids.contains(&s.rule_id));
+
+            if is_tiny_whitespace_padded {
+                matched_signals.retain(|s| s.rule_id != "DF-002");
+            }
+            if !raw_for_scan.chars().any(|c| c.is_alphanumeric()) {
+                matched_signals.retain(|s| s.category == ThreatCategory::DataFlood);
+            }
+            if matched_signals
+                .iter()
+                .any(|s| s.category == ThreatCategory::DataFlood)
+            {
+                flagged_for_review = true;
+            }
+
+            CpuStageOutput {
+                profile: profile_for_scan,
+                norm_result,
+                active_slice_norm,
+                normalization_details,
+                matched_signals,
+                flagged_for_review,
+                per_msg_norm_texts,
+                historical_signal_hit,
+                unseen_prior_turns,
+                hard_limit_signal: None,
+            }
+        })
+        .await;
+
+        let CpuStageOutput {
+            profile,
+            norm_result,
+            active_slice_norm,
+            mut normalization_details,
+            mut matched_signals,
+            mut flagged_for_review,
+            per_msg_norm_texts,
+            historical_signal_hit,
+            unseen_prior_turns,
+            hard_limit_signal,
+        } = match cpu_out {
+            Ok(out) => out,
+            Err(_) => {
+                return self
+                    .fail_closed_response(
+                        &req,
+                        start.elapsed().as_secs_f64() * 1000.0,
+                        "CPU inspection task failed",
+                    )
+                    .await;
+            }
+        };
+        let guards_off = profile.is_guards_off();
+
+        if let Some(signal) = hard_limit_signal {
+            let (stored_raw, stored_norm) = Self::format_stored_prompt_pair(
+                runtime_cfg.prompt_storage_mode,
+                &raw_prompt,
+                &norm_result.normalized_text,
+                &profile,
+                false,
+                false,
+            );
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let event = Self::build_security_event(
+                stored_raw,
+                stored_norm,
+                Verdict::Blocked,
+                1.0,
+                1.0,
+                ThreatCategory::DataFlood,
+                prompt_category,
+                vec![signal],
+                Vec::new(),
+                norm_result.obfuscation_flags,
+                true,
+                None,
+                profile.name,
+                elapsed_ms,
+            );
+            self.persist_and_broadcast(&event).await;
+            return Self::inspect_response_from_event(event, normalization_details, None, None);
         }
 
-        if tool_indirect_injection {
-            flagged_for_review = true;
-        }
-
-        matched_signals.extend(signal_map.into_values());
-        matched_signals.retain(|s| !profile.muted_rule_ids.contains(&s.rule_id));
-
-        if is_tiny_whitespace_padded {
-            matched_signals.retain(|s| s.rule_id != "DF-002");
-        }
-
-        if !raw_prompt.chars().any(|c| c.is_alphanumeric()) {
-            matched_signals.retain(|s| s.category == ThreatCategory::DataFlood);
-        }
-
-        if matched_signals
-            .iter()
-            .any(|s| s.category == ThreatCategory::DataFlood)
-        {
-            flagged_for_review = true;
-        }
+        let scan_payloads: Vec<&ExtractedPayload> = scan_payloads_owned.iter().collect();
 
         // 8. Chunked Vector Store Search & Benign Suppression (F14, F15, F16) offloaded to blocking pool
+        let _embed_permit = match self.embedding_semaphore.acquire().await {
+            Ok(p) => p,
+            Err(_) => {
+                return self
+                    .fail_closed_response(
+                        &req,
+                        start.elapsed().as_secs_f64() * 1000.0,
+                        "Vector embedding semaphore closed",
+                    )
+                    .await;
+            }
+        };
         let vs_for_search = self.vector_store.clone();
         let profile_for_search = profile.clone();
         let targets_owned = per_msg_norm_texts.clone();
         let cancel_for_search = cancelled.clone();
-        let vector_result = match tokio::task::spawn_blocking(move || {
+        let vector_search_res = tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = targets_owned.iter().map(String::as_str).collect();
             vs_for_search.search_many_cancellable(
                 &refs,
@@ -698,8 +950,9 @@ impl InspectionPipeline {
                 Some(cancel_for_search.as_ref()),
             )
         })
-        .await
-        {
+        .await;
+        drop(_embed_permit);
+        let vector_result = match vector_search_res {
             Ok(Ok(res)) => res,
             Ok(Err(e)) => {
                 tracing::warn!("Vector search failed: {}", e);
@@ -800,18 +1053,36 @@ impl InspectionPipeline {
             if !chunks_owned.is_empty() {
                 let clf_name = clf.name().to_string();
                 let cancel_for_clf = cancelled.clone();
-                let clf_budget =
-                    Duration::from_millis(runtime_cfg.timeout_ms).saturating_sub(start.elapsed() + Duration::from_millis(35));
+                let clf_budget = Duration::from_millis(runtime_cfg.timeout_ms)
+                    .saturating_sub(start.elapsed() + Duration::from_millis(35));
                 let clf_res = if clf_budget >= Duration::from_millis(50) {
-                    tokio::time::timeout(
-                        clf_budget,
-                        tokio::task::spawn_blocking(move || {
-                            let refs: Vec<&str> = chunks_owned.iter().map(String::as_str).collect();
-                            clf.classify_chunks_cancellable(&refs, Some(cancel_for_clf.as_ref()))
-                        }),
-                    )
-                    .await
-                    .ok()
+                    if let Ok(Ok(permit)) =
+                        tokio::time::timeout(clf_budget, self.classifier_semaphore.acquire()).await
+                    {
+                        let remaining_budget = Duration::from_millis(runtime_cfg.timeout_ms)
+                            .saturating_sub(start.elapsed() + Duration::from_millis(35));
+                        let out = if remaining_budget >= Duration::from_millis(30) {
+                            tokio::time::timeout(
+                                remaining_budget,
+                                tokio::task::spawn_blocking(move || {
+                                    let refs: Vec<&str> =
+                                        chunks_owned.iter().map(String::as_str).collect();
+                                    clf.classify_chunks_cancellable(
+                                        &refs,
+                                        Some(cancel_for_clf.as_ref()),
+                                    )
+                                }),
+                            )
+                            .await
+                            .ok()
+                        } else {
+                            None
+                        };
+                        drop(permit);
+                        out
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -1029,17 +1300,28 @@ impl InspectionPipeline {
             (raw_prompt, norm_result.normalized_text)
         };
 
-        // Scrub stored audit event text when active DLP flagged/redacted/blocked secrets.
-        let (event_raw_prompt, event_normalized_prompt) = if verdict == Verdict::Redacted
-            || (has_dlp && matches!(effective_dlp_mode, DlpMode::Redact | DlpMode::Block))
+        // Scrub or hash stored audit event text per PromptStorageMode & active DLP verdict.
+        let force_dlp_scrub = verdict == Verdict::Redacted
+            || (has_dlp && matches!(effective_dlp_mode, DlpMode::Redact | DlpMode::Block));
+        let dlp_already_clean = effective_dlp_mode != DlpMode::Off
+            && !has_dlp
+            && !profile.muted_rule_ids.iter().any(|r| r.starts_with("DLP-"))
+            && !skipped_prior_turns;
+        let (event_raw_prompt, event_normalized_prompt) = Self::format_stored_prompt_pair(
+            runtime_cfg.prompt_storage_mode,
+            &base_raw_prompt,
+            &base_norm_text,
+            &profile,
+            force_dlp_scrub,
+            dlp_already_clean,
+        );
+        if runtime_cfg.prompt_storage_mode == PromptStorageMode::HashOnly {
+            normalization_details.normalized_text = None;
+        } else if force_dlp_scrub
+            || runtime_cfg.prompt_storage_mode == PromptStorageMode::Redacted
         {
-            let scrubbed_raw = dlp::scan_dlp(&base_raw_prompt, &profile).redacted_text;
-            let scrubbed_norm = dlp::scan_dlp(&base_norm_text, &profile).redacted_text;
-            normalization_details.normalized_text = Some(scrubbed_norm.clone());
-            (scrubbed_raw, scrubbed_norm)
-        } else {
-            (base_raw_prompt, base_norm_text)
-        };
+            normalization_details.normalized_text = Some(event_normalized_prompt.clone());
+        }
 
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1090,11 +1372,7 @@ impl InspectionPipeline {
             );
         }
 
-        let db_for_insert = self.db.clone();
-        let event_for_insert = event.clone();
-        let _ = tokio::task::spawn_blocking(move || db_for_insert.insert_event(&event_for_insert))
-            .await;
-        let _ = self.sse_tx.send(event.clone());
+        self.persist_and_broadcast(&event).await;
 
         Self::inspect_response_from_event(
             event,
@@ -1108,7 +1386,14 @@ impl InspectionPipeline {
     /// dangerous XSS links/scripts, and secret-bearing exfiltration URLs.
     pub async fn inspect_output(&self, req: OutputInspectRequest) -> OutputInspectResponse {
         let start = Instant::now();
-        let profile = self.resolve_profile(req.profile.as_deref());
+        let runtime_cfg = self.current_runtime_cfg();
+        let db_for_prof = self.db.clone();
+        let req_prof_name = req.profile.clone();
+        let profile = tokio::task::spawn_blocking(move || {
+            Self::resolve_profile_from_db(&db_for_prof, req_prof_name.as_deref())
+        })
+        .await
+        .unwrap_or_else(|_| self.resolve_profile(req.profile.as_deref()));
         let guards_off = profile.is_guards_off();
         let effective_dlp_mode = req.dlp_mode.unwrap_or(profile.dlp_mode);
         let run_dlp = effective_dlp_mode != DlpMode::Off;
@@ -1172,11 +1457,18 @@ impl InspectionPipeline {
             (Verdict::Passed, ThreatCategory::Benign)
         };
 
-        let stored_text = if has_dlp {
-            dlp_res.redacted_text
-        } else {
-            req.text
-        };
+        let base_text = if has_dlp { &dlp_res.redacted_text } else { &req.text };
+        let output_dlp_already_clean = run_dlp
+            && !has_dlp
+            && !profile.muted_rule_ids.iter().any(|r| r.starts_with("DLP-"));
+        let (stored_raw, stored_norm) = Self::format_stored_prompt_pair(
+            runtime_cfg.prompt_storage_mode,
+            base_text,
+            base_text,
+            &profile,
+            has_dlp || verdict == Verdict::Redacted,
+            output_dlp_already_clean,
+        );
 
         let confidence = if all_signals.is_empty() {
             0.98
@@ -1186,8 +1478,8 @@ impl InspectionPipeline {
 
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         let event = Self::build_security_event(
-            stored_text.clone(),
-            stored_text,
+            stored_raw,
+            stored_norm,
             verdict,
             confidence,
             max_severity,
@@ -1201,7 +1493,7 @@ impl InspectionPipeline {
             profile.name,
             elapsed_ms,
         );
-        self.persist_and_broadcast_sync(&event);
+        self.persist_and_broadcast(&event).await;
 
         OutputInspectResponse {
             event_id: event.id,
@@ -1214,6 +1506,47 @@ impl InspectionPipeline {
             redacted_text,
             matched_signals: event.matched_signals,
         }
+    }
+
+    /// Persist and broadcast an audit event when an SSE proxy stream completes after DLP redaction.
+    pub async fn record_output_redaction_event(
+        &self,
+        redacted_text: String,
+        profile: &RiskProfile,
+        signals: Vec<MatchedSignal>,
+        latency_ms: f64,
+    ) {
+        let runtime_cfg = self.current_runtime_cfg();
+        let (stored_raw, stored_norm) = Self::format_stored_prompt_pair(
+            runtime_cfg.prompt_storage_mode,
+            &redacted_text,
+            &redacted_text,
+            profile,
+            true,
+            false,
+        );
+        let max_severity = signals
+            .iter()
+            .map(|s| s.weighted_score)
+            .fold(0.85_f32, f32::max);
+        let confidence = (0.85 + 0.15 * max_severity).clamp(0.85, 1.0);
+        let event = Self::build_security_event(
+            stored_raw,
+            stored_norm,
+            Verdict::Redacted,
+            confidence,
+            max_severity,
+            ThreatCategory::PiiSecrets,
+            "output".to_string(),
+            signals,
+            Vec::new(),
+            vec!["output_stream_guard".to_string()],
+            true,
+            None,
+            profile.name.clone(),
+            latency_ms,
+        );
+        self.persist_and_broadcast(&event).await;
     }
 
     /// Combines signals and vector matches into final verdict, calibrated confidence, risk score, and primary category.
@@ -1322,18 +1655,32 @@ impl InspectionPipeline {
     }
 
     /// Construct a fail-closed blocked response for SLA timeout or internal fatal errors.
-    fn fail_closed_response(
+    async fn fail_closed_response(
         &self,
         req: &InspectRequest,
         latency_ms: f64,
         reason: &str,
     ) -> InspectResponse {
-        let profile = self.resolve_profile(req.profile.as_deref());
-        let raw_prompt = req.prompt.clone().unwrap_or_default();
+        let runtime_cfg = self.current_runtime_cfg();
+        let db_for_prof = self.db.clone();
+        let req_prof_name = req.profile.clone();
+        let profile = tokio::task::spawn_blocking(move || {
+            Self::resolve_profile_from_db(&db_for_prof, req_prof_name.as_deref())
+        })
+        .await
+        .unwrap_or_else(|_| self.resolve_profile(req.profile.as_deref()));
+
+        let raw_prompt = req.prompt.clone().unwrap_or_else(|| {
+            extract_payloads_with_roles(req)
+                .iter()
+                .map(|p| p.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
 
         let signal = MatchedSignal {
             source: "timeout".to_string(),
-            rule_id: "DF-HARD-LIMIT".to_string(),
+            rule_id: "SLA-TIMEOUT".to_string(),
             category: ThreatCategory::DataFlood,
             severity: 1.0,
             weighted_score: 1.0,
@@ -1341,9 +1688,18 @@ impl InspectionPipeline {
             description: reason.to_string(),
         };
 
+        let (stored_raw, stored_norm) = Self::format_stored_prompt_pair(
+            runtime_cfg.prompt_storage_mode,
+            &raw_prompt,
+            &raw_prompt,
+            &profile,
+            false,
+            false,
+        );
+
         let event = Self::build_security_event(
-            raw_prompt.clone(),
-            raw_prompt,
+            stored_raw,
+            stored_norm,
             Verdict::Blocked,
             1.0,
             1.0,
@@ -1357,7 +1713,7 @@ impl InspectionPipeline {
             profile.name,
             latency_ms,
         );
-        self.persist_and_broadcast_sync(&event);
+        self.persist_and_broadcast(&event).await;
 
         Self::inspect_response_from_event(event, NormalizationDetails::default(), None, None)
     }
@@ -1377,8 +1733,8 @@ impl InspectionPipeline {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn collect_text_signals(
-        &self,
+    fn collect_text_signals_with_blacklist(
+        blacklist: &BlacklistEngine,
         raw: &str,
         normalized: &str,
         obfuscation_flags: &[String],
@@ -1432,7 +1788,7 @@ impl InspectionPipeline {
         }
 
         // Linear-time blacklist dual scan
-        local_signals.extend(self.blacklist.scan_dual(raw, normalized, profile));
+        local_signals.extend(blacklist.scan_dual(raw, normalized, profile));
 
         // Resilient fallback pattern detectors (table-driven)
         struct ResilientPattern<'a> {

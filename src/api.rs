@@ -1,6 +1,11 @@
+use crate::auth::{
+    SessionSigner, admin_auth_middleware, data_plane_auth_middleware, login_handler,
+    logout_handler, session_status_handler,
+};
 use crate::config::{
     Config, ReadOnlySystemInfo, RuntimeSettingsPatch, RuntimeSettingsView, mask_api_key,
 };
+use crate::crypto::SecretBox;
 use crate::db::{Database, DbError};
 use crate::engine::blacklist::BlacklistEngine;
 use crate::engine::pipeline::InspectionPipeline;
@@ -10,10 +15,15 @@ use crate::models::{
     OutputInspectResponse, RiskProfile, RuleStat, SecurityEvent, ThreatCategory,
 };
 use crate::proxy::{chat_completions_proxy_handler, models_proxy_handler, test_upstream_handler};
+use crate::rate_limit::{
+    RateLimiter, attach_peer_ip_middleware, concurrency_limit_middleware,
+    login_rate_limit_middleware, rate_limit_middleware,
+};
+use crate::telemetry::Telemetry;
 use axum::{
     Json, Router,
-    extract::{Path, Query, Request, State},
-    http::{StatusCode, header},
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, HeaderName, Method, StatusCode, header},
     middleware::Next,
     response::{
         IntoResponse, Response,
@@ -21,6 +31,10 @@ use axum::{
     },
     routing::{delete, get, post},
 };
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
+use tower_http::trace::TraceLayer;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
@@ -43,6 +57,27 @@ fn db_err(err: DbError) -> ApiError {
     }
 }
 
+async fn run_blocking<F, T>(f: F) -> ApiResult<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Blocking task failed: {}", e),
+        )
+    })
+}
+
+async fn run_db<F, T>(f: F) -> ApiResult<T>
+where
+    F: FnOnce() -> crate::db::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    run_blocking(f).await?.map_err(db_err)
+}
+
 fn event_to_json(ev: SecurityEvent) -> serde_json::Value {
     let mut val = serde_json::to_value(&ev).unwrap_or_default();
     val["event_id"] = serde_json::Value::String(ev.id);
@@ -58,6 +93,12 @@ pub struct AppState {
     pub sse_tx: Sender<SecurityEvent>,
     pub config: Config,
     pub live_config: Arc<std::sync::RwLock<Config>>,
+    pub session_signer: Arc<SessionSigner>,
+    pub secret_box: Option<Arc<SecretBox>>,
+    pub rate_limiter: Arc<RateLimiter>,
+    pub login_rate_limiter: Arc<RateLimiter>,
+    pub concurrency_limiter: Arc<tokio::sync::Semaphore>,
+    pub telemetry: Arc<Telemetry>,
 }
 
 impl AppState {
@@ -69,6 +110,32 @@ impl AppState {
         sse_tx: Sender<SecurityEvent>,
         config: Config,
     ) -> Self {
+        let session_signer = Arc::new(SessionSigner::new(
+            config.session_secret.as_deref(),
+            config.admin_session_ttl_secs,
+            config.cookie_secure,
+        ));
+        let secret_box = config
+            .settings_encryption_key
+            .as_deref()
+            .and_then(|raw| match SecretBox::from_env_str(raw) {
+                Ok(sb) => Some(Arc::new(sb)),
+                Err(e) => {
+                    tracing::error!("Invalid SETTINGS_ENCRYPTION_KEY ignored: {}", e);
+                    None
+                }
+            });
+        let rate_limiter = Arc::new(RateLimiter::new(
+            f64::from(config.rate_limit_rps),
+            f64::from(config.rate_limit_burst),
+        ));
+        // Tight brute-force protection for admin login: 5 req/min steady, burst 10
+        let login_rate_limiter = Arc::new(RateLimiter::new(5.0 / 60.0, 10.0));
+        let concurrency_limiter = Arc::new(tokio::sync::Semaphore::new(
+            config.max_concurrent_requests.max(1),
+        ));
+        let telemetry = Arc::new(Telemetry::new());
+        pipeline.attach_telemetry(telemetry.clone());
         let live_config = Arc::new(std::sync::RwLock::new(config.clone()));
         Self {
             db,
@@ -78,6 +145,12 @@ impl AppState {
             sse_tx,
             config,
             live_config,
+            session_signer,
+            secret_box,
+            rate_limiter,
+            login_rate_limiter,
+            concurrency_limiter,
+            telemetry,
         }
     }
 
@@ -97,33 +170,7 @@ impl AppState {
 }
 
 // -----------------------------------------------------------------------------
-// Authentication Middleware
-// -----------------------------------------------------------------------------
-
-async fn auth_middleware(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> ApiResult<Response> {
-    if let Some(ref api_key) = state.config.firewall_api_key {
-        let auth_header = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|h| h.to_str().ok());
-        let expected = format!("Bearer {}", api_key);
-        if auth_header != Some(expected.as_str()) {
-            return Err(api_err(
-                StatusCode::UNAUTHORIZED,
-                "Unauthorized: Missing or invalid API key",
-            ));
-        }
-    }
-
-    Ok(next.run(req).await)
-}
-
-// -----------------------------------------------------------------------------
-// Core Inspect & Health Handlers
+// Core Inspect, Liveness, Readiness & Health Handlers
 // -----------------------------------------------------------------------------
 
 async fn inspect_handler(
@@ -158,31 +205,120 @@ async fn inspect_output_handler(
     Ok(Json(state.pipeline.inspect_output(req).await))
 }
 
-async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let active_profile = state
-        .db
-        .get_active_profile()
-        .map(|p| p.name)
-        .unwrap_or_else(|_| "default".to_string());
+async fn healthz_handler() -> Json<serde_json::Value> {
+    Json(json!({ "status": "alive" }))
+}
+
+async fn metrics_prometheus_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.config.metrics_allow_unauthenticated
+        && let Err(auth_err) = crate::auth::is_admin_authorized(&state, &headers)
+    {
+        return auth_err.into_response();
+    }
+
+    let db = state.db.clone();
+    let db_ok = tokio::task::spawn_blocking(move || db.ping().is_ok())
+        .await
+        .unwrap_or(false);
+    let body = state
+        .telemetry
+        .render_prometheus(state.vector_store.vector_count(), db_ok);
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn readyz_handler(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let db = state.db.clone();
+    let db_ok = tokio::task::spawn_blocking(move || db.ping().is_ok())
+        .await
+        .unwrap_or(false);
+    let model_warmed = state.vector_store.model_warmed();
+    let (pipeline_clf_enabled, classifier_warmed) = state.pipeline.classifier_status();
+    let classifier_enabled = state.current_config().enable_classifier || pipeline_clf_enabled;
+    let ready = db_ok && model_warmed && (!classifier_enabled || classifier_warmed);
+
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "status": if ready { "ready" } else { "not_ready" },
+            "db": db_ok,
+            "model_warmed": model_warmed,
+            "vector_count": state.vector_store.vector_count(),
+            "classifier_enabled": classifier_enabled,
+            "classifier_warmed": classifier_warmed,
+        })),
+    )
+}
+
+async fn health_handler(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let db = state.db.clone();
+    let (db_ok, active_profile) = tokio::task::spawn_blocking(move || {
+        let ok = db.ping().is_ok();
+        let prof = db
+            .get_active_profile()
+            .map(|p| p.name)
+            .unwrap_or_else(|_| "default".to_string());
+        (ok, prof)
+    })
+    .await
+    .unwrap_or_else(|_| (false, "default".to_string()));
 
     let model_warmed = state.vector_store.model_warmed();
     let vector_count = state.vector_store.vector_count();
     let (pipeline_clf_enabled, classifier_warmed) = state.pipeline.classifier_status();
     let classifier_enabled = state.current_config().enable_classifier || pipeline_clf_enabled;
 
-    Json(json!({
-        "status": "ok",
-        "active_profile": active_profile,
-        "model_warmed": model_warmed,
-        "vector_count": vector_count,
-        "classifier_enabled": classifier_enabled,
-        "classifier_warmed": classifier_warmed,
-    }))
+    let status = if db_ok && model_warmed {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (
+        status,
+        Json(json!({
+            "status": if db_ok { "ok" } else { "degraded" },
+            "db": db_ok,
+            "active_profile": active_profile,
+            "model_warmed": model_warmed,
+            "vector_count": vector_count,
+            "classifier_enabled": classifier_enabled,
+            "classifier_warmed": classifier_warmed,
+        })),
+    )
 }
 
 // -----------------------------------------------------------------------------
 // Runtime Settings Handlers
 // -----------------------------------------------------------------------------
+
+fn url_origin_key(raw: &str) -> Option<(String, String, Option<u16>)> {
+    let u = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    Some((
+        u.scheme().to_ascii_lowercase(),
+        host,
+        u.port_or_known_default(),
+    ))
+}
 
 fn build_settings_view(state: &AppState, has_overrides: bool) -> RuntimeSettingsView {
     let cfg = state.current_config();
@@ -211,6 +347,10 @@ fn build_settings_view(state: &AppState, has_overrides: bool) -> RuntimeSettings
             classifier_model_id: cfg.classifier_model_id,
             embedding_pool_size: cfg.embedding_pool_size,
             firewall_auth_configured: cfg.firewall_api_key.is_some(),
+            admin_auth_configured: cfg.firewall_admin_key.is_some(),
+            secret_encryption_configured: state.secret_box.is_some(),
+            event_retention_days: cfg.event_retention_days,
+            prompt_storage_mode: cfg.prompt_storage_mode.as_str().to_string(),
         },
     }
 }
@@ -218,7 +358,8 @@ fn build_settings_view(state: &AppState, has_overrides: bool) -> RuntimeSettings
 async fn get_settings_handler(
     State(state): State<AppState>,
 ) -> ApiResult<Json<RuntimeSettingsView>> {
-    let overrides = state.db.get_settings_map().map_err(db_err)?;
+    let db = state.db.clone();
+    let overrides = run_db(move || db.get_settings_map()).await?;
     Ok(Json(build_settings_view(&state, !overrides.is_empty())))
 }
 
@@ -226,7 +367,7 @@ async fn update_settings_handler(
     State(state): State<AppState>,
     Json(patch): Json<RuntimeSettingsPatch>,
 ) -> ApiResult<Json<RuntimeSettingsView>> {
-    let upsert = |key: &str, val: &str| state.db.upsert_setting(key, val).map_err(db_err);
+    let mut updates: Vec<(&'static str, String)> = Vec::new();
 
     if let Some(ms) = patch.inspect_timeout_ms {
         if !(10..=60_000).contains(&ms) {
@@ -235,14 +376,14 @@ async fn update_settings_handler(
                 "inspect_timeout_ms must be between 10 and 60000 ms",
             ));
         }
-        upsert("inspect_timeout_ms", &ms.to_string())?;
+        updates.push(("inspect_timeout_ms", ms.to_string()));
     }
 
     if let Some(enabled) = patch.enable_session_tracking {
-        upsert(
+        updates.push((
             "enable_session_tracking",
-            if enabled { "true" } else { "false" },
-        )?;
+            if enabled { "true" } else { "false" }.to_string(),
+        ));
     }
 
     if let Some(secs) = patch.session_window_secs {
@@ -252,11 +393,14 @@ async fn update_settings_handler(
                 "session_window_secs must be between 5 and 86400 seconds",
             ));
         }
-        upsert("session_window_secs", &secs.to_string())?;
+        updates.push(("session_window_secs", secs.to_string()));
     }
 
     if let Some(enabled) = patch.enable_classifier {
-        upsert("enable_classifier", if enabled { "true" } else { "false" })?;
+        updates.push((
+            "enable_classifier",
+            if enabled { "true" } else { "false" }.to_string(),
+        ));
     }
 
     for (key, val_opt) in [
@@ -273,30 +417,55 @@ async fn update_settings_handler(
                     format!("{} must be between 0.0 and 1.0", key),
                 ));
             }
-            upsert(key, &format!("{:.4}", v))?;
+            updates.push((key, format!("{:.4}", v)));
         }
     }
+
+    let prev_cfg = state.current_config();
+    let mut origin_changed = false;
 
     if let Some(ref raw_url) = patch.upstream_llm_url {
         let trimmed = raw_url.trim().trim_end_matches('/');
-        if !trimmed.is_empty()
-            && !trimmed.starts_with("http://")
-            && !trimmed.starts_with("https://")
-        {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                "upstream_llm_url must start with http:// or https:// (or be empty to disable)",
-            ));
+        if !trimmed.is_empty() {
+            crate::ssrf::validate_upstream_url(trimmed, &state.config.upstream_allowed_hosts)
+                .await
+                .map_err(|msg| api_err(StatusCode::BAD_REQUEST, msg))?;
+
+            if let Some(prev_url) = prev_cfg.upstream_llm_url.as_deref()
+                && url_origin_key(prev_url) != url_origin_key(trimmed)
+            {
+                origin_changed = true;
+            }
         }
-        upsert("upstream_llm_url", trimmed)?;
+        updates.push(("upstream_llm_url", trimmed.to_string()));
     }
 
-    if patch.clear_upstream_api_key == Some(true) {
-        upsert("upstream_llm_api_key", "")?;
-    } else if let Some(ref key) = patch.upstream_llm_api_key {
-        let trimmed = key.trim();
-        if !trimmed.is_empty() {
-            upsert("upstream_llm_api_key", trimmed)?;
+    let new_key_trimmed = patch
+        .upstream_llm_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if patch.clear_upstream_api_key == Some(true)
+        || (origin_changed && new_key_trimmed.is_none())
+    {
+        updates.push(("upstream_llm_api_key", String::new()));
+    } else if let Some(trimmed) = new_key_trimmed {
+        if let Some(ref sb) = state.secret_box {
+            let encrypted = sb
+                .encrypt(trimmed)
+                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            updates.push(("upstream_llm_api_key", encrypted));
+        } else if state.config.allow_plaintext_db_secrets {
+            tracing::warn!(
+                "Persisting upstream_llm_api_key in SQLite without SETTINGS_ENCRYPTION_KEY (ALLOW_PLAINTEXT_DB_SECRETS=true)"
+            );
+            updates.push(("upstream_llm_api_key", trimmed.to_string()));
+        } else {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "SETTINGS_ENCRYPTION_KEY must be configured to persist upstream API keys in SQLite (or set ALLOW_PLAINTEXT_DB_SECRETS=true)",
+            ));
         }
     }
 
@@ -307,10 +476,17 @@ async fn update_settings_handler(
                 "upstream_timeout_ms must be between 500 and 300000 ms",
             ));
         }
-        upsert("upstream_timeout_ms", &ms.to_string())?;
+        updates.push(("upstream_timeout_ms", ms.to_string()));
     }
 
-    let overrides = state.db.get_settings_map().map_err(db_err)?;
+    let db = state.db.clone();
+    let overrides = run_db(move || {
+        for (key, val) in updates {
+            db.upsert_setting(key, &val)?;
+        }
+        db.get_settings_map()
+    })
+    .await?;
     let mut effective = state.config.clone();
     effective.apply_overrides(&overrides);
     if let Ok(mut guard) = state.live_config.write() {
@@ -363,7 +539,8 @@ async fn update_settings_handler(
 async fn reset_settings_handler(
     State(state): State<AppState>,
 ) -> ApiResult<Json<RuntimeSettingsView>> {
-    state.db.clear_all_settings().map_err(db_err)?;
+    let db = state.db.clone();
+    run_db(move || db.clear_all_settings()).await?;
 
     let effective = state.config.clone();
     if let Ok(mut guard) = state.live_config.write() {
@@ -384,16 +561,20 @@ async fn sse_handler(
     let rx = state.sse_tx.subscribe();
 
     // Prepare initial event frame so newly connected SSE subscribers receive data immediately
-    let initial_data = {
-        let latest = state
-            .db
-            .list_events(&EventFilter {
-                limit: Some(1),
-                ..Default::default()
-            })
-            .ok()
-            .and_then(|evts| evts.into_iter().next());
+    let db = state.db.clone();
+    let latest = tokio::task::spawn_blocking(move || {
+        db.list_events(&EventFilter {
+            limit: Some(1),
+            ..Default::default()
+        })
+        .ok()
+        .and_then(|evts| evts.into_iter().next())
+    })
+    .await
+    .ok()
+    .flatten();
 
+    let initial_data = {
         let fallback = || {
             json!({
                 "event_id": format!("evt-sse-{}", &uuid::Uuid::new_v4().to_string()[..8]),
@@ -431,7 +612,9 @@ async fn sse_handler(
 // -----------------------------------------------------------------------------
 
 async fn metrics_handler(State(state): State<AppState>) -> ApiResult<Json<MetricsSummary>> {
-    state.db.get_metrics().map(Json).map_err(db_err)
+    let db = state.db.clone();
+    let summary = run_db(move || db.get_metrics()).await?;
+    Ok(Json(summary))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -456,10 +639,10 @@ async fn list_events_handler(
     State(state): State<AppState>,
     Query(q): Query<EventsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let limit = q.limit.unwrap_or(50);
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0);
     let filter = EventFilter {
-        limit: q.limit,
+        limit: Some(limit),
         offset: q.offset,
         verdict: q.verdict,
         category: q.category,
@@ -475,7 +658,8 @@ async fn list_events_handler(
         sort_dir: q.sort_dir,
     };
 
-    let (events, total) = state.db.list_events_paged(&filter).map_err(db_err)?;
+    let db = state.db.clone();
+    let (events, total) = run_db(move || db.list_events_paged(&filter)).await?;
     let events_json: Vec<serde_json::Value> = events.into_iter().map(event_to_json).collect();
 
     Ok(Json(json!({
@@ -490,10 +674,10 @@ async fn get_event_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let event = state
-        .db
-        .get_event(&id)
-        .map_err(db_err)?
+    let db = state.db.clone();
+    let lookup_id = id.clone();
+    let event = run_db(move || db.get_event(&lookup_id))
+        .await?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("Event '{}' not found", id)))?;
 
     Ok(Json(event_to_json(event)))
@@ -525,72 +709,72 @@ async fn review_event_handler(
 
     let notes = req.review_notes.or(req.notes);
     let add_anchor = req.add_vector_anchor.or(req.add_to_corpus).unwrap_or(false);
+    let db = state.db.clone();
+    let vector_store = Arc::clone(&state.vector_store);
+    let mute_rule_id = req.mute_rule_id;
+    let adjust_weight = req.adjust_category_weight;
 
-    let event = state.db.get_event(&id).map_err(db_err)?.ok_or_else(|| {
-        api_err(
-            StatusCode::NOT_FOUND,
-            format!("Event '{}' not found for review", id),
-        )
-    })?;
+    let (review_result, anchor_added, updated_event) = run_blocking(move || {
+        let event = db.get_event(&id)?.ok_or_else(|| {
+            DbError::NotFound(format!("Event '{}' not found for review", id))
+        })?;
 
-    let review_result = state
-        .db
-        .review_event_with_anchor(
+        let review_result = db.review_event_with_anchor(
             &id,
             &status,
             notes.as_deref(),
-            req.mute_rule_id.as_deref(),
+            mute_rule_id.as_deref(),
             add_anchor,
-        )
-        .map_err(db_err)?;
+        )?;
 
-    let mut anchor_added = review_result.vector_anchor_added;
-    if add_anchor {
-        let polarity = if status == "confirmed_threat" {
-            "malicious"
-        } else {
-            "benign"
-        };
-        if let Ok(item) = state.vector_store.add_vector(
-            review_result.vector_entry_id.clone(),
-            &event.raw_prompt,
-            event.primary_category,
-            polarity,
-        ) {
-            anchor_added = true;
-            if let Some(ref existing_id) = review_result.vector_entry_id {
-                let _ = state
-                    .db
-                    .update_vector_embedding(existing_id, &item.embedding);
+        let mut anchor_added = review_result.vector_anchor_added;
+        if add_anchor {
+            let polarity = if status == "confirmed_threat" {
+                "malicious"
             } else {
-                let db_entry = crate::models::VectorEntry {
-                    id: item.id,
-                    text: item.text,
-                    category: item.category,
-                    polarity: item.polarity,
-                    embedding: Some(item.embedding),
-                    created_at: chrono::Utc::now().to_rfc3339(),
-                };
-                let _ = state.db.insert_vector_entry(&db_entry);
+                "benign"
+            };
+            if let Ok(item) = vector_store.add_vector(
+                review_result.vector_entry_id.clone(),
+                &event.raw_prompt,
+                event.primary_category,
+                polarity,
+            ) {
+                anchor_added = true;
+                if let Some(ref existing_id) = review_result.vector_entry_id {
+                    let _ = db.update_vector_embedding(existing_id, &item.embedding);
+                } else {
+                    let db_entry = crate::models::VectorEntry {
+                        id: item.id,
+                        text: item.text,
+                        category: item.category,
+                        polarity: item.polarity,
+                        embedding: Some(item.embedding),
+                        created_at: chrono::Utc::now().to_rfc3339(),
+                    };
+                    let _ = db.insert_vector_entry(&db_entry);
+                }
             }
         }
-    }
 
-    if let Some(adj) = req.adjust_category_weight
-        && let Some(mut target_prof) = state
-            .db
-            .get_profile(&event.profile_name)
-            .ok()
-            .flatten()
-            .or_else(|| state.db.get_active_profile().ok())
-    {
-        target_prof
-            .category_weights
-            .insert(adj.category, adj.new_weight);
-        let _ = state.db.update_profile(&target_prof.id, &target_prof);
-    }
+        if let Some(adj) = adjust_weight
+            && let Some(mut target_prof) = db
+                .get_profile(&event.profile_name)
+                .ok()
+                .flatten()
+                .or_else(|| db.get_active_profile().ok())
+        {
+            target_prof
+                .category_weights
+                .insert(adj.category, adj.new_weight);
+            let _ = db.update_profile(&target_prof.id, &target_prof);
+        }
 
-    let updated_event = state.db.get_event(&id).map_err(db_err)?;
+        let updated_event = db.get_event(&id)?;
+        Ok::<_, DbError>((review_result, anchor_added, updated_event))
+    })
+    .await?
+    .map_err(db_err)?;
 
     Ok(Json(json!({
         "success": review_result.success,
@@ -608,17 +792,19 @@ async fn review_event_handler(
 // -----------------------------------------------------------------------------
 
 async fn list_profiles_handler(State(state): State<AppState>) -> ApiResult<Json<Vec<RiskProfile>>> {
-    state.db.list_profiles().map(Json).map_err(db_err)
+    let db = state.db.clone();
+    let profiles = run_db(move || db.list_profiles()).await?;
+    Ok(Json(profiles))
 }
 
 async fn get_profile_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<RiskProfile>> {
-    state
-        .db
-        .get_profile(&id)
-        .map_err(db_err)?
+    let db = state.db.clone();
+    let lookup_id = id.clone();
+    run_db(move || db.get_profile(&lookup_id))
+        .await?
         .map(Json)
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("Profile '{}' not found", id)))
 }
@@ -696,7 +882,9 @@ async fn create_profile_handler(
     profile.is_builtin = payload.is_builtin.unwrap_or(false);
     payload.apply_to(&mut profile);
 
-    state.db.create_profile(&profile).map(Json).map_err(db_err)
+    let db = state.db.clone();
+    let created = run_db(move || db.create_profile(&profile)).await?;
+    Ok(Json(created))
 }
 
 async fn update_profile_handler(
@@ -704,32 +892,34 @@ async fn update_profile_handler(
     Path(id): Path<String>,
     Json(payload): Json<ProfilePayload>,
 ) -> ApiResult<Json<RiskProfile>> {
-    let mut profile = state
-        .db
-        .get_profile(&id)
-        .map_err(db_err)?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("Profile '{}' not found", id)))?;
-
-    payload.apply_to(&mut profile);
-    state
-        .db
-        .update_profile(&id, &profile)
-        .map(Json)
-        .map_err(db_err)
+    let db = state.db.clone();
+    let updated = run_db(move || {
+        let mut profile = db
+            .get_profile(&id)?
+            .ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found", id)))?;
+        payload.apply_to(&mut profile);
+        db.update_profile(&id, &profile)
+    })
+    .await?;
+    Ok(Json(updated))
 }
 
 async fn activate_profile_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<RiskProfile>> {
-    state.db.activate_profile(&id).map(Json).map_err(db_err)
+    let db = state.db.clone();
+    let activated = run_db(move || db.activate_profile(&id)).await?;
+    Ok(Json(activated))
 }
 
 async fn delete_profile_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    if state.db.delete_profile(&id).map_err(db_err)? {
+    let db = state.db.clone();
+    let delete_id = id.clone();
+    if run_db(move || db.delete_profile(&delete_id)).await? {
         Ok(Json(json!({"success": true, "id": id})))
     } else {
         Err(api_err(
@@ -744,7 +934,9 @@ async fn delete_profile_handler(
 // -----------------------------------------------------------------------------
 
 async fn rule_stats_handler(State(state): State<AppState>) -> ApiResult<Json<Vec<RuleStat>>> {
-    state.db.get_rule_stats().map(Json).map_err(db_err)
+    let db = state.db.clone();
+    let stats = run_db(move || db.get_rule_stats()).await?;
+    Ok(Json(stats))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -795,21 +987,28 @@ async fn add_corpus_handler(
 
     let category = ThreatCategory::from_category_str(&payload.category)
         .unwrap_or(ThreatCategory::InstructionOverride);
+    let vector_store = Arc::clone(&state.vector_store);
+    let db = state.db.clone();
+    let text = payload.text;
+    let polarity = payload.polarity;
 
-    let item = state
-        .vector_store
-        .add_vector(None, &payload.text, category, &payload.polarity)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let db_entry = crate::models::VectorEntry {
-        id: item.id.clone(),
-        text: item.text.clone(),
-        category: item.category,
-        polarity: item.polarity.clone(),
-        embedding: Some(item.embedding),
-        created_at: chrono::Utc::now().to_rfc3339(),
-    };
-    let _ = state.db.insert_vector_entry(&db_entry);
+    let item = run_blocking(move || {
+        let item = vector_store
+            .add_vector(None, &text, category, &polarity)
+            .map_err(|e| e.to_string())?;
+        let db_entry = crate::models::VectorEntry {
+            id: item.id.clone(),
+            text: item.text.clone(),
+            category: item.category,
+            polarity: item.polarity.clone(),
+            embedding: Some(item.embedding.clone()),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let _ = db.insert_vector_entry(&db_entry);
+        Ok::<_, String>(item)
+    })
+    .await?
+    .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, msg))?;
 
     Ok(Json(json!({
         "id": item.id,
@@ -824,8 +1023,16 @@ async fn delete_corpus_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let deleted_mem = state.vector_store.delete_vector(&id);
-    let deleted_db = state.db.delete_vector_entry(&id).unwrap_or(false);
+    let vector_store = Arc::clone(&state.vector_store);
+    let db = state.db.clone();
+    let delete_id = id.clone();
+
+    let (deleted_mem, deleted_db) = run_blocking(move || {
+        let mem = vector_store.delete_vector(&delete_id);
+        let db_del = db.delete_vector_entry(&delete_id).unwrap_or(false);
+        (mem, db_del)
+    })
+    .await?;
 
     if !deleted_mem && !deleted_db {
         return Err(api_err(
@@ -844,17 +1051,35 @@ async fn delete_corpus_handler(
 // Static Asset Serving & SPA Fallback (F25)
 // -----------------------------------------------------------------------------
 
+fn static_response(
+    status: StatusCode,
+    content_type: &'static str,
+    cache_control: &'static str,
+    body: Vec<u8>,
+) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 async fn spa_fallback_handler(
     State(state): State<AppState>,
     uri: axum::http::Uri,
-) -> impl IntoResponse {
+) -> Response {
     let path = uri.path();
 
     // 1. Never swallow /api/ or /v1/ routes - return 404 JSON
     if path.starts_with("/api") || path.starts_with("/v1") {
-        return (
+        return static_response(
             StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "application/json")],
+            "application/json",
+            "no-store",
             r#"{"error":"Not Found"}"#.as_bytes().to_vec(),
         );
     }
@@ -875,11 +1100,13 @@ async fn spa_fallback_handler(
             let dist_path = root_dir.join(rel);
 
             if let (Ok(canon_root), Ok(canon_target)) = (
-                std::fs::canonicalize(&root_dir),
-                std::fs::canonicalize(&dist_path),
+                tokio::fs::canonicalize(&root_dir).await,
+                tokio::fs::canonicalize(&dist_path).await,
             ) && canon_target.starts_with(&canon_root)
-                && canon_target.is_file()
-                && let Ok(content) = std::fs::read(&canon_target)
+                && tokio::fs::metadata(&canon_target)
+                    .await
+                    .is_ok_and(|m| m.is_file())
+                && let Ok(content) = tokio::fs::read(&canon_target).await
             {
                 let mime = match path.rsplit_once('.').map(|(_, ext)| ext) {
                     Some("js") => "application/javascript",
@@ -888,26 +1115,35 @@ async fn spa_fallback_handler(
                     Some("json") => "application/json",
                     _ => "application/octet-stream",
                 };
+                let cache_control = if path.starts_with("/assets/") {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "public, max-age=3600"
+                };
 
-                return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], content);
+                return static_response(StatusCode::OK, mime, cache_control, content);
             }
         }
 
-        return (
+        return static_response(
             StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "text/plain")],
+            "text/plain",
+            "no-store",
             b"Asset Not Found".to_vec(),
         );
     }
 
     // 3. For navigation routes (/, /dashboard, /playground, /review, etc.):
     let index_file = std::path::PathBuf::from(&state.config.frontend_dist_dir).join("index.html");
-    if index_file.is_file()
-        && let Ok(content) = std::fs::read(&index_file)
+    if tokio::fs::metadata(&index_file)
+        .await
+        .is_ok_and(|m| m.is_file())
+        && let Ok(content) = tokio::fs::read(&index_file).await
     {
-        return (
+        return static_response(
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            "text/html; charset=utf-8",
+            "no-cache, no-store, must-revalidate",
             content,
         );
     }
@@ -927,9 +1163,10 @@ async fn spa_fallback_handler(
 </body>
 </html>"#;
 
-    (
+    static_response(
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        "text/html; charset=utf-8",
+        "no-cache, no-store, must-revalidate",
         default_html.to_vec(),
     )
 }
@@ -1004,17 +1241,98 @@ async fn clear_sessions_handler(State(state): State<AppState>) -> impl IntoRespo
 }
 
 // -----------------------------------------------------------------------------
-// Router Assembly
+// HTTP Edge Security Headers, CORS & Router Assembly
 // -----------------------------------------------------------------------------
 
+async fn security_headers_middleware(req: axum::extract::Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("permissions-policy"),
+        header::HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        ),
+    );
+    resp
+}
+
+fn build_cors_layer(origins: &[String]) -> Option<CorsLayer> {
+    let parsed: Vec<header::HeaderValue> = origins
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<header::HeaderValue>().ok())
+        .collect();
+    if parsed.is_empty() {
+        return None;
+    }
+    Some(
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(parsed))
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                axum::http::HeaderName::from_static("x-firewall-profile"),
+                axum::http::HeaderName::from_static("x-firewall-dlp"),
+                axum::http::HeaderName::from_static("x-session-id"),
+                axum::http::HeaderName::from_static("x-upstream-authorization"),
+            ])
+            .allow_credentials(true),
+    )
+}
+
 pub fn create_router(state: AppState) -> Router {
-    let api_routes = Router::new()
+    let public_routes = Router::new()
+        .route("/healthz", get(healthz_handler))
+        .route("/readyz", get(readyz_handler))
+        .route("/metrics", get(metrics_prometheus_handler))
+        .route("/api/auth/session", get(session_status_handler))
+        .route("/api/auth/logout", post(logout_handler));
+
+    let login_route = Router::new()
+        .route("/api/auth/login", post(login_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            login_rate_limit_middleware,
+        ));
+
+    let data_plane_routes = Router::new()
         .route("/v1/inspect", post(inspect_handler))
         .route("/v1/inspect/output", post(inspect_output_handler))
         .route("/v1/chat/completions", post(chat_completions_proxy_handler))
         .route("/v1/models", get(models_proxy_handler))
         .route("/models", get(models_proxy_handler))
         .route("/v1/health", get(health_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            data_plane_auth_middleware,
+        ));
+
+    let admin_routes = Router::new()
         .route("/v1/corpus", post(add_corpus_handler))
         .route("/api/events/stream", get(sse_handler))
         .route("/api/metrics", get(metrics_handler))
@@ -1054,11 +1372,50 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/corpus/{id}", delete(delete_corpus_handler))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            auth_middleware,
+            admin_auth_middleware,
         ));
 
-    Router::new()
-        .merge(api_routes)
+    let body_limit_bytes = state.config.max_request_body_bytes.max(1);
+    let mut app = Router::new()
+        .merge(public_routes)
+        .merge(login_route)
+        .merge(data_plane_routes)
+        .merge(admin_routes)
         .fallback(spa_fallback_handler)
+        .layer(DefaultBodyLimit::max(body_limit_bytes))
+        .layer(RequestBodyLimitLayer::new(body_limit_bytes))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            concurrency_limit_middleware,
+        ));
+
+    if let Some(cors) = build_cors_layer(&state.config.cors_allowed_origins) {
+        app = app.layer(cors);
+    }
+
+    let x_request_id = HeaderName::from_static("x-request-id");
+    app.layer(axum::middleware::from_fn(security_headers_middleware))
+        .layer(axum::middleware::from_fn(attach_peer_ip_middleware))
+        .layer(PropagateRequestIdLayer::new(x_request_id.clone()))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+                let request_id = req
+                    .headers()
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-");
+                tracing::info_span!(
+                    "http_request",
+                    method = %req.method(),
+                    path = %req.uri().path(),
+                    request_id = %request_id,
+                )
+            }),
+        )
+        .layer(SetRequestIdLayer::new(x_request_id, MakeRequestUuid))
         .with_state(state)
 }

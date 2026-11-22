@@ -1,4 +1,5 @@
 import {
+  AuthSessionStatus,
   CorpusEntry,
   InspectRequest,
   InspectResponse,
@@ -15,19 +16,47 @@ import {
   UpstreamProbeResult,
 } from '../types';
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  unauthorizedHandler = handler;
+}
+
 async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...options?.headers },
     ...options,
   });
   if (!res.ok) {
+    if (res.status === 401 && url !== '/api/auth/login' && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
     const errorText = await res.text();
-    throw new Error(`API Error ${res.status}: ${errorText || res.statusText}`);
+    let msg = errorText || res.statusText;
+    try {
+      const parsed = JSON.parse(errorText) as { error?: string };
+      if (parsed?.error) msg = parsed.error;
+    } catch {
+      // Keep raw text
+    }
+    throw new Error(`API Error ${res.status}: ${msg}`);
   }
   return res.json() as Promise<T>;
 }
 
 export const api = {
+  // Auth Session
+  getAuthSession: () => fetchJson<AuthSessionStatus>('/api/auth/session'),
+  login: (adminKey: string) =>
+    fetchJson<{ authenticated: boolean; auth_required: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ admin_key: adminKey }),
+    }),
+  logout: () =>
+    fetchJson<{ authenticated: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    }),
   // Inspect
   inspect: (req: InspectRequest) =>
     fetchJson<InspectResponse>('/v1/inspect', {

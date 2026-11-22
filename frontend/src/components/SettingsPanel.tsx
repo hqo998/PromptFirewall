@@ -545,17 +545,35 @@ export const SettingsPanel: React.FC = () => {
                 <span className="mono" style={{ textAlign: 'right' }}>{serverView.read_only.classifier_model_id}</span>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: '1rem', alignItems: 'center' }}>
-                <span style={{ color: 'var(--text-secondary)' }}>Firewall API Auth (`FIREWALL_API_KEY`)</span>
+                <span style={{ color: 'var(--text-secondary)' }}>Data-Plane Auth (`FIREWALL_API_KEY`)</span>
                 <span className={`tag ${serverView.read_only.firewall_auth_configured ? 'tag-pass' : 'tag-warn'}`}>
                   {serverView.read_only.firewall_auth_configured ? 'Bearer Protected' : 'Open (No Key)'}
                 </span>
               </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '1rem', alignItems: 'center' }}>
+                <span style={{ color: 'var(--text-secondary)' }}>Admin Console Auth (`FIREWALL_ADMIN_KEY`)</span>
+                <span className={`tag ${serverView.read_only.admin_auth_configured ? 'tag-pass' : 'tag-warn'}`}>
+                  {serverView.read_only.admin_auth_configured ? 'Cookie + Bearer Protected' : 'Open / Disabled'}
+                </span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '1rem', alignItems: 'center' }}>
+                <span style={{ color: 'var(--text-secondary)' }}>Secret Encryption (`SETTINGS_ENCRYPTION_KEY`)</span>
+                <span className={`tag ${serverView.read_only.secret_encryption_configured ? 'tag-pass' : 'tag-neutral'}`}>
+                  {serverView.read_only.secret_encryption_configured ? 'AES-256-GCM Active' : 'Unset'}
+                </span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '1rem' }}>
+                <span style={{ color: 'var(--text-secondary)' }}>Event Retention / Prompt Storage</span>
+                <span className="mono">
+                  {serverView.read_only.event_retention_days > 0 ? `${serverView.read_only.event_retention_days}d` : '∞'} / {serverView.read_only.prompt_storage_mode}
+                </span>
+              </div>
             </div>
 
-            {!serverView.read_only.firewall_auth_configured && (
+            {(!serverView.read_only.firewall_auth_configured || !serverView.read_only.admin_auth_configured) && (
               <div className="panel-meta" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                 <ShieldAlert size={13} aria-hidden="true" />
-                Set <code className="mono">FIREWALL_API_KEY</code> in <code className="mono">docker-compose.yml</code> to require auth on API &amp; Settings routes.
+                Set both <code className="mono">FIREWALL_API_KEY</code> and <code className="mono">FIREWALL_ADMIN_KEY</code> to isolate inference callers from admin routes.
               </div>
             )}
           </section>

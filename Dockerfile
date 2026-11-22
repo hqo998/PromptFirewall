@@ -22,26 +22,32 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \
     curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 firewall \
+    && useradd --system --uid 10001 --gid firewall --home-dir /app --shell /usr/sbin/nologin firewall \
+    && mkdir -p /data /app/data \
+    && chown -R firewall:firewall /app /data
 
 WORKDIR /app
-COPY --from=rust-builder /app/target/release/prompt_firewall /app/prompt_firewall
-COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
-COPY data/attack_corpus.jsonl /app/data/attack_corpus.jsonl
-
-RUN mkdir -p /data
+COPY --chown=firewall:firewall --from=rust-builder /app/target/release/prompt_firewall /app/prompt_firewall
+COPY --chown=firewall:firewall --from=frontend-builder /app/frontend/dist /app/frontend/dist
+COPY --chown=firewall:firewall data/attack_corpus.jsonl /app/data/attack_corpus.jsonl
 
 ENV HOST=0.0.0.0 \
     PORT=3000 \
     DATABASE_PATH=/data/prompt_firewall.db \
     FASTEMBED_CACHE_DIR=/data/fastembed_cache \
+    CLASSIFIER_CACHE_DIR=/data/classifier_cache \
     CORPUS_PATH=/app/data/attack_corpus.jsonl \
-    FRONTEND_DIST_DIR=/app/frontend/dist
+    FRONTEND_DIST_DIR=/app/frontend/dist \
+    LOG_FORMAT=json
+
+USER firewall
 
 EXPOSE 3000
 VOLUME ["/data"]
 
-HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
-    CMD curl -sf http://127.0.0.1:3000/v1/health || exit 1
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -sf http://127.0.0.1:3000/readyz || exit 1
 
 CMD ["/app/prompt_firewall"]

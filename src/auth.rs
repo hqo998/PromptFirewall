@@ -1,0 +1,342 @@
+use crate::api::AppState;
+use crate::rate_limit::{PeerIp, is_trusted_proxy};
+use axum::{
+    Extension, Json,
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use cookie::{Cookie, SameSite};
+use ring::digest::{SHA256, digest};
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::LazyLock;
+
+pub const ADMIN_SESSION_COOKIE: &str = "pf_admin_session";
+
+static EPHEMERAL_CMP_KEY: LazyLock<hmac::Key> = LazyLock::new(|| {
+    let mut bytes = [0u8; 32];
+    let _ = SystemRandom::new().fill(&mut bytes);
+    hmac::Key::new(hmac::HMAC_SHA256, &bytes)
+});
+
+/// Constant-time string comparison via HMAC-SHA256 tag verification (no length leakage).
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let tag_a = hmac::sign(&EPHEMERAL_CMP_KEY, a.as_bytes());
+    hmac::verify(&EPHEMERAL_CMP_KEY, b.as_bytes(), tag_a.as_ref()).is_ok()
+}
+
+/// HMAC-SHA256 signer for `HttpOnly` admin operator console session cookies.
+#[derive(Clone)]
+pub struct SessionSigner {
+    key: hmac::Key,
+    ttl_secs: u64,
+    cookie_secure: bool,
+}
+
+impl SessionSigner {
+    pub fn new(session_secret: Option<&str>, ttl_secs: u64, cookie_secure: bool) -> Self {
+        let mut raw_key = [0u8; 32];
+        if let Some(secret) = session_secret.map(str::trim).filter(|s| !s.is_empty()) {
+            let d = digest(&SHA256, secret.as_bytes());
+            raw_key.copy_from_slice(d.as_ref());
+        } else {
+            let _ = SystemRandom::new().fill(&mut raw_key);
+        }
+        Self {
+            key: hmac::Key::new(hmac::HMAC_SHA256, &raw_key),
+            ttl_secs: ttl_secs.max(60),
+            cookie_secure,
+        }
+    }
+
+    pub fn issue_token(&self) -> String {
+        let exp = chrono::Utc::now().timestamp() + (self.ttl_secs as i64);
+        let mut nonce_bytes = [0u8; 16];
+        let _ = SystemRandom::new().fill(&mut nonce_bytes);
+        let nonce_hex = hex::encode(nonce_bytes);
+        let payload = format!("{}.{}", exp, nonce_hex);
+        let sig = hmac::sign(&self.key, payload.as_bytes());
+        format!("{}.{}", payload, hex::encode(sig.as_ref()))
+    }
+
+    pub fn verify_token(&self, token: &str) -> bool {
+        let mut parts = token.trim().splitn(3, '.');
+        let (Some(exp_str), Some(nonce_hex), Some(sig_hex)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if nonce_hex.is_empty() || sig_hex.is_empty() {
+            return false;
+        }
+        let Ok(exp) = exp_str.parse::<i64>() else {
+            return false;
+        };
+        if exp <= chrono::Utc::now().timestamp() {
+            return false;
+        }
+        let Ok(sig_bytes) = hex::decode(sig_hex) else {
+            return false;
+        };
+        let payload = format!("{}.{}", exp_str, nonce_hex);
+        hmac::verify(&self.key, payload.as_bytes(), &sig_bytes).is_ok()
+    }
+
+    pub fn build_session_cookie(&self, is_https: bool) -> String {
+        let token = self.issue_token();
+        Cookie::build((ADMIN_SESSION_COOKIE, token))
+            .path("/")
+            .http_only(true)
+            .same_site(SameSite::Strict)
+            .secure(self.cookie_secure || is_https)
+            .max_age(cookie::time::Duration::seconds(self.ttl_secs as i64))
+            .build()
+            .to_string()
+    }
+
+    pub fn build_clear_cookie(&self, is_https: bool) -> String {
+        Cookie::build((ADMIN_SESSION_COOKIE, ""))
+            .path("/")
+            .http_only(true)
+            .same_site(SameSite::Strict)
+            .secure(self.cookie_secure || is_https)
+            .max_age(cookie::time::Duration::seconds(0))
+            .build()
+            .to_string()
+    }
+}
+
+pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
+        let tok = raw[7..].trim();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+pub fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            if let Ok(parsed) = Cookie::parse(pair.trim())
+                && parsed.name() == name
+            {
+                return Some(parsed.value().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn has_valid_admin_cookie(state: &AppState, headers: &HeaderMap) -> bool {
+    extract_cookie_value(headers, ADMIN_SESSION_COOKIE)
+        .is_some_and(|tok| state.session_signer.verify_token(&tok))
+}
+
+fn request_is_https(
+    peer_ip: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> bool {
+    is_trusted_proxy(peer_ip, trusted_proxies)
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+}
+
+fn auth_err(status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (status, Json(json!({ "error": msg })))
+}
+
+fn auth_fail(state: &AppState, status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
+    state.telemetry.inc_auth_failure();
+    auth_err(status, msg)
+}
+
+/// Shared admin-tier authorization check for `/api/*`, `/v1/corpus`, and authenticated `/metrics`.
+pub fn is_admin_authorized(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let api_key = state.config.firewall_api_key.as_deref();
+    let admin_key = state.config.firewall_admin_key.as_deref();
+
+    if api_key.is_none() && admin_key.is_none() {
+        return Ok(());
+    }
+
+    let Some(expected_admin) = admin_key else {
+        return Err(auth_fail(
+            state,
+            StatusCode::FORBIDDEN,
+            "Admin access requires FIREWALL_ADMIN_KEY to be configured",
+        ));
+    };
+
+    if has_valid_admin_cookie(state, headers) {
+        return Ok(());
+    }
+
+    if let Some(token) = extract_bearer_token(headers) {
+        if constant_time_eq(token, expected_admin) {
+            return Ok(());
+        }
+        if api_key.is_some_and(|k| constant_time_eq(token, k)) {
+            return Err(auth_fail(
+                state,
+                StatusCode::FORBIDDEN,
+                "Forbidden: Data-plane API key is not authorized for admin routes",
+            ));
+        }
+    }
+
+    Err(auth_fail(
+        state,
+        StatusCode::UNAUTHORIZED,
+        "Unauthorized: Admin authentication required",
+    ))
+}
+
+/// Protects data-plane endpoints (`/v1/inspect*`, `/v1/chat/completions`, `/v1/models`, `/v1/health`).
+/// Accepts `FIREWALL_API_KEY`, `FIREWALL_ADMIN_KEY`, or a valid `pf_admin_session` cookie.
+pub async fn data_plane_auth_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let api_key = state.config.firewall_api_key.as_deref();
+    let admin_key = state.config.firewall_admin_key.as_deref();
+
+    if api_key.is_none() && admin_key.is_none() {
+        return Ok(next.run(req).await);
+    }
+
+    let headers = req.headers();
+    if let Some(token) = extract_bearer_token(headers) {
+        if api_key.is_some_and(|k| constant_time_eq(token, k))
+            || admin_key.is_some_and(|k| constant_time_eq(token, k))
+        {
+            return Ok(next.run(req).await);
+        }
+    } else if admin_key.is_some() && has_valid_admin_cookie(&state, headers) {
+        return Ok(next.run(req).await);
+    }
+
+    Err(auth_fail(
+        &state,
+        StatusCode::UNAUTHORIZED,
+        "Unauthorized: Missing or invalid API key",
+    ))
+}
+
+/// Protects control-plane endpoints (`/api/*`, `/v1/corpus`).
+/// Requires `FIREWALL_ADMIN_KEY` (Bearer or signed `pf_admin_session` cookie) when auth is enabled.
+pub async fn admin_auth_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    is_admin_authorized(&state, req.headers())?;
+    Ok(next.run(req).await)
+}
+
+pub async fn session_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Json<serde_json::Value> {
+    let auth_required =
+        state.config.firewall_api_key.is_some() || state.config.firewall_admin_key.is_some();
+    let admin_configured = state.config.firewall_admin_key.is_some();
+    let authenticated = if !auth_required {
+        true
+    } else if let Some(expected_admin) = state.config.firewall_admin_key.as_deref() {
+        has_valid_admin_cookie(&state, &headers)
+            || extract_bearer_token(&headers)
+                .is_some_and(|tok| constant_time_eq(tok, expected_admin))
+    } else {
+        false
+    };
+
+    Json(json!({
+        "auth_required": auth_required,
+        "authenticated": authenticated,
+        "admin_configured": admin_configured,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginPayload {
+    pub admin_key: String,
+}
+
+pub async fn login_handler(
+    State(state): State<AppState>,
+    peer_ip: Option<Extension<PeerIp>>,
+    headers: HeaderMap,
+    Json(payload): Json<LoginPayload>,
+) -> Response {
+    let auth_required =
+        state.config.firewall_api_key.is_some() || state.config.firewall_admin_key.is_some();
+    if !auth_required {
+        return (
+            StatusCode::OK,
+            Json(json!({ "authenticated": true, "auth_required": false })),
+        )
+            .into_response();
+    }
+
+    let Some(expected_admin) = state.config.firewall_admin_key.as_deref() else {
+        return auth_fail(
+            &state,
+            StatusCode::FORBIDDEN,
+            "Admin login is disabled because FIREWALL_ADMIN_KEY is not configured",
+        )
+        .into_response();
+    };
+
+    if !constant_time_eq(payload.admin_key.trim(), expected_admin) {
+        return auth_fail(&state, StatusCode::UNAUTHORIZED, "Invalid admin key").into_response();
+    }
+
+    let is_https = request_is_https(
+        peer_ip.and_then(|e| e.0.0),
+        &headers,
+        &state.config.trusted_proxies,
+    );
+    let cookie_header = state.session_signer.build_session_cookie(is_https);
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie_header)],
+        Json(json!({ "authenticated": true, "auth_required": true })),
+    )
+        .into_response()
+}
+
+pub async fn logout_handler(
+    State(state): State<AppState>,
+    peer_ip: Option<Extension<PeerIp>>,
+    headers: HeaderMap,
+) -> Response {
+    let is_https = request_is_https(
+        peer_ip.and_then(|e| e.0.0),
+        &headers,
+        &state.config.trusted_proxies,
+    );
+    let clear_header = state.session_signer.build_clear_cookie(is_https);
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, clear_header)],
+        Json(json!({ "authenticated": false })),
+    )
+        .into_response()
+}

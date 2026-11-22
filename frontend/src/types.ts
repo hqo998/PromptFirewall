@@ -179,6 +179,12 @@ export interface OutputInspectResponse {
   matched_signals: MatchedSignal[];
 }
 
+export interface AuthSessionStatus {
+  auth_required: boolean;
+  authenticated: boolean;
+  admin_configured: boolean;
+}
+
 export interface ReadOnlySystemInfo {
   host: string;
   port: number;
@@ -187,6 +193,10 @@ export interface ReadOnlySystemInfo {
   classifier_model_id: string;
   embedding_pool_size: number;
   firewall_auth_configured: boolean;
+  admin_auth_configured: boolean;
+  secret_encryption_configured: boolean;
+  event_retention_days: number;
+  prompt_storage_mode: string;
 }
 
 export interface RuntimeSettingsView {

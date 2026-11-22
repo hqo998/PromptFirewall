@@ -3,9 +3,6 @@ name = "prompt_firewall"
 version = "0.1.0"
 edition = "2024"
 
-[lints.cargo]
-unused_dependencies = "allow"
-
 [lib]
 name = "prompt_firewall"
 path = "src/lib.rs"
@@ -19,7 +16,7 @@ path = "src/main.rs"
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tower-http = { version = "0.7", features = ["cors"] }
+tower-http = { version = "0.7", features = ["cors", "trace", "request-id", "set-header", "limit"] }
 futures-util = "0.3"
 reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream", "native-tls"] }
 
@@ -34,6 +31,7 @@ rusqlite = { version = "0.42", features = ["bundled"] }
 fastembed = { version = "7.7", default-features = false, features = ["onnx", "ort-download-binaries-native-tls", "hf-hub-native-tls"] }
 
 # Local ONNX Sequence Classifier & HuggingFace Hub Model Fetcher (reuses fastembed's transitive crates)
+# Pinned to 2.0.0-rc.15 to match fastembed 7.7's ONNX Runtime C API / ABI.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["ndarray", "std", "api-24"] }
 ndarray = { version = "0.17.2", default-features = false }
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
@@ -50,8 +48,22 @@ percent-encoding = "2.3"
 # Utilities & Observability
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+ring = "0.17"
+cookie = "0.18"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+[profile.dev.package.regex]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.tokenizers]
+opt-level = 2
+
+[profile.dev.package.ndarray]
+opt-level = 2
