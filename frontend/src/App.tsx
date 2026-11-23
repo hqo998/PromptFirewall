@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { AuthSessionStatus, SecurityEvent, MetricsSummary, RiskProfile } from './types';
 import { api, setUnauthorizedHandler } from './api/client';
 import { useEventStream } from './api/useEventStream';
@@ -17,7 +17,7 @@ import { SessionsPanel } from './components/SessionsPanel';
 import { BrandMark } from './components/BrandMark';
 import { LoginGate } from './components/LoginGate';
 
-import { LogOut, RefreshCw } from 'lucide-react';
+import { LogOut, RefreshCw, X } from 'lucide-react';
 
 type TabKey = 'dashboard' | 'review' | 'sessions' | 'playground' | 'profiles' | 'corpus' | 'settings';
 
@@ -29,6 +29,16 @@ const TAB_ROUTES: Record<TabKey, string> = {
   profiles: '/profiles',
   corpus: '/corpus',
   settings: '/settings',
+};
+
+const TAB_TITLES: Record<TabKey, string> = {
+  dashboard: 'Dashboard',
+  review: 'Review Queue',
+  sessions: 'Sessions',
+  playground: 'Playground',
+  profiles: 'Risk Profiles',
+  corpus: 'Vector Corpus',
+  settings: 'Settings',
 };
 
 function getInitialTab(): TabKey {
@@ -54,6 +64,11 @@ export const App: React.FC = () => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isLoadingEvents, setIsLoadingEvents] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [isStreamPaused, setIsStreamPaused] = useState<boolean>(false);
+  const [pausedQueue, setPausedQueue] = useState<SecurityEvent[]>([]);
+  const isStreamPausedRef = useRef<boolean>(false);
+  const [dashboardCategoryFilter, setDashboardCategoryFilter] = useState<string>('ALL');
+  const [dashboardTimeBucket, setDashboardTimeBucket] = useState<string | null>(null);
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [authSession, setAuthSession] = useState<AuthSessionStatus>({
     auth_required: false,
@@ -136,18 +151,38 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    isStreamPausedRef.current = isStreamPaused;
+  }, [isStreamPaused]);
+
+  useEffect(() => {
+    document.title = `${TAB_TITLES[activeTab]} — Prompt Firewall`;
+  }, [activeTab]);
+
+  useEffect(() => {
     if (!isConsoleAuthorized) return;
     setIsLoadingEvents(true);
     loadData();
 
     const interval = setInterval(() => {
-      api.getMetrics().then(setMetrics).catch(() => {});
+      if (!isStreamPausedRef.current) {
+        api.getMetrics().then(setMetrics).catch(() => {});
+      }
     }, 10000);
 
     return () => clearInterval(interval);
   }, [isConsoleAuthorized, loadData]);
 
   const handleLiveEvent = useCallback((incoming: SecurityEvent) => {
+    if (isStreamPausedRef.current) {
+      setPausedQueue((prev) => {
+        if (prev.some((e) => e.id === incoming.id)) {
+          return prev.map((e) => (e.id === incoming.id ? incoming : e));
+        }
+        return [incoming, ...prev.slice(0, 499)];
+      });
+      return;
+    }
+
     setEvents((prev) => {
       if (prev.some((e) => e.id === incoming.id)) {
         return prev.map((e) => (e.id === incoming.id ? incoming : e));
@@ -189,6 +224,24 @@ export const App: React.FC = () => {
   }, []);
 
   const { isConnected } = useEventStream(handleLiveEvent, isConsoleAuthorized);
+
+  const toggleStreamPause = useCallback(() => {
+    if (isStreamPausedRef.current) {
+      setPausedQueue((queued) => {
+        if (queued.length > 0) {
+          setEvents((prev) => {
+            const seen = new Set(queued.map((e) => e.id));
+            return [...queued, ...prev.filter((e) => !seen.has(e.id))].slice(0, 500);
+          });
+        }
+        return [];
+      });
+      setIsStreamPaused(false);
+      api.getMetrics().then(setMetrics).catch(() => {});
+    } else {
+      setIsStreamPaused(true);
+    }
+  }, []);
 
   const handleLogout = async () => {
     try {
@@ -246,6 +299,9 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-container">
+      <a href="#main-workspace" className="skip-link">
+        Skip to main content
+      </a>
       <header className="top-nav">
         <div className="brand">
           <span className="brand-icon" aria-hidden="true">
@@ -254,10 +310,11 @@ export const App: React.FC = () => {
           <h1>Prompt Firewall</h1>
         </div>
 
-        <nav className="nav-tabs" aria-label="Primary navigation">
+        <nav className="nav-tabs" aria-label="Primary">
           <button
             type="button"
             className={`nav-tab-btn ${activeTab === 'dashboard' ? 'active' : ''}`}
+            aria-current={activeTab === 'dashboard' ? 'page' : undefined}
             onClick={() => navigateTab('dashboard')}
           >
             Dashboard
@@ -265,6 +322,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`nav-tab-btn ${activeTab === 'review' ? 'active' : ''}`}
+            aria-current={activeTab === 'review' ? 'page' : undefined}
             onClick={() => navigateTab('review')}
           >
             Review Queue
@@ -275,6 +333,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`nav-tab-btn ${activeTab === 'sessions' ? 'active' : ''}`}
+            aria-current={activeTab === 'sessions' ? 'page' : undefined}
             onClick={() => navigateTab('sessions')}
           >
             Sessions
@@ -282,6 +341,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`nav-tab-btn ${activeTab === 'playground' ? 'active' : ''}`}
+            aria-current={activeTab === 'playground' ? 'page' : undefined}
             onClick={() => navigateTab('playground')}
           >
             Playground
@@ -289,6 +349,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`nav-tab-btn ${activeTab === 'profiles' ? 'active' : ''}`}
+            aria-current={activeTab === 'profiles' ? 'page' : undefined}
             onClick={() => navigateTab('profiles')}
           >
             Risk Profiles
@@ -296,6 +357,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`nav-tab-btn ${activeTab === 'corpus' ? 'active' : ''}`}
+            aria-current={activeTab === 'corpus' ? 'page' : undefined}
             onClick={() => navigateTab('corpus')}
           >
             Vector Corpus
@@ -303,6 +365,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`nav-tab-btn ${activeTab === 'settings' ? 'active' : ''}`}
+            aria-current={activeTab === 'settings' ? 'page' : undefined}
             onClick={() => navigateTab('settings')}
           >
             Settings
@@ -314,13 +377,33 @@ export const App: React.FC = () => {
             Profile <strong>{activeProfileName}</strong>
           </span>
 
-          <span
-            className="connection-status"
-            title={isConnected ? 'Real-time event stream connected' : 'Event stream disconnected'}
+          <button
+            type="button"
+            className={`connection-status connection-toggle ${isStreamPaused ? 'paused' : ''}`}
+            onClick={toggleStreamPause}
+            aria-pressed={isStreamPaused}
+            title={
+              isStreamPaused
+                ? `Event stream paused (${pausedQueue.length} queued) — click to resume`
+                : isConnected
+                ? 'Real-time event stream active — click to pause live updates'
+                : 'Event stream disconnected'
+            }
           >
-            <span className={`status-dot ${isConnected ? 'connected' : 'disconnected'}`} aria-hidden="true" />
-            {isConnected ? 'Live' : 'Offline'}
-          </span>
+            <span
+              className={`status-dot ${
+                isStreamPaused ? 'paused' : isConnected ? 'connected' : 'disconnected'
+              }`}
+              aria-hidden="true"
+            />
+            {isStreamPaused
+              ? pausedQueue.length > 0
+                ? `Paused (${pausedQueue.length})`
+                : 'Paused'
+              : isConnected
+              ? 'Live'
+              : 'Offline'}
+          </button>
 
           <button
             type="button"
@@ -347,7 +430,7 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      <main className="main-content">
+      <main id="main-workspace" className="main-content" tabIndex={-1}>
         {loadError && (
           <div className="alert-bar error" role="alert">
             <span>{loadError}</span>
@@ -360,6 +443,14 @@ export const App: React.FC = () => {
         {reviewBanner && (
           <div className="alert-bar success" role="status">
             <span>{reviewBanner}</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setReviewBanner(null)}
+              aria-label="Dismiss notification"
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
           </div>
         )}
 
@@ -369,9 +460,20 @@ export const App: React.FC = () => {
               metrics={metrics}
               onNavigateToReview={() => navigateTab('review')}
             />
-            <CategoryStatsPanel metrics={metrics} />
+            <CategoryStatsPanel
+              metrics={metrics}
+              selectedCategory={dashboardCategoryFilter}
+              onSelectCategory={setDashboardCategoryFilter}
+              selectedTimeBucket={dashboardTimeBucket}
+              onSelectTimeBucket={setDashboardTimeBucket}
+            />
             <EventLogTable
               events={events}
+              selectedEventId={selectedEventForDrawer?.id}
+              externalCategoryFilter={dashboardCategoryFilter}
+              onExternalCategoryChange={setDashboardCategoryFilter}
+              externalTimeBucket={dashboardTimeBucket}
+              onClearExternalTimeBucket={() => setDashboardTimeBucket(null)}
               onSelectEvent={(ev) => setSelectedEventForDrawer(ev)}
               isLoading={isLoadingEvents}
             />
@@ -381,6 +483,7 @@ export const App: React.FC = () => {
         {activeTab === 'review' && (
           <ReviewQueueView
             events={events}
+            selectedEventId={selectedEventForDrawer?.id}
             activeProfileId={activeProfileId}
             onSelectEvent={(ev) => setSelectedEventForDrawer(ev)}
             onEventUpdated={handleEventUpdated}

@@ -8,3 +8,5 @@ prompt_firewall.db*
 graphify-out/
 __pycache__/
 frontend/dist/*
+.ua/
+.impeccable/

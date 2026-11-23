@@ -119,6 +119,7 @@ export const CorpusManager: React.FC = () => {
               <button
                 type="button"
                 className={`seg-btn ${polarityFilter === 'ALL' ? 'active' : ''}`}
+                aria-pressed={polarityFilter === 'ALL'}
                 onClick={() => setPolarityFilter('ALL')}
               >
                 All
@@ -126,6 +127,7 @@ export const CorpusManager: React.FC = () => {
               <button
                 type="button"
                 className={`seg-btn ${polarityFilter === 'malicious' ? 'active' : ''}`}
+                aria-pressed={polarityFilter === 'malicious'}
                 onClick={() => setPolarityFilter('malicious')}
               >
                 Malicious
@@ -133,6 +135,7 @@ export const CorpusManager: React.FC = () => {
               <button
                 type="button"
                 className={`seg-btn ${polarityFilter === 'benign' ? 'active' : ''}`}
+                aria-pressed={polarityFilter === 'benign'}
                 onClick={() => setPolarityFilter('benign')}
               >
                 Benign
@@ -200,6 +203,7 @@ export const CorpusManager: React.FC = () => {
                   <button
                     type="button"
                     className={`seg-btn ${newPolarity === 'malicious' ? 'active' : ''}`}
+                    aria-pressed={newPolarity === 'malicious'}
                     onClick={() => {
                       setNewPolarity('malicious');
                       setConfirmingAdd(false);
@@ -210,6 +214,7 @@ export const CorpusManager: React.FC = () => {
                   <button
                     type="button"
                     className={`seg-btn ${newPolarity === 'benign' ? 'active' : ''}`}
+                    aria-pressed={newPolarity === 'benign'}
                     onClick={() => {
                       setNewPolarity('benign');
                       setConfirmingAdd(false);
@@ -270,7 +275,7 @@ export const CorpusManager: React.FC = () => {
           </form>
         )}
 
-        <div className="table-scroll">
+        <div className="table-scroll" role="region" aria-label="Vector corpus table" tabIndex={0}>
           <table className="data-table">
             <thead>
               <tr>
@@ -338,7 +343,7 @@ export const CorpusManager: React.FC = () => {
                           type="button"
                           className="btn btn-ghost btn-sm"
                           onClick={() => setConfirmDeleteId(item.id)}
-                          aria-label="Delete prototype"
+                          aria-label={`Delete ${item.polarity} prototype ${item.id.slice(0, 8)}`}
                           title="Delete prototype"
                         >
                           <Trash2 size={13} aria-hidden="true" />

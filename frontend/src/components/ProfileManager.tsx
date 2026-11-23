@@ -213,6 +213,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                 type="button"
                 key={p.id}
                 onClick={() => handleSelectProfile(p)}
+                aria-pressed={isSelected}
                 className={`filter-toggle ${isSelected ? 'active' : ''}`}
                 style={{ padding: '0.45rem 0.75rem' }}
               >
@@ -222,6 +223,17 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
             );
           })}
         </div>
+
+        {editedProfile && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.75rem' }}>
+            <span className="tag tag-neutral">
+              {editedProfile.is_builtin ? 'Built-in' : 'Custom'}
+            </span>
+            {editedProfile.description && (
+              <span className="panel-meta">{editedProfile.description}</span>
+            )}
+          </div>
+        )}
 
         {confirmingAction === 'clone' && editedProfile && (
           <div style={{ marginTop: '0.75rem' }}>
@@ -293,7 +305,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
               <h3 className="panel-title">Thresholds &amp; Limits</h3>
 
               {editedProfile.name === 'guards_off' && (
-                <div className="alert-bar" style={{ borderColor: 'var(--warn)', backgroundColor: 'rgba(245, 158, 11, 0.08)' }} role="status">
+                <div className="alert-bar warn" role="status">
                   <span>
                     <strong>Audit / Testing Preset:</strong> <code>guards_off</code> disables blocking and redaction across all detectors while flagging detections for review.
                   </span>
@@ -429,9 +441,9 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                     <button
                       type="button"
                       key={rule}
-                      className="tag tag-warn"
-                      style={{ border: 'none', cursor: 'pointer' }}
+                      className="tag tag-warn tag-interactive"
                       onClick={() => handleRemoveMutedRule(rule)}
+                      aria-label={`Unmute rule ${rule}`}
                       title={`Unmute ${rule}`}
                     >
                       {rule} <X size={11} aria-hidden="true" />

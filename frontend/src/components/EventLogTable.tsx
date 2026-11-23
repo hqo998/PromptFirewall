@@ -1,19 +1,22 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { SecurityEvent, Verdict } from '../types';
 import {
   ALL_CATEGORIES,
   compareEvents,
   EventSortField,
+  exportEventsAsCsv,
+  exportEventsAsJson,
   formatCategory,
   formatPromptCategory,
   formatTime,
   isEventFlagged,
   matchesEventSearch,
+  matchesMinuteBucket,
   PROMPT_CATEGORIES,
   SortDir,
   verdictTagClass,
 } from '../utils/format';
-import { Search, ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react';
+import { Search, ArrowUpDown, ArrowUp, ArrowDown, Download, X } from 'lucide-react';
 
 interface SortHeaderProps {
   field: EventSortField;
@@ -52,22 +55,45 @@ export const SortableTh: React.FC<SortHeaderProps> = ({
 
 interface EventLogTableProps {
   events: SecurityEvent[];
+  selectedEventId?: string;
+  externalCategoryFilter?: string;
+  onExternalCategoryChange?: (category: string) => void;
+  externalTimeBucket?: string | null;
+  onClearExternalTimeBucket?: () => void;
   onSelectEvent: (event: SecurityEvent) => void;
   isLoading?: boolean;
 }
 
 export const EventLogTable: React.FC<EventLogTableProps> = ({
   events,
+  selectedEventId,
+  externalCategoryFilter,
+  onExternalCategoryChange,
+  externalTimeBucket,
+  onClearExternalTimeBucket,
   onSelectEvent,
   isLoading,
 }) => {
   const [verdictFilter, setVerdictFilter] = useState<'ALL' | Verdict>('ALL');
-  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+  const [categoryFilter, setCategoryFilter] = useState<string>(externalCategoryFilter ?? 'ALL');
   const [promptCategoryFilter, setPromptCategoryFilter] = useState<string>('ALL');
   const [onlyFlagged, setOnlyFlagged] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortField, setSortField] = useState<EventSortField>('created_at');
   const [sortDir, setSortDir] = useState<SortDir>('desc');
+  const [focusedRowIndex, setFocusedRowIndex] = useState<number>(-1);
+  const sectionRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (externalCategoryFilter !== undefined) {
+      setCategoryFilter(externalCategoryFilter);
+    }
+  }, [externalCategoryFilter]);
+
+  const handleCategoryChange = (value: string) => {
+    setCategoryFilter(value);
+    onExternalCategoryChange?.(value);
+  };
 
   const toggleSort = (field: EventSortField) => {
     if (sortField === field) {
@@ -76,6 +102,24 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
       setSortField(field);
       setSortDir('desc');
     }
+  };
+
+  const hasActiveFilters =
+    verdictFilter !== 'ALL' ||
+    categoryFilter !== 'ALL' ||
+    promptCategoryFilter !== 'ALL' ||
+    onlyFlagged ||
+    Boolean(externalTimeBucket) ||
+    searchQuery.trim().length > 0;
+
+  const resetFilters = () => {
+    setVerdictFilter('ALL');
+    setCategoryFilter('ALL');
+    onExternalCategoryChange?.('ALL');
+    onClearExternalTimeBucket?.();
+    setPromptCategoryFilter('ALL');
+    setOnlyFlagged(false);
+    setSearchQuery('');
   };
 
   const filteredEvents = useMemo(() => {
@@ -87,13 +131,54 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
           (categoryFilter === 'ALL' || ev.primary_category === categoryFilter) &&
           (promptCategoryFilter === 'ALL' || (ev.prompt_category || 'input') === promptCategoryFilter) &&
           (!onlyFlagged || isEventFlagged(ev)) &&
+          matchesMinuteBucket(ev.created_at, externalTimeBucket) &&
           matchesEventSearch(ev, query),
       )
       .sort((a, b) => compareEvents(a, b, sortField, sortDir));
-  }, [events, verdictFilter, categoryFilter, promptCategoryFilter, onlyFlagged, searchQuery, sortField, sortDir]);
+  }, [events, verdictFilter, categoryFilter, promptCategoryFilter, onlyFlagged, externalTimeBucket, searchQuery, sortField, sortDir]);
+
+  useEffect(() => {
+    setFocusedRowIndex((prev) =>
+      filteredEvents.length === 0 ? -1 : prev >= filteredEvents.length ? filteredEvents.length - 1 : prev
+    );
+  }, [filteredEvents.length]);
+
+  const handleTableKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+    if (filteredEvents.length === 0) return;
+
+    if (e.key === 'j') {
+      e.preventDefault();
+      setFocusedRowIndex((prev) => Math.min(filteredEvents.length - 1, prev + 1));
+    } else if (e.key === 'k') {
+      e.preventDefault();
+      setFocusedRowIndex((prev) => (prev <= 0 ? 0 : prev - 1));
+    } else if (e.key === 'Enter' && focusedRowIndex >= 0 && target?.tagName !== 'BUTTON') {
+      const ev = filteredEvents[focusedRowIndex];
+      if (ev) {
+        e.preventDefault();
+        onSelectEvent(ev);
+      }
+    }
+  };
 
   return (
-    <section className="table-container" aria-label="Inspection event log">
+    <section
+      ref={sectionRef}
+      className="table-container"
+      aria-label="Inspection event log"
+      onKeyDown={handleTableKeyDown}
+    >
       <div className="table-toolbar">
         <div className="toolbar-group">
           <div className="segmented" role="group" aria-label="Filter by verdict">
@@ -102,6 +187,7 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
                 key={v}
                 type="button"
                 className={`seg-btn ${verdictFilter === v ? 'active' : ''}`}
+                aria-pressed={verdictFilter === v}
                 onClick={() => setVerdictFilter(v)}
               >
                 {v === 'ALL' ? 'All' : v[0] + v.slice(1).toLowerCase()}
@@ -113,7 +199,7 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
             className="select-control"
             aria-label="Filter by threat category"
             value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
+            onChange={(e) => handleCategoryChange(e.target.value)}
           >
             <option value="ALL">All threat categories</option>
             {ALL_CATEGORIES.map((cat) => (
@@ -145,6 +231,17 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
           >
             Flagged only
           </button>
+
+          {externalTimeBucket && onClearExternalTimeBucket && (
+            <button
+              type="button"
+              className="filter-toggle active"
+              onClick={onClearExternalTimeBucket}
+              title="Clear timeline bucket filter"
+            >
+              Window {formatTime(externalTimeBucket).slice(0, 5)} <X size={12} aria-hidden="true" />
+            </button>
+          )}
         </div>
 
         <div className="toolbar-group">
@@ -164,6 +261,26 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
               ? `${events.length} events`
               : `${filteredEvents.length} of ${events.length}`}
           </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={filteredEvents.length === 0}
+            onClick={() => exportEventsAsCsv(filteredEvents, 'inspection-events')}
+            title="Export filtered events as CSV"
+            aria-label="Export filtered events as CSV"
+          >
+            <Download size={12} aria-hidden="true" /> CSV
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={filteredEvents.length === 0}
+            onClick={() => exportEventsAsJson(filteredEvents, 'inspection-events')}
+            title="Export filtered events as JSON"
+            aria-label="Export filtered events as JSON"
+          >
+            JSON
+          </button>
         </div>
       </div>
 
@@ -190,21 +307,37 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
             ) : filteredEvents.length === 0 ? (
               <tr>
                 <td colSpan={7} className="empty-cell">
-                  No events match the active filters.
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', justifyContent: 'center' }}>
+                    <span>
+                      {events.length === 0
+                        ? 'No inspection events recorded yet.'
+                        : 'No events match the active filters.'}
+                    </span>
+                    {hasActiveFilters && events.length > 0 && (
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={resetFilters}>
+                        Reset filters
+                      </button>
+                    )}
+                  </div>
                 </td>
               </tr>
             ) : (
-              filteredEvents.map((ev) => {
+              filteredEvents.map((ev, rowIdx) => {
                 const flagged = isEventFlagged(ev);
                 const pendingReview =
                   flagged && (ev.review_status === 'pending' || ev.review_status === 'unreviewed');
                 const ruleCount = ev.matched_signals?.length ?? 0;
+                const isSelected = selectedEventId === ev.id;
+                const isKbFocused = focusedRowIndex === rowIdx;
 
                 return (
                   <tr
                     key={ev.id}
-                    className="clickable-row"
-                    onClick={() => onSelectEvent(ev)}
+                    className={`clickable-row ${isSelected ? 'selected' : ''} ${isKbFocused ? 'kb-focused' : ''}`}
+                    onClick={() => {
+                      setFocusedRowIndex(rowIdx);
+                      onSelectEvent(ev);
+                    }}
                   >
                     <td className="mono tabular" style={{ fontSize: '0.76rem' }}>
                       {formatTime(ev.created_at)}

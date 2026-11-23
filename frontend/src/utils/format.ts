@@ -148,3 +148,74 @@ export function matchesEventSearch(ev: SecurityEvent, query: string): boolean {
     .toLowerCase();
   return haystack.includes(query);
 }
+
+export function matchesMinuteBucket(eventIso?: string, bucketIso?: string | null): boolean {
+  if (!bucketIso) return true;
+  if (!eventIso) return false;
+  const evMs = Date.parse(eventIso);
+  const bMs = Date.parse(bucketIso);
+  if (!Number.isNaN(evMs) && !Number.isNaN(bMs)) {
+    return Math.floor(evMs / 60000) === Math.floor(bMs / 60000);
+  }
+  return eventIso.slice(0, 16) === bucketIso.slice(0, 16);
+}
+
+function triggerFileDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function escapeCsvCell(value: string | number | undefined | null): string {
+  const str = String(value ?? '');
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
+export function exportEventsAsJson(events: SecurityEvent[], filenamePrefix = 'firewall-events'): void {
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  const blob = new Blob([JSON.stringify(events, null, 2)], { type: 'application/json' });
+  triggerFileDownload(blob, `${filenamePrefix}-${stamp}.json`);
+}
+
+export function exportEventsAsCsv(events: SecurityEvent[], filenamePrefix = 'firewall-events'): void {
+  const headers = [
+    'id',
+    'created_at',
+    'verdict',
+    'prompt_category',
+    'primary_category',
+    'risk_score',
+    'confidence',
+    'latency_ms',
+    'profile_name',
+    'review_status',
+    'matched_rules',
+    'raw_prompt',
+  ];
+  const rows = events.map((ev) => [
+    ev.id,
+    ev.created_at,
+    ev.verdict,
+    ev.prompt_category ?? 'input',
+    ev.primary_category,
+    (ev.risk_score ?? 0).toFixed(4),
+    (ev.confidence ?? 0).toFixed(4),
+    (ev.latency_ms ?? 0).toFixed(2),
+    ev.profile_name,
+    ev.review_status,
+    (ev.matched_signals ?? []).map((s) => s.rule_id).join(';'),
+    ev.raw_prompt,
+  ]);
+  const csv = [
+    headers.map(escapeCsvCell).join(','),
+    ...rows.map((row) => row.map(escapeCsvCell).join(',')),
+  ].join('\n');
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  triggerFileDownload(blob, `${filenamePrefix}-${stamp}.csv`);
+}

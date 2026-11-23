@@ -16,7 +16,7 @@
   /* Typography */
   --text-primary: #eef2f7;
   --text-secondary: #98a4b8;
-  --text-muted: #667389;
+  --text-muted: #7e8ba1;
 
   /* Interactive Accent (Single primary accent) */
   --accent: #3b82f6;
@@ -102,6 +102,36 @@ pre,
 :focus-visible {
   outline: 2px solid var(--accent-text);
   outline-offset: 2px;
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --text-secondary: #c2cce0;
+    --text-muted: #98a4b8;
+    --border: #313d52;
+    --border-strong: #4e6080;
+  }
+}
+
+.skip-link {
+  position: fixed;
+  top: 0.5rem;
+  left: 0.75rem;
+  z-index: 100;
+  padding: 0.4rem 0.75rem;
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-md);
+  font-size: 0.8rem;
+  font-weight: 500;
+  text-decoration: none;
+  transform: translateY(-200%);
+  transition: transform 0.15s ease;
+}
+
+.skip-link:focus-visible {
+  transform: translateY(0);
 }
 
 /* App Shell */
@@ -219,6 +249,28 @@ pre,
   color: var(--text-secondary);
 }
 
+.connection-toggle {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 0.25rem 0.55rem;
+  cursor: pointer;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.connection-toggle:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.connection-toggle.paused {
+  border-color: var(--warn-border);
+  background-color: var(--warn-bg);
+  color: var(--warn);
+}
+
 .status-dot {
   width: 6px;
   height: 6px;
@@ -227,6 +279,10 @@ pre,
 
 .status-dot.connected {
   background-color: var(--pass);
+}
+
+.status-dot.paused {
+  background-color: var(--warn);
 }
 
 .status-dot.disconnected {
@@ -243,6 +299,12 @@ pre,
   display: flex;
   flex-direction: column;
   gap: 1.25rem;
+}
+
+.stack-sm {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
 }
 
 .stack-md {
@@ -383,6 +445,29 @@ pre,
   gap: 0.3rem;
 }
 
+.category-row-btn {
+  width: calc(100% + 0.9rem);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  padding: 0.3rem 0.45rem;
+  margin: -0.3rem -0.45rem;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.category-row-btn:hover {
+  background-color: var(--bg-hover);
+}
+
+.category-row-btn.active {
+  background-color: var(--accent-bg);
+  border-color: var(--accent-border);
+}
+
 .category-row-head {
   display: flex;
   justify-content: space-between;
@@ -479,6 +564,20 @@ pre,
   height: 100%;
   border-radius: 2px 2px 0 0;
   overflow: hidden;
+  background: transparent;
+  border: 1px solid transparent;
+  padding: 0;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.timeline-col:hover {
+  background-color: var(--bg-hover);
+}
+
+.timeline-col.active {
+  background-color: var(--accent-bg);
+  border-color: var(--accent);
 }
 
 .timeline-bar-passed {
@@ -539,6 +638,17 @@ pre,
   font-family: var(--font-sans);
 }
 
+.tag-interactive {
+  border: 1px solid var(--warn-border);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.tag-interactive:hover {
+  background-color: rgba(251, 191, 36, 0.18);
+  border-color: var(--warn);
+}
+
 /* Alerts / Notifications */
 .alert-bar {
   display: flex;
@@ -567,6 +677,12 @@ pre,
   background: var(--accent-bg);
   border-color: var(--accent-border);
   color: var(--accent-text);
+}
+
+.alert-bar.warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
 }
 
 .confirm-bar {
@@ -731,11 +847,24 @@ pre,
   transition: border-color 0.15s ease;
 }
 
+.input-control:hover:not(:disabled):not(:focus),
+.select-control:hover:not(:disabled):not(:focus),
+.textarea-control:hover:not(:disabled):not(:focus) {
+  border-color: var(--border-strong);
+}
+
 .input-control:focus,
 .select-control:focus,
 .textarea-control:focus {
   outline: none;
   border-color: var(--accent);
+}
+
+.input-control:disabled,
+.select-control:disabled,
+.textarea-control:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .input-control::placeholder,
@@ -774,6 +903,12 @@ pre,
   cursor: not-allowed;
 }
 
+.btn:active:not(:disabled),
+.filter-toggle:active:not(:disabled),
+.seg-btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
 .btn-primary {
   background-color: var(--accent);
   color: #ffffff;
@@ -781,6 +916,10 @@ pre,
 
 .btn-primary:hover:not(:disabled) {
   background-color: #2563eb;
+}
+
+.btn-primary:active:not(:disabled) {
+  background-color: #1d4ed8;
 }
 
 .btn-secondary {
@@ -842,6 +981,9 @@ pre,
 }
 
 .data-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
   background-color: var(--bg-input);
   color: var(--text-muted);
   font-weight: 600;
@@ -850,6 +992,10 @@ pre,
   padding: 0.65rem 0.9rem;
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
+}
+
+.data-table th[aria-sort] {
+  color: var(--text-primary);
 }
 
 .data-table th:has(> button) {
@@ -896,6 +1042,17 @@ pre,
 .data-table tbody tr.clickable-row:hover td {
   background-color: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.data-table tbody tr.clickable-row.selected td {
+  background-color: var(--accent-bg);
+  color: var(--text-primary);
+}
+
+.data-table tbody tr.clickable-row.kb-focused td {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+  box-shadow: inset 0 1px 0 var(--accent-border), inset 0 -1px 0 var(--accent-border);
 }
 
 .row-open-btn {
@@ -1242,6 +1399,17 @@ dialog.drawer-dialog::backdrop {
   }
 }
 
+@media (pointer: coarse) {
+  .btn,
+  .btn-sm,
+  .seg-btn,
+  .filter-toggle,
+  .input-control,
+  .select-control {
+    min-height: 36px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   dialog.drawer-dialog[open] {
     animation: none;
@@ -1249,6 +1417,16 @@ dialog.drawer-dialog::backdrop {
   .spin {
     animation: none;
   }
+  .btn:active:not(:disabled),
+  .filter-toggle:active:not(:disabled),
+  .seg-btn:active:not(:disabled) {
+    transform: none;
+  }
+  .skip-link,
+  .tag-interactive,
+  .connection-toggle,
+  .category-row-btn,
+  .timeline-col,
   .meter-fill,
   .nav-tab-btn,
   .btn,

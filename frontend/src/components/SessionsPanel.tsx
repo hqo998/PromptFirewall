@@ -3,6 +3,7 @@ import { ChevronRight, ExternalLink, RefreshCw, RotateCcw, Trash2, X } from 'luc
 import { api } from '../api/client';
 import { SecurityEvent, SessionSnapshot } from '../types';
 import { formatCategory, formatTime } from '../utils/format';
+import { ConfirmBar } from './ConfirmBar';
 
 interface SessionsPanelProps {
   events?: SecurityEvent[];
@@ -26,6 +27,7 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [confirmingClearAll, setConfirmingClearAll] = useState<boolean>(false);
   const [selectedActorKey, setSelectedActorKey] = useState<string | null>(null);
   const [fetchedEvents, setFetchedEvents] = useState<Record<string, SecurityEvent>>({});
   const [loadingEvents, setLoadingEvents] = useState<boolean>(false);
@@ -114,6 +116,7 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
   };
 
   const handleClearAll = async () => {
+    setConfirmingClearAll(false);
     setBusyKey('__all__');
     try {
       await api.clearSessions();
@@ -144,18 +147,18 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
 
   return (
     <div className="stack-lg">
-      <section className="surface surface-padded stack-md" aria-label="Multi-turn session scores">
-        <div className="panel-header">
+      <section className="table-container" aria-label="Multi-turn session scores">
+        <div className="table-toolbar">
           <div>
             <h2 className="panel-title">Multi-Turn Sessions</h2>
-            <p className="panel-meta">
+            <p className="panel-meta tabular">
               {enabled
                 ? `Sliding window: ${windowSecs}s · ${sessions.length} active ${sessions.length === 1 ? 'session' : 'sessions'} · Click a row to inspect linked requests and history`
                 : 'Session tracking is disabled in Settings.'}
             </p>
           </div>
 
-          <div style={{ display: 'flex', gap: '0.5rem' }}>
+          <div className="toolbar-group">
             <button
               type="button"
               className="btn btn-secondary btn-sm"
@@ -165,11 +168,11 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
               <RefreshCw size={14} className={loading ? 'spin' : ''} aria-hidden="true" />
               Refresh
             </button>
-            {sessions.length > 0 && (
+            {sessions.length > 0 && !confirmingClearAll && (
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={handleClearAll}
+                onClick={() => setConfirmingClearAll(true)}
                 disabled={busyKey === '__all__'}
               >
                 <Trash2 size={14} aria-hidden="true" />
@@ -179,14 +182,29 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
           </div>
         </div>
 
+        {confirmingClearAll && (
+          <div style={{ padding: '0.75rem 1rem', borderBottom: '1px solid var(--border)' }}>
+            <ConfirmBar
+              prompt={`Clear all ${sessions.length} active multi-turn session windows?`}
+              confirmLabel="Confirm Clear All"
+              confirmVariant="danger"
+              busy={busyKey === '__all__'}
+              onConfirm={handleClearAll}
+              onCancel={() => setConfirmingClearAll(false)}
+            />
+          </div>
+        )}
+
         {error && (
-          <div className="alert-bar error" role="alert">
-            <span>{error}</span>
+          <div style={{ padding: '0.75rem 1rem', borderBottom: '1px solid var(--border)' }}>
+            <div className="alert-bar error" role="alert">
+              <span>{error}</span>
+            </div>
           </div>
         )}
 
         {!loading && sessions.length === 0 ? (
-          <div className="panel-meta" style={{ padding: '2.5rem 0', textAlign: 'center' }}>
+          <div className="panel-meta" style={{ padding: '2.5rem 1.25rem', textAlign: 'center' }}>
             No active multi-turn sessions in the current {windowSecs}s window.
             <br />
             Sessions appear automatically for multi-turn chats or when requests include{' '}
@@ -194,39 +212,52 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
             <code>metadata.source_ip</code>, OpenAI <code>user</code>, or <code>X-Session-Id</code>.
           </div>
         ) : (
-          <div className="table-wrap">
+          <div className="table-scroll" role="region" aria-label="Active multi-turn sessions" tabIndex={0}>
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Actor / Session</th>
-                  <th>Status</th>
-                  <th>Turns</th>
-                  <th>Probing / Blocked</th>
-                  <th>Cumulative Risk</th>
-                  <th>Turn Scores</th>
-                  <th>Last Seen</th>
-                  <th aria-label="Actions" />
+                  <th scope="col">Actor / Session</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Turns</th>
+                  <th scope="col">Probing / Blocked</th>
+                  <th scope="col">Cumulative Risk</th>
+                  <th scope="col">Turn Scores</th>
+                  <th scope="col">Last Seen</th>
+                  <th scope="col" style={{ textAlign: 'right' }}>Action</th>
                 </tr>
               </thead>
               <tbody>
                 {sessions.map((s) => {
                   const threadPreview = s.turns[0]?.preview || s.turns[s.turns.length - 1]?.preview;
                   const isSelected = selectedActorKey === s.actor_key;
+                  const riskColor = s.escalated
+                    ? 'var(--block)'
+                    : s.probing_turns > 0
+                    ? 'var(--warn)'
+                    : 'var(--text-primary)';
                   return (
                     <tr
                       key={s.actor_key}
+                      className={`clickable-row ${isSelected ? 'selected' : ''}`}
                       onClick={() =>
                         setSelectedActorKey((prev) =>
                           prev === s.actor_key ? null : s.actor_key
                         )
                       }
-                      style={{
-                        cursor: 'pointer',
-                        backgroundColor: isSelected ? 'rgba(59, 130, 246, 0.08)' : undefined,
-                      }}
                     >
                       <td>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                        <button
+                          type="button"
+                          className="row-open-btn"
+                          aria-expanded={isSelected}
+                          aria-label={`Inspect session history for ${s.actor_key}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedActorKey((prev) =>
+                              prev === s.actor_key ? null : s.actor_key
+                            );
+                          }}
+                        >
                           <ChevronRight
                             size={14}
                             aria-hidden="true"
@@ -236,8 +267,8 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
                               flexShrink: 0,
                             }}
                           />
-                          <code>{s.actor_key}</code>
-                        </div>
+                          <code className="mono">{s.actor_key}</code>
+                        </button>
                         {threadPreview && (
                           <div
                             className="panel-meta"
@@ -246,7 +277,7 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap',
-                              paddingLeft: '1.15rem',
+                              paddingLeft: '1.3rem',
                             }}
                             title={threadPreview}
                           >
@@ -256,31 +287,31 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
                       </td>
                       <td>
                         {s.escalated ? (
-                          <span className="badge badge-blocked">Escalated</span>
+                          <span className="tag tag-block">Escalated</span>
                         ) : s.probing_turns > 0 ? (
-                          <span className="badge badge-review">Probing</span>
+                          <span className="tag tag-warn">Probing</span>
                         ) : (
-                          <span className="badge badge-allowed">Normal</span>
+                          <span className="tag tag-pass">Normal</span>
                         )}
                       </td>
-                      <td>{s.turn_count}</td>
-                      <td>
+                      <td className="mono tabular">{s.turn_count}</td>
+                      <td className="mono tabular">
                         {s.probing_turns} / {s.blocked_turns}
                       </td>
-                      <td>
-                        <strong>{s.cumulative_risk.toFixed(2)}</strong>
+                      <td className="mono tabular" style={{ color: riskColor, fontWeight: 600 }}>
+                        {s.cumulative_risk.toFixed(2)}
                       </td>
                       <td>
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.25rem' }}>
                           {s.turns.map((t, idx) => (
                             <span
                               key={idx}
-                              className={`badge ${
+                              className={`tag tabular ${
                                 t.blocked
-                                  ? 'badge-blocked'
+                                  ? 'tag-block'
                                   : t.risk_score >= 0.25
-                                    ? 'badge-review'
-                                    : 'badge-allowed'
+                                    ? 'tag-warn'
+                                    : 'tag-pass'
                               }`}
                               title={`Turn ${idx + 1}: risk ${t.risk_score.toFixed(2)} (${formatAge(t.age_secs)})${t.blocked ? ' · blocked' : ''}${t.preview ? ` — ${t.preview}` : ''}`}
                             >
@@ -289,13 +320,14 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
                           ))}
                         </div>
                       </td>
-                      <td className="panel-meta">{formatAge(s.last_seen_secs_ago)}</td>
-                      <td>
+                      <td className="mono tabular panel-meta">{formatAge(s.last_seen_secs_ago)}</td>
+                      <td onClick={(e) => e.stopPropagation()} style={{ textAlign: 'right' }}>
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
                           onClick={(e) => handleReset(e, s.actor_key)}
                           disabled={busyKey === s.actor_key}
+                          aria-label={`Reset session ${s.actor_key}`}
                           title="Reset this session's sliding window"
                         >
                           <RotateCcw size={14} aria-hidden="true" />
@@ -316,12 +348,12 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
           className="surface surface-padded stack-md"
           aria-label={`Session details for ${selectedSession.actor_key}`}
         >
-          <div className="panel-header">
+          <div className="panel-header" style={{ marginBottom: 0 }}>
             <div>
               <h3 className="panel-title">
                 Session History · <code>{selectedSession.actor_key}</code>
               </h3>
-              <p className="panel-meta">
+              <p className="panel-meta tabular">
                 {selectedSession.turn_count}{' '}
                 {selectedSession.turn_count === 1 ? 'turn' : 'turns'} ·{' '}
                 {selectedSession.probing_turns} probing · {selectedSession.blocked_turns} blocked ·
@@ -347,31 +379,19 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
               return (
                 <div
                   key={`${selectedSession.actor_key}-${idx}`}
-                  className="surface surface-padded"
-                  style={{
-                    border: '1px solid var(--border-subtle, rgba(148, 163, 184, 0.2))',
-                    padding: '0.85rem 1rem',
-                  }}
+                  className="signal-row"
+                  style={{ gap: '0.5rem' }}
                 >
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: '0.75rem',
-                      flexWrap: 'wrap',
-                      marginBottom: '0.45rem',
-                    }}
-                  >
+                  <div className="signal-row-head" style={{ flexWrap: 'wrap' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                      <strong>Turn {idx + 1}</strong>
+                      <strong className="tabular">Turn {idx + 1}</strong>
                       <span
-                        className={`badge ${
+                        className={`tag tabular ${
                           t.blocked
-                            ? 'badge-blocked'
+                            ? 'tag-block'
                             : t.risk_score >= 0.25
-                              ? 'badge-review'
-                              : 'badge-allowed'
+                              ? 'tag-warn'
+                              : 'tag-pass'
                         }`}
                       >
                         {t.blocked ? 'BLOCKED' : t.risk_score >= 0.25 ? 'PROBING' : 'PASSED'} ·{' '}
@@ -379,15 +399,15 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
                       </span>
                       {linked && (
                         <>
-                          <span className="badge">{formatCategory(linked.primary_category)}</span>
-                          <span className="panel-meta">
-                            {linked.profile_name} · {linked.latency_ms.toFixed(1)}ms ·{' '}
+                          <span className="tag tag-neutral">{formatCategory(linked.primary_category)}</span>
+                          <span className="panel-meta mono tabular">
+                            {linked.profile_name} · {linked.latency_ms.toFixed(1)} ms ·{' '}
                             {formatTime(linked.created_at)}
                           </span>
                         </>
                       )}
                       {!linked && (
-                        <span className="panel-meta">{formatAge(t.age_secs)}</span>
+                        <span className="panel-meta mono tabular">{formatAge(t.age_secs)}</span>
                       )}
                     </div>
 
@@ -403,16 +423,7 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
                     )}
                   </div>
 
-                  <div
-                    style={{
-                      fontFamily: 'var(--font-mono, monospace)',
-                      fontSize: '0.85rem',
-                      whiteSpace: 'pre-wrap',
-                      wordBreak: 'break-word',
-                    }}
-                  >
-                    {promptText}
-                  </div>
+                  <div className="code-block">{promptText}</div>
 
                   {linked && linked.matched_signals.length > 0 && (
                     <div
@@ -420,13 +431,12 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
                         display: 'flex',
                         flexWrap: 'wrap',
                         gap: '0.35rem',
-                        marginTop: '0.5rem',
                       }}
                     >
                       {linked.matched_signals.map((sig, sIdx) => (
                         <span
                           key={`${sig.rule_id}-${sIdx}`}
-                          className="badge badge-review"
+                          className="tag tag-warn tabular"
                           title={sig.description}
                         >
                           {sig.rule_id} ({sig.weighted_score.toFixed(2)})
@@ -436,7 +446,7 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
                   )}
 
                   {t.event_id && (
-                    <div className="panel-meta" style={{ marginTop: '0.35rem', fontSize: '0.75rem' }}>
+                    <div className="panel-meta" style={{ fontSize: '0.75rem' }}>
                       Request ID: <code>{t.event_id}</code>
                     </div>
                   )}

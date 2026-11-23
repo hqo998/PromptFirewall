@@ -424,6 +424,7 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
                 <button
                   type="button"
                   className={`seg-btn ${activeActionTab === 'fp' ? 'active' : ''}`}
+                  aria-pressed={activeActionTab === 'fp'}
                   style={{ flex: 1 }}
                   onClick={() => {
                     setActiveActionTab('fp');
@@ -435,6 +436,7 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
                 <button
                   type="button"
                   className={`seg-btn ${activeActionTab === 'threat' ? 'active' : ''}`}
+                  aria-pressed={activeActionTab === 'threat'}
                   style={{ flex: 1 }}
                   onClick={() => {
                     setActiveActionTab('threat');

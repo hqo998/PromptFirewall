@@ -15,7 +15,7 @@ colors:
   hairline-strong: "#313d52"
   frost-ink: "#eef2f7"
   mist-ink: "#98a4b8"
-  ash-ink: "#667389"
+  ash-ink: "#7e8ba1"
   emerald-pass: "#34d399"
   emerald-pass-tint: "rgba(52, 211, 153, 0.1)"
   amber-warn: "#fbbf24"
@@ -147,7 +147,7 @@ The palette pairs restrained obsidian-slate neutrals with a single interactive a
 - **Hairline Strong** (`#313d52`): Hover-state border emphasis on inputs and secondary buttons, plus scrollbar thumbs.
 - **Frost Ink** (`#eef2f7`): Primary headings, KPI values, active tab labels, and prompt text.
 - **Mist Ink** (`#98a4b8`): Table cell data, inactive tab labels, form labels, and secondary descriptions.
-- **Ash Ink** (`#667389`): Column headers, timestamps, counts, placeholders, and passive metadata.
+- **Ash Ink** (`#7e8ba1`): Column headers, timestamps, counts, placeholders, and passive metadata.
 
 ### Semantic Traffic States
 - **Emerald Pass** (`#34d399` over `rgba(52, 211, 153, 0.1)`): `PASSED` verdicts, `Normal` session badges, live SSE connection dot, benign anchors, and false-positive resolution actions.

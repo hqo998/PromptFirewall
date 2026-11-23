@@ -1,10 +1,12 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { SecurityEvent, RuleStat, ReviewStatus, Verdict } from '../types';
 import { api } from '../api/client';
 import {
   ALL_CATEGORIES,
   compareEvents,
   EventSortField,
+  exportEventsAsCsv,
+  exportEventsAsJson,
   formatCategory,
   formatTime,
   isEventFlagged,
@@ -13,12 +15,15 @@ import {
   SortDir,
   verdictTagClass,
 } from '../utils/format';
+import { ConfirmBar } from './ConfirmBar';
 import { SortableTh } from './EventLogTable';
 import {
   Search,
   SlidersHorizontal,
   ChevronLeft,
   ChevronRight,
+  Download,
+  X,
 } from 'lucide-react';
 
 const PAGE_SIZE = 10;
@@ -35,6 +40,7 @@ function getSeverityLevel(ev: SecurityEvent): Exclude<SeverityFilter, 'ALL'> {
 
 interface ReviewQueueViewProps {
   events: SecurityEvent[];
+  selectedEventId?: string;
   activeProfileId?: string;
   onSelectEvent: (event: SecurityEvent) => void;
   onEventUpdated: (event: SecurityEvent) => void;
@@ -42,6 +48,7 @@ interface ReviewQueueViewProps {
 
 export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
   events,
+  selectedEventId,
   activeProfileId,
   onSelectEvent,
   onEventUpdated,
@@ -64,6 +71,10 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
   const [ruleStats, setRuleStats] = useState<RuleStat[]>([]);
   const [isLoadingRules, setIsLoadingRules] = useState<boolean>(false);
   const [processingId, setProcessingId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [confirmBulkFp, setConfirmBulkFp] = useState<boolean>(false);
+  const [isBulkProcessing, setIsBulkProcessing] = useState<boolean>(false);
+  const [focusedRowIndex, setFocusedRowIndex] = useState<number>(-1);
   const [confirmAction, setConfirmAction] = useState<
     null | { type: 'fp'; event: SecurityEvent } | { type: 'mute'; ruleId: string }
   >(null);
@@ -184,7 +195,19 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
 
   useEffect(() => {
     setPage(1);
+    setFocusedRowIndex(-1);
   }, [statusFilter, verdictFilter, categoryFilter, severityFilter, ruleFilter, startDate, endDate, searchQuery]);
+
+  useEffect(() => {
+    setSelectedIds([]);
+    setConfirmBulkFp(false);
+  }, [statusFilter]);
+
+  useEffect(() => {
+    setFocusedRowIndex((prev) =>
+      queueEvents.length === 0 ? -1 : prev >= queueEvents.length ? queueEvents.length - 1 : prev
+    );
+  }, [queueEvents.length]);
 
   const toggleSort = (field: EventSortField) => {
     if (sortField === field) {
@@ -204,31 +227,154 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
     setEndDate('');
   };
 
-  const showToast = (type: 'info' | 'error', text: string) => {
+  const showToast = useCallback((type: 'info' | 'error', text: string) => {
     setFeedback({ type, text });
     window.setTimeout(() => setFeedback(null), 4000);
-  };
+  }, []);
 
-  const handleQuickTriage = async (event: SecurityEvent, status: 'false_positive' | 'confirmed_threat') => {
-    setConfirmAction(null);
-    setProcessingId(event.id);
-    try {
-      const res = await api.reviewEvent(event.id, {
-        review_status: status,
-        notes: `Quick triage via Review Queue: ${status}`,
-        add_vector_anchor: status === 'false_positive',
-      });
-      onEventUpdated(res.event);
-      setFetchedPendingEvents((prev) => prev.map((item) => (item.id === res.event.id ? res.event : item)));
-      setFetchedStatusEvents((prev) => prev.map((item) => (item.id === res.event.id ? res.event : item)));
-      showToast('info', `Event ${event.id.slice(0, 8)} marked as ${status.replace('_', ' ')}.`);
-      fetchRuleStats();
-    } catch (err) {
-      showToast('error', `Failed to update event: ${String(err)}`);
-    } finally {
-      setProcessingId(null);
+  const handleQuickTriage = useCallback(
+    async (event: SecurityEvent, status: 'false_positive' | 'confirmed_threat') => {
+      setConfirmAction(null);
+      setProcessingId(event.id);
+      try {
+        const res = await api.reviewEvent(event.id, {
+          review_status: status,
+          notes: `Quick triage via Review Queue: ${status}`,
+          add_vector_anchor: status === 'false_positive',
+        });
+        onEventUpdated(res.event);
+        setFetchedPendingEvents((prev) => prev.map((item) => (item.id === res.event.id ? res.event : item)));
+        setFetchedStatusEvents((prev) => prev.map((item) => (item.id === res.event.id ? res.event : item)));
+        setSelectedIds((prev) => prev.filter((id) => id !== event.id));
+        showToast('info', `Event ${event.id.slice(0, 8)} marked as ${status.replace('_', ' ')}.`);
+        fetchRuleStats();
+      } catch (err) {
+        showToast('error', `Failed to update event: ${String(err)}`);
+      } finally {
+        setProcessingId(null);
+      }
+    },
+    [onEventUpdated, showToast],
+  );
+
+  const visiblePendingIds = useMemo(
+    () => (statusFilter === 'pending' ? queueEvents.map((ev) => ev.id) : []),
+    [queueEvents, statusFilter],
+  );
+
+  const allVisibleSelected =
+    visiblePendingIds.length > 0 && visiblePendingIds.every((id) => selectedIds.includes(id));
+
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(visiblePendingIds);
+      setSelectedIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...visiblePendingIds])));
     }
   };
+
+  const toggleSelectId = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const handleBulkTriage = async (status: 'false_positive' | 'confirmed_threat') => {
+    if (selectedIds.length === 0) return;
+    setConfirmBulkFp(false);
+    setIsBulkProcessing(true);
+    const targetIds = [...selectedIds];
+    let succeeded = 0;
+    let failed = 0;
+
+    try {
+      const results = await Promise.allSettled(
+        targetIds.map((id) =>
+          api.reviewEvent(id, {
+            review_status: status,
+            notes: `Bulk triage via Review Queue: ${status}`,
+            add_vector_anchor: status === 'false_positive',
+          }),
+        ),
+      );
+      const updatedEvents: SecurityEvent[] = [];
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          succeeded += 1;
+          updatedEvents.push(r.value.event);
+          onEventUpdated(r.value.event);
+        } else {
+          failed += 1;
+        }
+      }
+      if (updatedEvents.length > 0) {
+        const byId = new Map(updatedEvents.map((ev) => [ev.id, ev]));
+        setFetchedPendingEvents((prev) => prev.map((item) => byId.get(item.id) ?? item));
+        setFetchedStatusEvents((prev) => prev.map((item) => byId.get(item.id) ?? item));
+      }
+      setSelectedIds([]);
+      fetchRuleStats();
+      if (failed > 0) {
+        showToast('error', `Updated ${succeeded} events; ${failed} failed.`);
+      } else {
+        showToast(
+          'info',
+          `Marked ${succeeded} ${succeeded === 1 ? 'event' : 'events'} as ${status.replace('_', ' ')}.`,
+        );
+      }
+    } finally {
+      setIsBulkProcessing(false);
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          target.closest('dialog[open]'))
+      ) {
+        return;
+      }
+      if (document.querySelector('dialog[open]')) return;
+      if (queueEvents.length === 0) return;
+
+      if (e.key === 'j') {
+        e.preventDefault();
+        setFocusedRowIndex((prev) => Math.min(queueEvents.length - 1, prev + 1));
+      } else if (e.key === 'k') {
+        e.preventDefault();
+        setFocusedRowIndex((prev) => (prev <= 0 ? 0 : prev - 1));
+      } else if (e.key === 'Enter' && focusedRowIndex >= 0 && target?.tagName !== 'BUTTON') {
+        const ev = queueEvents[focusedRowIndex];
+        if (ev) {
+          e.preventDefault();
+          onSelectEvent(ev);
+        }
+      } else if (e.key === 'f' && statusFilter === 'pending' && focusedRowIndex >= 0) {
+        const ev = queueEvents[focusedRowIndex];
+        if (ev && processingId !== ev.id) {
+          e.preventDefault();
+          setConfirmAction({ type: 'fp', event: ev });
+        }
+      } else if (e.key === 'c' && statusFilter === 'pending' && focusedRowIndex >= 0) {
+        const ev = queueEvents[focusedRowIndex];
+        if (ev && processingId !== ev.id) {
+          e.preventDefault();
+          handleQuickTriage(ev, 'confirmed_threat');
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [queueEvents, focusedRowIndex, statusFilter, processingId, onSelectEvent, handleQuickTriage]);
 
   const handleMuteRule = async (ruleId: string) => {
     setConfirmAction(null);
@@ -257,6 +403,14 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
       {feedback && (
         <div className={`alert-bar ${feedback.type}`} role="status">
           <span>{feedback.text}</span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setFeedback(null)}
+            aria-label="Dismiss notification"
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
         </div>
       )}
 
@@ -268,6 +422,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
               <button
                 type="button"
                 className={`seg-btn ${statusFilter === 'pending' ? 'active' : ''}`}
+                aria-pressed={statusFilter === 'pending'}
                 onClick={() => setStatusFilter('pending')}
               >
                 Pending ({pendingCount})
@@ -275,6 +430,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
               <button
                 type="button"
                 className={`seg-btn ${statusFilter === 'false_positive' ? 'active' : ''}`}
+                aria-pressed={statusFilter === 'false_positive'}
                 onClick={() => setStatusFilter('false_positive')}
               >
                 False Positives
@@ -282,6 +438,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
               <button
                 type="button"
                 className={`seg-btn ${statusFilter === 'confirmed_threat' ? 'active' : ''}`}
+                aria-pressed={statusFilter === 'confirmed_threat'}
                 onClick={() => setStatusFilter('confirmed_threat')}
               >
                 Confirmed
@@ -312,8 +469,73 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
               />
             </div>
             <span className="panel-meta tabular">{filteredQueueEvents.length} items</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={filteredQueueEvents.length === 0}
+              onClick={() => exportEventsAsCsv(filteredQueueEvents, 'review-queue')}
+              title="Export filtered queue as CSV"
+              aria-label="Export filtered queue as CSV"
+            >
+              <Download size={12} aria-hidden="true" /> CSV
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={filteredQueueEvents.length === 0}
+              onClick={() => exportEventsAsJson(filteredQueueEvents, 'review-queue')}
+              title="Export filtered queue as JSON"
+              aria-label="Export filtered queue as JSON"
+            >
+              JSON
+            </button>
           </div>
         </div>
+
+        {statusFilter === 'pending' && selectedIds.length > 0 && (
+          <div className="table-toolbar-sub" style={{ justifyContent: 'space-between' }}>
+            <span className="panel-meta tabular" style={{ color: 'var(--text-primary)', fontWeight: 500 }}>
+              {selectedIds.length} selected
+            </span>
+            {confirmBulkFp ? (
+              <ConfirmBar
+                prompt={`Mark ${selectedIds.length} selected ${selectedIds.length === 1 ? 'event' : 'events'} as false positive and add benign anchors?`}
+                confirmLabel="Confirm Bulk FP + Anchors"
+                confirmVariant="pass"
+                busy={isBulkProcessing}
+                onConfirm={() => handleBulkTriage('false_positive')}
+                onCancel={() => setConfirmBulkFp(false)}
+              />
+            ) : (
+              <div className="toolbar-group">
+                <button
+                  type="button"
+                  className="btn btn-pass btn-sm"
+                  onClick={() => setConfirmBulkFp(true)}
+                  disabled={isBulkProcessing}
+                >
+                  Bulk Mark FP
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={() => handleBulkTriage('confirmed_threat')}
+                  disabled={isBulkProcessing}
+                >
+                  {isBulkProcessing ? 'Applying...' : 'Bulk Confirm Threat'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setSelectedIds([])}
+                  disabled={isBulkProcessing}
+                >
+                  Clear Selection
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {showFilters && (
           <div className="table-toolbar-sub">
@@ -397,6 +619,17 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
           <table className="data-table">
             <thead>
               <tr>
+                {statusFilter === 'pending' && (
+                  <th scope="col" style={{ width: 38, textAlign: 'center' }}>
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleSelectAllVisible}
+                      aria-label="Select all visible pending items"
+                      style={{ cursor: 'pointer' }}
+                    />
+                  </th>
+                )}
                 <SortableTh field="created_at" label="Time" width={96} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
                 <SortableTh field="verdict" label="Verdict" width={92} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
                 <SortableTh field="risk_score" label="Risk" width={82} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
@@ -412,28 +645,45 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
             <tbody>
               {isLoadingQueue && queueEvents.length === 0 ? (
                 <tr>
-                  <td colSpan={statusFilter === 'pending' ? 8 : 7} className="empty-cell">
+                  <td colSpan={statusFilter === 'pending' ? 9 : 7} className="empty-cell">
                     Loading {statusFilter.replace('_', ' ')} items...
                   </td>
                 </tr>
               ) : queueEvents.length === 0 ? (
                 <tr>
-                  <td colSpan={statusFilter === 'pending' ? 8 : 7} className="empty-cell">
+                  <td colSpan={statusFilter === 'pending' ? 9 : 7} className="empty-cell">
                     No items in {statusFilter.replace('_', ' ')} queue.
                   </td>
                 </tr>
               ) : (
-                queueEvents.map((ev) => {
+                queueEvents.map((ev, rowIdx) => {
                   const isProcessing = processingId === ev.id;
                   const len = ev.raw_prompt?.length ?? 0;
                   const overSoft = isEventFlagged(ev) && len > 500;
+                  const isSelected = selectedEventId === ev.id;
+                  const isChecked = selectedIds.includes(ev.id);
+                  const isKbFocused = focusedRowIndex === rowIdx;
 
                   return (
                     <tr
                       key={ev.id}
-                      className="clickable-row"
-                      onClick={() => onSelectEvent(ev)}
+                      className={`clickable-row ${isSelected ? 'selected' : ''} ${isKbFocused ? 'kb-focused' : ''}`}
+                      onClick={() => {
+                        setFocusedRowIndex(rowIdx);
+                        onSelectEvent(ev);
+                      }}
                     >
+                      {statusFilter === 'pending' && (
+                        <td onClick={(e) => e.stopPropagation()} style={{ textAlign: 'center' }}>
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleSelectId(ev.id)}
+                            aria-label={`Select event ${ev.id.slice(0, 8)}`}
+                            style={{ cursor: 'pointer' }}
+                          />
+                        </td>
+                      )}
                       <td className="mono tabular" style={{ fontSize: '0.76rem', whiteSpace: 'nowrap' }} title={ev.created_at}>
                         {formatTime(ev.created_at)}
                       </td>
@@ -530,9 +780,14 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
         </div>
 
         <div className="table-footer">
-          <span className="tabular">
-            Page {currentPage} of {totalPages}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+            <span className="tabular">
+              Page {currentPage} of {totalPages}
+            </span>
+            <span className="mono" style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+              j/k move · Enter inspect{statusFilter === 'pending' ? ' · f mark FP · c confirm' : ''}
+            </span>
+          </div>
           <div style={{ display: 'flex', gap: '0.35rem' }}>
             <button
               type="button"
@@ -571,7 +826,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
           </button>
         </div>
 
-        <div className="table-scroll">
+        <div className="table-scroll" role="region" aria-label="Noisy rules table" tabIndex={0}>
           <table className="data-table">
             <thead>
               <tr>

@@ -391,6 +391,7 @@ export const SettingsPanel: React.FC = () => {
                 <button
                   type="button"
                   className={`seg-btn ${form.enable_classifier ? 'active' : ''}`}
+                  aria-pressed={form.enable_classifier}
                   onClick={() => setForm({ ...form, enable_classifier: true })}
                 >
                   Enabled
@@ -398,6 +399,7 @@ export const SettingsPanel: React.FC = () => {
                 <button
                   type="button"
                   className={`seg-btn ${!form.enable_classifier ? 'active' : ''}`}
+                  aria-pressed={!form.enable_classifier}
                   onClick={() => setForm({ ...form, enable_classifier: false })}
                 >
                   Disabled
@@ -480,6 +482,7 @@ export const SettingsPanel: React.FC = () => {
                   <button
                     type="button"
                     className={`seg-btn ${form.enable_session_tracking ? 'active' : ''}`}
+                    aria-pressed={form.enable_session_tracking}
                     onClick={() => setForm({ ...form, enable_session_tracking: true })}
                   >
                     Enabled
@@ -487,6 +490,7 @@ export const SettingsPanel: React.FC = () => {
                   <button
                     type="button"
                     className={`seg-btn ${!form.enable_session_tracking ? 'active' : ''}`}
+                    aria-pressed={!form.enable_session_tracking}
                     onClick={() => setForm({ ...form, enable_session_tracking: false })}
                   >
                     Disabled

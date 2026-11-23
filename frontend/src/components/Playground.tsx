@@ -200,6 +200,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
               <button
                 type="button"
                 className={`seg-btn ${guardMode === 'input' ? 'active' : ''}`}
+                aria-pressed={guardMode === 'input'}
                 onClick={() => {
                   setGuardMode('input');
                   setOutputResult(null);
@@ -210,6 +211,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
               <button
                 type="button"
                 className={`seg-btn ${guardMode === 'output' ? 'active' : ''}`}
+                aria-pressed={guardMode === 'output'}
                 onClick={() => {
                   setGuardMode('output');
                   setResult(null);
@@ -394,9 +396,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
             {result.redacted_prompt && (
               <div className="form-group" style={{ paddingTop: '0.5rem', borderTop: '1px solid var(--border)' }}>
                 <span className="form-label">Redacted Output</span>
-                <pre className="mono" style={{ margin: 0, padding: '0.65rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-sm)', whiteSpace: 'pre-wrap', fontSize: '0.78rem' }}>
-                  {result.redacted_prompt}
-                </pre>
+                <div className="code-block">{result.redacted_prompt}</div>
               </div>
             )}
 
@@ -604,9 +604,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
           {outputResult.redacted_text && (
             <div className="form-group">
               <span className="form-label">Scrubbed Assistant Text</span>
-              <pre className="mono" style={{ margin: 0, padding: '0.65rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-sm)', whiteSpace: 'pre-wrap', fontSize: '0.78rem' }}>
-                {outputResult.redacted_text}
-              </pre>
+              <div className="code-block">{outputResult.redacted_text}</div>
             </div>
           )}
 
@@ -615,11 +613,28 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
             {outputResult.matched_signals.length === 0 ? (
               <span className="panel-meta">No leaks, unsafe scripts, or secrets detected.</span>
             ) : (
-              <div className="stack-md" style={{ gap: '0.4rem' }}>
+              <div className="stack-sm">
                 {outputResult.matched_signals.map((sig, i) => (
-                  <div key={`${sig.rule_id}-${i}`} style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                    <span className="mono" style={{ color: 'var(--warn)' }}>{sig.rule_id}</span> · {sig.description}{' '}
-                    <span className="mono panel-meta">({sig.matched_excerpt})</span>
+                  <div key={`${sig.rule_id}-${i}`} className="signal-row">
+                    <div className="signal-row-head">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        <strong className="mono" style={{ color: 'var(--warn)', fontSize: '0.82rem' }}>
+                          {sig.rule_id}
+                        </strong>
+                        <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                          {formatCategory(sig.category)}
+                        </span>
+                      </div>
+                      <span className="mono tabular" style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                        sev {sig.severity.toFixed(2)} · wt {sig.weighted_score.toFixed(2)}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+                      {sig.description}
+                    </div>
+                    {sig.matched_excerpt && (
+                      <div className="matched-excerpt">{sig.matched_excerpt}</div>
+                    )}
                   </div>
                 ))}
               </div>
