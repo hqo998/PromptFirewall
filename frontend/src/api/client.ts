@@ -13,6 +13,12 @@ import {
   RuntimeSettingsView,
   SecurityEvent,
   SessionsResponse,
+  Topic,
+  TopicImportResponse,
+  TopicKind,
+  TopicPayload,
+  TopicTestRequest,
+  TopicTestResponse,
   UpstreamProbeResult,
 } from '../types';
 
@@ -148,8 +154,21 @@ export const api = {
       ...(req.notes !== undefined && { notes: req.notes }),
       ...(req.mute_rule_id !== undefined && { mute_rule_id: req.mute_rule_id }),
       ...(req.add_vector_anchor !== undefined && { add_vector_anchor: req.add_vector_anchor }),
+      ...(req.adjust_category_weight !== undefined && {
+        adjust_category_weight: req.adjust_category_weight,
+      }),
+      ...(req.add_topic_counter_example !== undefined && {
+        add_topic_counter_example: req.add_topic_counter_example,
+      }),
+      ...(req.add_topic_example !== undefined && {
+        add_topic_example: req.add_topic_example,
+      }),
     };
-    return fetchJson<{ success: boolean; event: SecurityEvent }>(`/api/events/${id}/review`, {
+    return fetchJson<{
+      success: boolean;
+      topic_updated?: string | null;
+      event: SecurityEvent;
+    }>(`/api/events/${id}/review`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -208,6 +227,10 @@ export const api = {
     fetchJson<UpstreamProbeResult>('/api/settings/test-upstream', {
       method: 'POST',
     }),
+  testJudge: () =>
+    fetchJson<UpstreamProbeResult>('/api/settings/test-judge', {
+      method: 'POST',
+    }),
 
   // Multi-turn Sessions
   getSessions: () => fetchJson<SessionsResponse>('/api/sessions'),
@@ -220,4 +243,50 @@ export const api = {
     fetchJson<{ success: boolean; cleared: number }>('/api/sessions', {
       method: 'DELETE',
     }),
+
+  // Topic Policies (Allowlists & Blocklists)
+  getTopics: (params?: { kind?: TopicKind; search?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.kind) qs.set('kind', params.kind);
+    if (params?.search) qs.set('search', params.search);
+    const query = qs.toString();
+    return fetchJson<Topic[]>(query ? `/api/topics?${query}` : '/api/topics');
+  },
+  getTopic: (id: string) => fetchJson<Topic>(`/api/topics/${encodeURIComponent(id)}`),
+  createTopic: (payload: TopicPayload) =>
+    fetchJson<Topic>('/api/topics', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateTopic: (id: string, payload: TopicPayload) =>
+    fetchJson<Topic>(`/api/topics/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteTopic: (id: string) =>
+    fetchJson<{ success: boolean; id: string }>(`/api/topics/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  cloneTopic: (id: string, opts?: { name?: string; slug?: string }) =>
+    fetchJson<Topic>(`/api/topics/${encodeURIComponent(id)}/clone`, {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {}),
+    }),
+  testTopics: (payload: TopicTestRequest) =>
+    fetchJson<TopicTestResponse>('/api/topics/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  importTopics: (payload: { jsonl?: string; topics?: TopicPayload[]; overwrite?: boolean }) =>
+    fetchJson<TopicImportResponse>('/api/topics/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  exportTopics: async () => {
+    const res = await fetch('/api/topics/export', { credentials: 'same-origin' });
+    if (!res.ok) {
+      throw new Error(`Export failed (${res.status})`);
+    }
+    return res.text();
+  },
 };

@@ -34,9 +34,9 @@ Local-first, deterministic + semantic prompt inspection and bidirectional OpenAI
 
 ## Capabilities and Constraints
 
-- **Pipeline & Backend:** Rust/Axum API (`POST /v1/inspect`, `POST /v1/inspect/output`, `POST /v1/chat/completions`, `GET /v1/models`, `GET /models`, `/api/*`, `GET /api/events/stream`) with configurable 500ms fail-closed timeout, 5-pass 10-stage normalizer, 124-rule `RegexSet` across 11 attack families (+ `TYPO-OVERRIDE` + 5 resilient fallbacks), pooled FastEmbed `AllMiniLML6V2` ONNX embeddings (2,048-entry cache, per-chunk benign suppression), Probabilistic Noisy-OR fusion, optional uncertainty-gated Stage 3 DeBERTa ONNX classifier, sliding-window `SessionTracker`, 12-detector DLP + 4 output guards, and 5-table SQLite WAL storage (`profiles`, `security_events`, `vector_entries`, `rule_stats`, `settings`).
-- **Frontend Contract:** Vite + React 19 + TypeScript SPA served via Axum static fallback (`App.tsx`, `MetricsCards.tsx`, `CategoryStatsPanel.tsx`, `EventLogTable.tsx`, `EventInspectorDrawer.tsx`, `ReviewQueueView.tsx`, `SessionsPanel.tsx`, `Playground.tsx`, `ProfileManager.tsx`, `CorpusManager.tsx`, `SettingsPanel.tsx`) matched against `/v1/*` and `/api/*` endpoints verified by the E2E suite.
-- **Zero External LLM Dependency in Inspection:** All prompt classification runs locally; no external LLM-as-judge calls execute in the inspection path (the proxy forwards approved traffic only to the operator-configured `UPSTREAM_LLM_URL`).
+- **Pipeline & Backend:** Rust/Axum API (`POST /v1/inspect`, `POST /v1/inspect/output`, `POST /v1/chat/completions`, `GET /v1/models`, `GET /models`, `/api/*`, `GET /api/events/stream`) with configurable 500ms fail-closed timeout, 5-pass 10-stage normalizer, 124-rule `RegexSet` across 11 attack families (+ `TYPO-OVERRIDE` + 5 resilient fallbacks), pooled FastEmbed `AllMiniLML6V2` ONNX embeddings (2,048-entry cache, per-chunk benign suppression), configurable Topic Policies (allowlists, blocklists, counter-examples, optional SSRF/DLP-hardened borderline LLM Judge), Probabilistic Noisy-OR fusion, optional uncertainty-gated Stage 3 DeBERTa ONNX classifier, sliding-window `SessionTracker`, 12-detector DLP + 4 output guards, and 10-table SQLite WAL storage (`profiles`, `security_events`, `vector_entries`, `topics`, `rule_stats`, `settings`, `seed_embedding_cache`, `metrics_totals`, `metrics_category_totals`, `metrics_minute_buckets`).
+- **Frontend Contract:** Vite + React 19 + TypeScript SPA served via Axum static fallback (`App.tsx`, `BrandMark.tsx`, `LoginGate.tsx`, `ConfirmBar.tsx`, `MetricsCards.tsx`, `CategoryStatsPanel.tsx`, `EventLogTable.tsx`, `EventInspectorDrawer.tsx`, `ReviewQueueView.tsx`, `SessionsPanel.tsx`, `Playground.tsx`, `ProfileManager.tsx`, `TopicManager.tsx`, `CorpusManager.tsx`, `SettingsPanel.tsx`) matched against `/v1/*` and `/api/*` endpoints verified by the Rust & E2E suites.
+- **Local Core Inspection:** All core attack inspection executes locally within the 500ms SLA; when borderline Topic Judge tie-breaking is enabled by an operator profile, requests run strictly outside the 500ms core SLA against the SSRF-validated judge endpoint with `strict_enterprise` DLP scrubbing and fail-open flagging on error/timeout.
 
 ## Brand Commitments
 
@@ -45,7 +45,7 @@ Local-first, deterministic + semantic prompt inspection and bidirectional OpenAI
 ## Evidence on Hand
 
 - Architecture, 36-feature inventory (`F01`–`F36`), and API/model contracts documented in `docs/PROJECT.md`.
-- Rust unit and integration test suites (`111` fast tests across `src/lib.rs` and `tests/*.rs`, plus `1` heavyweight classifier test in `tests/classifier_heavy_test.rs`) and `341`-test opaque-box E2E suite in `tests/e2e/`.
+- Rust unit and integration test suites (`137` fast tests across `src/` and `tests/*.rs`, plus `1` heavyweight classifier test in `tests/classifier_heavy_test.rs`) and `341`-test opaque-box E2E suite in `tests/e2e/`.
 - Evaluated 7-dataset public prompt-injection benchmark (`91.4%` blocked, `92.7%` caught, `99.4%` benign passed, `0.6%` FP blocks across 8,354 prompts in 159.55s) documented in `README.md`.
 - No customer testimonials or commercial licensing claims exist in the repository; future surfaces must not fabricate them.
 

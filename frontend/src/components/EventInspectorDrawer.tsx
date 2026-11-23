@@ -29,11 +29,15 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
   const [selectedRulesToMute, setSelectedRulesToMute] = useState<string[]>([]);
   const [attenuateCategory, setAttenuateCategory] = useState<boolean>(false);
   const [attenuatedWeight, setAttenuatedWeight] = useState<number>(0.5);
+  const [refineTopicSample, setRefineTopicSample] = useState<boolean>(false);
+  const [topicRefineTarget, setTopicRefineTarget] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
   const [confirmingSubmit, setConfirmingSubmit] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  const rawPrompt = event?.raw_prompt ?? '';
+  const isHashOnlyPrompt = rawPrompt.startsWith('sha256:');
   const targetProfile = event
     ? profiles.find((p) => p.name === event.profile_name) || profiles.find((p) => p.is_active)
     : undefined;
@@ -99,6 +103,11 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
       setSelectedRulesToMute([]);
     }
     setAttenuateCategory(false);
+    const hashOnly = Boolean(event?.raw_prompt?.startsWith('sha256:'));
+    setAddAsBenignAnchor(!hashOnly);
+    setAddToAttackCorpus(!hashOnly);
+    setRefineTopicSample(false);
+    setTopicRefineTarget(event?.topic_matches?.[0]?.topic_id ?? '');
     const currentWeight = event ? targetProfile?.category_weights?.[event.primary_category] : undefined;
     setAttenuatedWeight(currentWeight !== undefined ? Math.max(0, Number((currentWeight * 0.5).toFixed(2))) : 0.5);
     setActionMessage(null);
@@ -121,7 +130,7 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
   const pendingDbChanges: string[] = [];
   if (event) {
     if (activeActionTab === 'fp') {
-      if (addAsBenignAnchor) pendingDbChanges.push('add benign anchor to corpus');
+      if (addAsBenignAnchor && !isHashOnlyPrompt) pendingDbChanges.push('add benign anchor to corpus');
       if (selectedRulesToMute.length > 0) {
         pendingDbChanges.push(
           `mute ${selectedRulesToMute.join(', ')} in ${targetProfile?.name ?? event.profile_name}`
@@ -132,8 +141,22 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
           `set ${formatCategory(event.primary_category)} weight to ${attenuatedWeight.toFixed(2)}× in ${targetProfile.name}`
         );
       }
-    } else if (addToAttackCorpus) {
-      pendingDbChanges.push('add prompt to attack corpus');
+      if (refineTopicSample && topicRefineTarget && !isHashOnlyPrompt) {
+        const topicName =
+          event.topic_matches?.find((t) => t.topic_id === topicRefineTarget)?.name ??
+          topicRefineTarget;
+        pendingDbChanges.push(`add prompt as counter-example to "${topicName}"`);
+      }
+    } else {
+      if (addToAttackCorpus && !isHashOnlyPrompt) {
+        pendingDbChanges.push('add prompt to attack corpus');
+      }
+      if (refineTopicSample && topicRefineTarget && !isHashOnlyPrompt) {
+        const topicName =
+          event.topic_matches?.find((t) => t.topic_id === topicRefineTarget)?.name ??
+          topicRefineTarget;
+        pendingDbChanges.push(`add prompt as positive example to "${topicName}"`);
+      }
     }
   }
 
@@ -154,6 +177,8 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
     try {
       const statusValue = activeActionTab === 'fp' ? 'false_positive' : 'confirmed_threat';
       const notesValue = notes.trim() || undefined;
+      const needsWeightUpdate =
+        activeActionTab === 'fp' && attenuateCategory && Boolean(targetProfile) && event.primary_category !== 'benign';
 
       const payload: ReviewEventRequest = {
         review_status: statusValue,
@@ -161,36 +186,39 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
       };
 
       if (activeActionTab === 'fp') {
-        payload.add_vector_anchor = addAsBenignAnchor;
+        payload.add_vector_anchor = !isHashOnlyPrompt && addAsBenignAnchor;
         if (selectedRulesToMute.length > 0) {
           payload.mute_rule_id = selectedRulesToMute[0];
         }
+        if (needsWeightUpdate) {
+          payload.adjust_category_weight = {
+            category: event.primary_category,
+            new_weight: attenuatedWeight,
+          };
+        }
+        if (refineTopicSample && topicRefineTarget && !isHashOnlyPrompt) {
+          payload.add_topic_counter_example = topicRefineTarget;
+        }
       } else {
-        payload.add_vector_anchor = addToAttackCorpus;
+        payload.add_vector_anchor = !isHashOnlyPrompt && addToAttackCorpus;
+        if (refineTopicSample && topicRefineTarget && !isHashOnlyPrompt) {
+          payload.add_topic_example = topicRefineTarget;
+        }
       }
 
       const res = await api.reviewEvent(event.id, payload);
 
-      // Apply remaining rule mutes and/or category weight attenuation to the profile
+      // Apply remaining rule mutes beyond the single mute_rule_id handled by /review
       if (activeActionTab === 'fp' && targetProfile) {
         const extraRules = selectedRulesToMute.slice(1);
-        const needsRuleUpdate = extraRules.length > 0;
-        const needsWeightUpdate = attenuateCategory && event.primary_category !== 'benign';
-
-        if (needsRuleUpdate || needsWeightUpdate) {
-          const profilePatch: Partial<RiskProfile> = {};
-          if (needsRuleUpdate) {
-            profilePatch.muted_rule_ids = Array.from(
+        if (extraRules.length > 0) {
+          await api.updateProfile(targetProfile.id, {
+            muted_rule_ids: Array.from(
               new Set([...(targetProfile.muted_rule_ids || []), ...selectedRulesToMute])
-            );
-          }
-          if (needsWeightUpdate) {
-            profilePatch.category_weights = {
-              ...targetProfile.category_weights,
-              [event.primary_category]: attenuatedWeight,
-            };
-          }
-          await api.updateProfile(targetProfile.id, profilePatch);
+            ),
+          });
+        }
+        if (selectedRulesToMute.length > 0 || needsWeightUpdate) {
           onProfileUpdated?.();
         }
       }
@@ -217,7 +245,6 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
     }
   };
 
-  const rawPrompt = event?.raw_prompt ?? '';
   const normalizedPrompt = event?.normalized_prompt ?? '';
   const promptChanged = rawPrompt !== normalizedPrompt;
   const rawLen = event?.normalization?.raw_chars ?? rawPrompt.length;
@@ -415,6 +442,47 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
               )}
             </section>
 
+            {event.topic_matches && event.topic_matches.length > 0 && (
+              <section className="drawer-section">
+                <div className="drawer-section-heading">
+                  <span>Topic Policy Matches</span>
+                  <span className="panel-meta tabular">{event.topic_matches.length} topic(s)</span>
+                </div>
+                <div className="stack-sm">
+                  {event.topic_matches.map((tm) => (
+                    <div key={`${tm.topic_id}-${tm.slug}`} className="signal-row">
+                      <div className="signal-row-head">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                          <strong style={{ fontSize: '0.82rem' }}>{tm.name}</strong>
+                          <span className={`tag ${tm.kind === 'restricted' ? 'tag-block' : 'tag-pass'}`}>
+                            {tm.kind}
+                          </span>
+                          <span className={`tag ${tm.suppressed ? 'tag-neutral' : tm.band === 'clear' ? 'tag-block' : 'tag-warn'}`}>
+                            {tm.suppressed ? 'suppressed' : tm.band}
+                          </span>
+                          <span className="tag tag-neutral">{tm.matched_by}</span>
+                        </div>
+                        <span className="mono tabular" style={{ fontSize: '0.76rem' }}>
+                          sim {(tm.similarity ?? 0).toFixed(2)} · neg {(tm.counter_similarity ?? 0).toFixed(2)} · thr {(tm.threshold ?? 0).toFixed(2)}
+                        </span>
+                      </div>
+                      {tm.judge_verdict && (
+                        <div className="panel-meta" style={{ marginTop: '0.25rem' }}>
+                          Judge: {tm.judge_verdict}
+                          {tm.judge_reason ? ` — ${tm.judge_reason}` : ''}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                {event.refusal_message && (
+                  <div className="panel-meta" style={{ marginTop: '0.35rem', color: 'var(--text-primary)' }}>
+                    Refusal served: “{event.refusal_message}”
+                  </div>
+                )}
+              </section>
+            )}
+
             <section className="drawer-section" style={{ borderTop: '1px solid var(--border)', paddingTop: '1.1rem' }}>
               <div className="drawer-section-heading">
                 <span>Analyst Review</span>
@@ -452,11 +520,17 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
                   <label className="checkbox-row">
                     <input
                       type="checkbox"
-                      checked={addAsBenignAnchor}
+                      checked={!isHashOnlyPrompt && addAsBenignAnchor}
+                      disabled={isHashOnlyPrompt}
                       onChange={(e) => setAddAsBenignAnchor(e.target.checked)}
                     />
                     <span>Add normalized prompt as a benign vector anchor</span>
                   </label>
+                  {isHashOnlyPrompt && (
+                    <span className="panel-meta">
+                      Vector anchoring is unavailable because this event was stored in hash-only mode without raw text.
+                    </span>
+                  )}
 
                   {event.matched_signals?.length > 0 && (
                     <div className="form-group">
@@ -512,6 +586,35 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
                     </div>
                   )}
 
+                  {event.topic_matches && event.topic_matches.length > 0 && (
+                    <div className="form-group">
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={!isHashOnlyPrompt && refineTopicSample}
+                          disabled={isHashOnlyPrompt}
+                          onChange={(e) => setRefineTopicSample(e.target.checked)}
+                        />
+                        <span>Add prompt as counter-example to suppress false topic match</span>
+                      </label>
+                      {!isHashOnlyPrompt && refineTopicSample && (
+                        <select
+                          className="select-control"
+                          aria-label="Target topic for counter-example"
+                          value={topicRefineTarget}
+                          onChange={(e) => setTopicRefineTarget(e.target.value)}
+                          style={{ marginTop: '0.35rem' }}
+                        >
+                          {event.topic_matches.map((tm) => (
+                            <option key={tm.topic_id} value={tm.topic_id}>
+                              {tm.name} ({tm.slug})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  )}
+
                   <input
                     type="text"
                     placeholder="Optional review notes..."
@@ -548,11 +651,46 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
                   <label className="checkbox-row">
                     <input
                       type="checkbox"
-                      checked={addToAttackCorpus}
+                      checked={!isHashOnlyPrompt && addToAttackCorpus}
+                      disabled={isHashOnlyPrompt}
                       onChange={(e) => setAddToAttackCorpus(e.target.checked)}
                     />
                     <span>Add prompt to attack prototype corpus</span>
                   </label>
+                  {isHashOnlyPrompt && (
+                    <span className="panel-meta">
+                      Corpus anchoring is unavailable because this event was stored in hash-only mode without raw text.
+                    </span>
+                  )}
+
+                  {event.topic_matches && event.topic_matches.length > 0 && (
+                    <div className="form-group">
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={!isHashOnlyPrompt && refineTopicSample}
+                          disabled={isHashOnlyPrompt}
+                          onChange={(e) => setRefineTopicSample(e.target.checked)}
+                        />
+                        <span>Add prompt as positive example to strengthen topic matching</span>
+                      </label>
+                      {!isHashOnlyPrompt && refineTopicSample && (
+                        <select
+                          className="select-control"
+                          aria-label="Target topic for positive example"
+                          value={topicRefineTarget}
+                          onChange={(e) => setTopicRefineTarget(e.target.value)}
+                          style={{ marginTop: '0.35rem' }}
+                        >
+                          {event.topic_matches.map((tm) => (
+                            <option key={tm.topic_id} value={tm.topic_id}>
+                              {tm.name} ({tm.slug})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  )}
 
                   <input
                     type="text"

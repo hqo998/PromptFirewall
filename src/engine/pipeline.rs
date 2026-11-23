@@ -5,12 +5,14 @@ use crate::engine::classifier::PromptClassifier;
 use crate::engine::dlp;
 use crate::engine::normalizer;
 use crate::engine::session::SessionTracker;
+use crate::engine::topic_judge::{JudgeOutcome, TopicJudge};
+use crate::engine::topics::{TopicEvalResult, TopicIndex, restricted_rule_id};
 use crate::engine::vector_store::{chunk_text, sha256_hex, VectorStore};
 use crate::models::{
     derive_prompt_category, extract_payloads_with_roles, ChatMessage, DlpMode, ExtractedPayload,
     InspectRequest, InspectResponse, MatchedSignal, NormalizationDetails, OutputInspectRequest,
-    OutputInspectResponse, RiskProfile, SecurityEvent, ThreatCategory, VectorMatch,
-    VectorMatchResult, Verdict,
+    OutputInspectResponse, RiskProfile, SecurityEvent, ThreatCategory, TopicAction, TopicBand,
+    TopicKind, TopicMatchDetail, TopicScope, VectorMatch, VectorMatchResult, Verdict,
 };
 use chrono::Utc;
 use regex::Regex;
@@ -80,18 +82,78 @@ struct PipelineRuntimeConfig {
     prompt_storage_mode: PromptStorageMode,
 }
 
+struct PhaseAOutcome {
+    req: InspectRequest,
+    profile: RiskProfile,
+    norm_result: normalizer::NormalizationResult,
+    normalization_details: NormalizationDetails,
+    matched_signals: Vec<MatchedSignal>,
+    vector_result: VectorMatchResult,
+    verdict: Verdict,
+    risk_score: f32,
+    confidence: f32,
+    primary_category: ThreatCategory,
+    prompt_category: String,
+    flagged_for_review: bool,
+    redacted_prompt: Option<String>,
+    redacted_messages: Option<Vec<ChatMessage>>,
+    event_raw_prompt: String,
+    event_normalized_prompt: String,
+    unseen_prior_turns: Vec<(u64, f32, bool, String)>,
+    role_payloads: Vec<ExtractedPayload>,
+    tracker_opt: Option<Arc<SessionTracker>>,
+    actor_key_opt: Option<String>,
+    guards_off: bool,
+    topic_eval: TopicEvalResult,
+    has_attack_signals: bool,
+    runtime_cfg: PipelineRuntimeConfig,
+}
+
+enum PhaseAResult {
+    Outcome(Box<PhaseAOutcome>),
+    EarlyResponse(Box<InspectResponse>),
+}
+
+struct TopicResolution {
+    signals: Vec<MatchedSignal>,
+    topic_matches: Vec<TopicMatchDetail>,
+    blocked_category: Option<ThreatCategory>,
+    blocked_score: f32,
+    refusal_message: Option<String>,
+    flag_for_review: bool,
+}
+
 pub struct InspectionPipeline {
     db: Database,
     blacklist: Arc<BlacklistEngine>,
     vector_store: Arc<VectorStore>,
+    topic_index: Arc<TopicIndex>,
+    topic_judge: Arc<TopicJudge>,
     classifier: std::sync::RwLock<Option<Arc<dyn PromptClassifier>>>,
     classifier_loading: std::sync::atomic::AtomicBool,
     embedding_semaphore: Arc<Semaphore>,
     classifier_semaphore: Arc<Semaphore>,
     runtime_cfg: std::sync::RwLock<PipelineRuntimeConfig>,
+    full_config: std::sync::RwLock<crate::config::Config>,
     session_tracker: std::sync::RwLock<Option<Arc<SessionTracker>>>,
     sse_tx: Sender<SecurityEvent>,
     telemetry: std::sync::OnceLock<Arc<crate::telemetry::Telemetry>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TopicTestResult {
+    pub text: String,
+    pub normalized_text: String,
+    pub obfuscation_flags: Vec<String>,
+    pub profile_used: String,
+    pub policy_enabled: bool,
+    pub direction: TopicScope,
+    pub effective_verdict: Verdict,
+    pub flagged_for_review: bool,
+    pub primary_category: ThreatCategory,
+    pub refusal_message: Option<String>,
+    pub matched_topics: Vec<TopicMatchDetail>,
+    pub topic_scores: Vec<TopicMatchDetail>,
 }
 
 impl InspectionPipeline {
@@ -103,10 +165,16 @@ impl InspectionPipeline {
         timeout_ms: u64,
     ) -> Self {
         let embed_permits = vector_store.pool_size().max(1);
+        let init_cfg = crate::config::Config {
+            inspect_timeout_ms: timeout_ms,
+            ..Default::default()
+        };
         Self {
             db,
             blacklist,
             vector_store,
+            topic_index: Arc::new(TopicIndex::new()),
+            topic_judge: Arc::new(TopicJudge::new()),
             classifier: std::sync::RwLock::new(None),
             classifier_loading: std::sync::atomic::AtomicBool::new(false),
             embedding_semaphore: Arc::new(Semaphore::new(embed_permits)),
@@ -119,10 +187,30 @@ impl InspectionPipeline {
                 session_window_secs: 300,
                 prompt_storage_mode: PromptStorageMode::default(),
             }),
+            full_config: std::sync::RwLock::new(init_cfg),
             session_tracker: std::sync::RwLock::new(Some(Arc::new(SessionTracker::default()))),
             sse_tx,
             telemetry: std::sync::OnceLock::new(),
         }
+    }
+
+    pub fn topic_index(&self) -> &Arc<TopicIndex> {
+        &self.topic_index
+    }
+
+    pub fn topic_judge(&self) -> &Arc<TopicJudge> {
+        &self.topic_judge
+    }
+
+    pub fn vector_store(&self) -> &Arc<VectorStore> {
+        &self.vector_store
+    }
+
+    pub fn current_full_config(&self) -> crate::config::Config {
+        self.full_config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Attach a shared lock-free Prometheus telemetry recorder (set by `AppState::new`).
@@ -213,6 +301,9 @@ impl InspectionPipeline {
             guard.session_window_secs = config.session_window_secs;
             guard.prompt_storage_mode = config.prompt_storage_mode;
         }
+        if let Ok(mut guard) = self.full_config.write() {
+            *guard = config.clone();
+        }
 
         if let Ok(mut tracker_guard) = self.session_tracker.write() {
             if !config.enable_session_tracking {
@@ -287,6 +378,8 @@ impl InspectionPipeline {
             profile_name,
             latency_ms,
             created_at: Utc::now().to_rfc3339(),
+            topic_matches: Vec::new(),
+            refusal_message: None,
         }
     }
 
@@ -310,6 +403,8 @@ impl InspectionPipeline {
             vector_matches: event.vector_matches,
             redacted_prompt,
             redacted_messages,
+            topic_matches: event.topic_matches,
+            refusal_message: event.refusal_message,
         }
     }
 
@@ -419,13 +514,14 @@ impl InspectionPipeline {
 
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_inner = cancelled.clone();
-        match tokio::time::timeout(
+        let phase_a = match tokio::time::timeout(
             timeout_duration,
-            self.inspect_inner(req.clone(), start, cancel_inner),
+            self.inspect_phase_a(req.clone(), start, cancel_inner),
         )
         .await
         {
-            Ok(resp) => resp,
+            Ok(PhaseAResult::EarlyResponse(resp)) => return *resp,
+            Ok(PhaseAResult::Outcome(out)) => *out,
             Err(_) => {
                 cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
                 if let Some(t) = self.telemetry.get() {
@@ -437,22 +533,428 @@ impl InspectionPipeline {
                     elapsed_ms,
                     timeout_ms
                 );
-                self.fail_closed_response(
-                    &req,
-                    elapsed_ms,
-                    &format!("Inspection SLA timeout exceeded ({}ms limit)", timeout_ms),
-                )
-                .await
+                return self
+                    .fail_closed_response(
+                        &req,
+                        elapsed_ms,
+                        &format!("Inspection SLA timeout exceeded ({}ms limit)", timeout_ms),
+                    )
+                    .await;
             }
+        };
+
+        // Phase B: Optional LLM Judge outside the 500ms core SLA (false-flag prevention)
+        let topic_res = self
+            .resolve_topics_phase_b(
+                phase_a.topic_eval,
+                &phase_a.profile,
+                phase_a.req.skip_judge,
+                phase_a.has_attack_signals,
+            )
+            .await;
+
+        // Phase C: Finalize verdict, format stored prompt per PromptStorageMode, track session, persist & broadcast once
+        let mut matched_signals = phase_a.matched_signals;
+        matched_signals.extend(topic_res.signals);
+
+        let mut verdict = phase_a.verdict;
+        let mut risk_score = phase_a.risk_score;
+        let mut confidence = phase_a.confidence;
+        let mut primary_category = phase_a.primary_category;
+        let mut flagged_for_review = phase_a.flagged_for_review || topic_res.flag_for_review;
+        let mut refusal_message: Option<String> = None;
+
+        if phase_a.guards_off {
+            verdict = Verdict::Passed;
+            if !matched_signals.is_empty() {
+                flagged_for_review = true;
+            }
+        } else if verdict != Verdict::Blocked
+            && let Some(block_cat) = topic_res.blocked_category
+        {
+            verdict = Verdict::Blocked;
+            primary_category = block_cat;
+            risk_score = risk_score.max(topic_res.blocked_score);
+            confidence = (0.85 + 0.15 * risk_score).clamp(0.85, 1.0);
+            flagged_for_review = true;
+            refusal_message = topic_res.refusal_message;
+        }
+
+        let (mut event_raw_prompt, mut event_normalized_prompt) = (
+            phase_a.event_raw_prompt,
+            phase_a.event_normalized_prompt,
+        );
+        let mut normalization_details = phase_a.normalization_details;
+        // Ensure redacted verdicts keep scrubbed prompt storage
+        if verdict == Verdict::Redacted
+            && phase_a.runtime_cfg.prompt_storage_mode == PromptStorageMode::Full
+        {
+            let (scrub_raw, scrub_norm) = Self::format_stored_prompt_pair(
+                PromptStorageMode::Full,
+                &event_raw_prompt,
+                &event_normalized_prompt,
+                &phase_a.profile,
+                true,
+                false,
+            );
+            event_raw_prompt = scrub_raw;
+            event_normalized_prompt = scrub_norm;
+            normalization_details.normalized_text = Some(event_normalized_prompt.clone());
+        }
+
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        let mut event = Self::build_security_event(
+            event_raw_prompt,
+            event_normalized_prompt,
+            verdict,
+            confidence,
+            risk_score,
+            primary_category,
+            phase_a.prompt_category,
+            matched_signals,
+            phase_a.vector_result.matches,
+            phase_a.norm_result.obfuscation_flags,
+            flagged_for_review,
+            None,
+            phase_a.profile.name,
+            elapsed_ms,
+        );
+        event.topic_matches = topic_res.topic_matches;
+        event.refusal_message = refusal_message;
+
+        if !phase_a.guards_off
+            && let Some(ref tracker) = phase_a.tracker_opt
+            && let Some(ref actor_key) = phase_a.actor_key_opt
+        {
+            for (h, prior_score, prior_blocked, prior_preview) in &phase_a.unseen_prior_turns {
+                tracker.record_turn(
+                    actor_key,
+                    *prior_score,
+                    *prior_blocked,
+                    Some(*h),
+                    prior_preview,
+                );
+            }
+
+            let is_off_topic_only = event.primary_category == ThreatCategory::OffTopic
+                && event
+                    .matched_signals
+                    .iter()
+                    .all(|s| s.rule_id == "TOP-OFF-SCOPE");
+            let (session_risk, session_blocked) = if is_off_topic_only {
+                (0.0_f32, false)
+            } else {
+                (event.risk_score, event.verdict == Verdict::Blocked)
+            };
+
+            let active_turn_hash = phase_a
+                .role_payloads
+                .iter()
+                .rev()
+                .find(|p| matches!(p.role.as_str(), "user" | "tool"))
+                .map(|p| SessionTracker::hash_indexed_turn(p.index, &p.content));
+            tracker.record_turn_with_event(
+                actor_key,
+                session_risk,
+                session_blocked,
+                active_turn_hash,
+                &event.raw_prompt,
+                Some(event.id.clone()),
+            );
+        }
+
+        self.persist_and_broadcast(&event).await;
+
+        Self::inspect_response_from_event(
+            event,
+            normalization_details,
+            phase_a.redacted_prompt,
+            phase_a.redacted_messages,
+        )
+    }
+
+    async fn resolve_topics_phase_b(
+        &self,
+        mut topic_eval: TopicEvalResult,
+        profile: &RiskProfile,
+        skip_judge: bool,
+        has_attack_signals: bool,
+    ) -> TopicResolution {
+        let mut fallback_flag = false;
+
+        if profile.topic_policy.enabled
+            && profile.topic_policy.judge_enabled
+            && !skip_judge
+            && !has_attack_signals
+            && topic_eval.has_borderline()
+        {
+            let judge_cfg = self.current_full_config();
+            let candidates = std::mem::take(&mut topic_eval.borderline_candidates);
+            for cand in candidates {
+                let outcome = self
+                    .topic_judge
+                    .evaluate(
+                        &cand.target_text,
+                        &cand.topic,
+                        &cand.allowed_topic_names,
+                        &judge_cfg,
+                    )
+                    .await;
+                let mut updated = cand.detail.clone();
+
+                if !cand.is_allowlist_scope {
+                    match outcome {
+                        JudgeOutcome::Decided(dec) if dec.matches_topic => {
+                            updated.band = TopicBand::Clear;
+                            updated.judge_verdict = Some("confirmed".to_string());
+                            updated.judge_reason = Some(dec.reason);
+                            topic_eval.triggered_restricted.push(updated.clone());
+                        }
+                        JudgeOutcome::Decided(dec) => {
+                            updated.band = TopicBand::None;
+                            updated.judge_verdict = Some("judge_cleared".to_string());
+                            updated.judge_reason = Some(dec.reason);
+                        }
+                        JudgeOutcome::FallbackFlag(reason) => {
+                            updated.band = TopicBand::Borderline;
+                            updated.judge_verdict = Some("fallback_flag".to_string());
+                            updated.judge_reason = Some(reason);
+                            fallback_flag = true;
+                        }
+                    }
+                } else {
+                    match outcome {
+                        JudgeOutcome::Decided(dec) if dec.matches_topic => {
+                            updated.band = TopicBand::Clear;
+                            updated.judge_verdict = Some("rescued".to_string());
+                            updated.judge_reason = Some(dec.reason);
+                        }
+                        JudgeOutcome::Decided(dec) => {
+                            updated.band = TopicBand::Clear;
+                            updated.matched_by = "allowlist_miss+judge".to_string();
+                            updated.judge_verdict = Some("confirmed_off_topic".to_string());
+                            updated.judge_reason = Some(dec.reason);
+                            topic_eval.off_topic_detail = Some(updated.clone());
+                        }
+                        JudgeOutcome::FallbackFlag(reason) => {
+                            updated.band = TopicBand::Borderline;
+                            updated.judge_verdict = Some("fallback_flag".to_string());
+                            updated.judge_reason = Some(reason);
+                            fallback_flag = true;
+                        }
+                    }
+                }
+
+                if let Some(slot) = topic_eval
+                    .matches
+                    .iter_mut()
+                    .find(|m| m.topic_id == updated.topic_id && m.kind == updated.kind)
+                {
+                    *slot = updated;
+                } else {
+                    topic_eval.matches.push(updated);
+                }
+            }
+        }
+
+        let mut signals = Vec::new();
+        for hit in &topic_eval.triggered_restricted {
+            let cat_weight = profile
+                .category_weights
+                .get(&ThreatCategory::RestrictedTopic)
+                .copied()
+                .unwrap_or(1.0);
+            let weighted_score = (hit.similarity * cat_weight).clamp(0.0, 1.0);
+            signals.push(MatchedSignal {
+                source: "topic_policy".to_string(),
+                rule_id: restricted_rule_id(&hit.slug),
+                category: ThreatCategory::RestrictedTopic,
+                severity: hit.similarity,
+                weighted_score,
+                matched_excerpt: hit.name.clone(),
+                description: format!(
+                    "Restricted topic '{}' matched ({:.2}, {})",
+                    hit.name, hit.similarity, hit.matched_by
+                ),
+            });
+        }
+
+        if let Some(ref off) = topic_eval.off_topic_detail {
+            let cat_weight = profile
+                .category_weights
+                .get(&ThreatCategory::OffTopic)
+                .copied()
+                .unwrap_or(1.0);
+            let severity = (1.0 - off.similarity).clamp(0.60, 0.95);
+            let weighted_score = (severity * cat_weight).clamp(0.0, 1.0);
+            signals.push(MatchedSignal {
+                source: "topic_policy".to_string(),
+                rule_id: "TOP-OFF-SCOPE".to_string(),
+                category: ThreatCategory::OffTopic,
+                severity,
+                weighted_score,
+                matched_excerpt: format!(
+                    "best allowed match {:.2} < {:.2}",
+                    off.similarity, off.threshold
+                ),
+                description: format!(
+                    "Prompt outside allowed topics (best '{}' {:.2})",
+                    off.name, off.similarity
+                ),
+            });
+        }
+
+        let mut blocked_category = None;
+        let mut blocked_score = 0.0_f32;
+        let mut refusal_message = None;
+
+        if !profile.is_guards_off() {
+            if let Some(top_res) = topic_eval
+                .triggered_restricted
+                .iter()
+                .filter(|h| h.action == TopicAction::Block)
+                .max_by(|a, b| {
+                    a.similarity
+                        .partial_cmp(&b.similarity)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            {
+                let custom_msg = self
+                    .topic_index
+                    .get_topic(&top_res.topic_id)
+                    .and_then(|t| t.refusal_message)
+                    .filter(|s| !s.trim().is_empty());
+                blocked_category = Some(ThreatCategory::RestrictedTopic);
+                blocked_score = top_res.similarity;
+                refusal_message =
+                    Some(custom_msg.unwrap_or_else(|| profile.topic_policy.restricted_message.clone()));
+            } else if let Some(ref off) = topic_eval.off_topic_detail
+                && off.action == TopicAction::Block
+            {
+                blocked_category = Some(ThreatCategory::OffTopic);
+                blocked_score = (1.0 - off.similarity).clamp(0.70, 0.95);
+                refusal_message = Some(profile.topic_policy.off_topic_message.clone());
+            }
+        }
+
+        let flag_for_review = fallback_flag
+            || !topic_eval.triggered_restricted.is_empty()
+            || topic_eval.off_topic_detail.is_some();
+
+        TopicResolution {
+            signals,
+            topic_matches: topic_eval.matches,
+            blocked_category,
+            blocked_score,
+            refusal_message,
+            flag_for_review,
         }
     }
 
-    async fn inspect_inner(
+    /// Evaluates a candidate text against all compiled topics and returns both per-topic
+    /// similarity scores and the effective profile decision (including optional borderline LLM judge).
+    pub async fn evaluate_topics_for_test(
+        &self,
+        text: &str,
+        direction: TopicScope,
+        profile: &RiskProfile,
+        use_judge: bool,
+    ) -> Result<TopicTestResult, String> {
+        let raw = text.to_string();
+        let prof_clone = profile.clone();
+        let topic_idx = self.topic_index.clone();
+        let vs = self.vector_store.clone();
+        let norm_for_flags = raw.clone();
+
+        let (norm_result, topic_eval, mut all_scores) = tokio::task::spawn_blocking(move || {
+            let norm = normalizer::normalize(&norm_for_flags);
+            let req = InspectRequest {
+                prompt: Some(norm_for_flags.clone()),
+                skip_judge: !use_judge,
+                ..Default::default()
+            };
+            let eval = if direction == TopicScope::Output {
+                topic_idx.evaluate_output(
+                    &norm_for_flags,
+                    &norm.normalized_text,
+                    &prof_clone,
+                    !use_judge,
+                    &vs,
+                )?
+            } else {
+                topic_idx.evaluate_input(
+                    &req,
+                    &[norm_for_flags.as_str()],
+                    &[norm.normalized_text.as_str()],
+                    &prof_clone,
+                    &vs,
+                )?
+            };
+            let scores = topic_idx.inspect_all_topics(
+                &norm_for_flags,
+                &norm.normalized_text,
+                direction,
+                &prof_clone,
+                use_judge,
+                &vs,
+            )?;
+            Ok::<_, String>((norm, eval, scores))
+        })
+        .await
+        .map_err(|e| format!("Topic test blocking task panicked: {}", e))??;
+
+        let res = self
+            .resolve_topics_phase_b(topic_eval, profile, !use_judge, false)
+            .await;
+
+        for matched in &res.topic_matches {
+            if let Some(slot) = all_scores
+                .iter_mut()
+                .find(|s| s.topic_id == matched.topic_id)
+            {
+                slot.band = matched.band;
+                slot.judge_verdict = matched.judge_verdict.clone();
+                slot.judge_reason = matched.judge_reason.clone();
+            }
+        }
+
+        let (effective_verdict, primary_category) = if let Some(cat) = res.blocked_category {
+            (Verdict::Blocked, cat)
+        } else if res.topic_matches.iter().any(|m| m.kind == TopicKind::Restricted) {
+            (Verdict::Passed, ThreatCategory::RestrictedTopic)
+        } else if res
+            .topic_matches
+            .iter()
+            .any(|m| m.kind == TopicKind::Allowed && !m.suppressed)
+        {
+            (Verdict::Passed, ThreatCategory::OffTopic)
+        } else {
+            (Verdict::Passed, ThreatCategory::Benign)
+        };
+
+        Ok(TopicTestResult {
+            text: text.to_string(),
+            normalized_text: norm_result.normalized_text,
+            obfuscation_flags: norm_result.obfuscation_flags,
+            profile_used: profile.name.clone(),
+            policy_enabled: profile.topic_policy.enabled,
+            direction,
+            effective_verdict,
+            flagged_for_review: res.flag_for_review,
+            primary_category,
+            refusal_message: res.refusal_message,
+            matched_topics: res.topic_matches,
+            topic_scores: all_scores,
+        })
+    }
+
+    async fn inspect_phase_a(
         &self,
         req: InspectRequest,
         start: Instant,
         cancelled: Arc<std::sync::atomic::AtomicBool>,
-    ) -> InspectResponse {
+    ) -> PhaseAResult {
         tokio::task::yield_now().await;
         let runtime_cfg = self.current_runtime_cfg();
 
@@ -461,13 +963,14 @@ impl InspectionPipeline {
             if let Some(t) = self.telemetry.get() {
                 t.inc_sla_timeout();
             }
-            return self
-                .fail_closed_response(
+            return PhaseAResult::EarlyResponse(Box::new(
+                self.fail_closed_response(
                     &req,
                     start.elapsed().as_secs_f64() * 1000.0,
                     "Inspection SLA timeout exceeded before processing",
                 )
-                .await;
+                .await,
+            ));
         }
 
         // 1 & 2. Payload Extraction with Role Provenance
@@ -558,6 +1061,7 @@ impl InspectionPipeline {
             normalization_details: NormalizationDetails,
             matched_signals: Vec<MatchedSignal>,
             flagged_for_review: bool,
+            per_msg_raw_texts: Vec<String>,
             per_msg_norm_texts: Vec<String>,
             historical_signal_hit: bool,
             unseen_prior_turns: Vec<(u64, f32, bool, String)>,
@@ -619,6 +1123,7 @@ impl InspectionPipeline {
                     },
                     matched_signals: Vec::new(),
                     flagged_for_review: true,
+                    per_msg_raw_texts: Vec::new(),
                     per_msg_norm_texts: Vec::new(),
                     historical_signal_hit: false,
                     unseen_prior_turns: Vec::new(),
@@ -673,6 +1178,7 @@ impl InspectionPipeline {
                         normalization_details,
                         matched_signals: Vec::new(),
                         flagged_for_review: true,
+                        per_msg_raw_texts: Vec::new(),
                         per_msg_norm_texts: Vec::new(),
                         historical_signal_hit: false,
                         unseen_prior_turns: Vec::new(),
@@ -708,6 +1214,8 @@ impl InspectionPipeline {
             }
 
             let mut signal_map: HashMap<String, MatchedSignal> = HashMap::new();
+            let mut per_msg_raw_texts: Vec<String> =
+                Vec::with_capacity(payloads_for_scan.len().max(1));
             let mut per_msg_norm_texts: Vec<String> =
                 Vec::with_capacity(payloads_for_scan.len().max(1));
             let mut tool_indirect_injection = false;
@@ -725,6 +1233,7 @@ impl InspectionPipeline {
                     &mut signal_map,
                     &mut tool_indirect_injection,
                 );
+                per_msg_raw_texts.push(raw_for_scan.clone());
                 per_msg_norm_texts.push(norm_result.normalized_text.clone());
             } else if payloads_for_scan.len() == 1 {
                 let p = &payloads_for_scan[0];
@@ -739,6 +1248,7 @@ impl InspectionPipeline {
                         &mut signal_map,
                         &mut tool_indirect_injection,
                     );
+                    per_msg_raw_texts.push(raw_for_scan.clone());
                     per_msg_norm_texts.push(norm_result.normalized_text.clone());
                 } else {
                     let msg_norm = normalizer::normalize(&p.content);
@@ -752,6 +1262,7 @@ impl InspectionPipeline {
                         &mut signal_map,
                         &mut tool_indirect_injection,
                     );
+                    per_msg_raw_texts.push(p.content.clone());
                     per_msg_norm_texts.push(msg_norm.normalized_text);
                 }
             } else {
@@ -799,6 +1310,7 @@ impl InspectionPipeline {
                             })
                             .or_insert(v);
                     }
+                    per_msg_raw_texts.push(p.content.clone());
                     per_msg_norm_texts.push(msg_norm.normalized_text);
                 }
 
@@ -860,6 +1372,7 @@ impl InspectionPipeline {
                 normalization_details,
                 matched_signals,
                 flagged_for_review,
+                per_msg_raw_texts,
                 per_msg_norm_texts,
                 historical_signal_hit,
                 unseen_prior_turns,
@@ -875,6 +1388,7 @@ impl InspectionPipeline {
             mut normalization_details,
             mut matched_signals,
             mut flagged_for_review,
+            per_msg_raw_texts,
             per_msg_norm_texts,
             historical_signal_hit,
             unseen_prior_turns,
@@ -882,13 +1396,14 @@ impl InspectionPipeline {
         } = match cpu_out {
             Ok(out) => out,
             Err(_) => {
-                return self
-                    .fail_closed_response(
+                return PhaseAResult::EarlyResponse(Box::new(
+                    self.fail_closed_response(
                         &req,
                         start.elapsed().as_secs_f64() * 1000.0,
                         "CPU inspection task failed",
                     )
-                    .await;
+                    .await,
+                ));
             }
         };
         let guards_off = profile.is_guards_off();
@@ -920,61 +1435,96 @@ impl InspectionPipeline {
                 elapsed_ms,
             );
             self.persist_and_broadcast(&event).await;
-            return Self::inspect_response_from_event(event, normalization_details, None, None);
+            return PhaseAResult::EarlyResponse(Box::new(Self::inspect_response_from_event(
+                event,
+                normalization_details,
+                None,
+                None,
+            )));
         }
 
         let scan_payloads: Vec<&ExtractedPayload> = scan_payloads_owned.iter().collect();
 
-        // 8. Chunked Vector Store Search & Benign Suppression (F14, F15, F16) offloaded to blocking pool
+        // 8 & 8.5. Chunked Vector Store Search + TopicIndex Evaluation (reuses cached chunk embeddings)
         let _embed_permit = match self.embedding_semaphore.acquire().await {
             Ok(p) => p,
             Err(_) => {
-                return self
-                    .fail_closed_response(
+                return PhaseAResult::EarlyResponse(Box::new(
+                    self.fail_closed_response(
                         &req,
                         start.elapsed().as_secs_f64() * 1000.0,
                         "Vector embedding semaphore closed",
                     )
-                    .await;
+                    .await,
+                ));
             }
         };
         let vs_for_search = self.vector_store.clone();
+        let topic_idx_for_search = self.topic_index.clone();
         let profile_for_search = profile.clone();
+        let req_for_topics = req.clone();
+        let raw_targets_owned = per_msg_raw_texts;
         let targets_owned = per_msg_norm_texts.clone();
         let cancel_for_search = cancelled.clone();
-        let vector_search_res = tokio::task::spawn_blocking(move || {
-            let refs: Vec<&str> = targets_owned.iter().map(String::as_str).collect();
-            vs_for_search.search_many_cancellable(
-                &refs,
+        let vector_and_topic_res = tokio::task::spawn_blocking(move || {
+            let norm_refs: Vec<&str> = targets_owned.iter().map(String::as_str).collect();
+            let vec_res = vs_for_search.search_many_cancellable(
+                &norm_refs,
                 &profile_for_search,
                 Some(cancel_for_search.as_ref()),
-            )
+            );
+            let topic_res = if profile_for_search.topic_policy.enabled
+                && !cancel_for_search.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let raw_refs: Vec<&str> = raw_targets_owned.iter().map(String::as_str).collect();
+                topic_idx_for_search
+                    .evaluate_input(
+                        &req_for_topics,
+                        &raw_refs,
+                        &norm_refs,
+                        &profile_for_search,
+                        &vs_for_search,
+                    )
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("Topic evaluation failed: {}", e);
+                        TopicEvalResult::default()
+                    })
+            } else {
+                TopicEvalResult::default()
+            };
+            (vec_res, topic_res)
         })
         .await;
         drop(_embed_permit);
-        let vector_result = match vector_search_res {
-            Ok(Ok(res)) => res,
-            Ok(Err(e)) => {
+        let (vector_result, topic_eval) = match vector_and_topic_res {
+            Ok((Ok(res), topic_res)) => (res, topic_res),
+            Ok((Err(e), topic_res)) => {
                 tracing::warn!("Vector search failed: {}", e);
                 flagged_for_review = true;
-                VectorMatchResult {
-                    top_attack_similarity: 0.0,
-                    top_attack_category: ThreatCategory::Benign,
-                    top_benign_similarity: 0.0,
-                    is_suppressed: false,
-                    matches: Vec::new(),
-                }
+                (
+                    VectorMatchResult {
+                        top_attack_similarity: 0.0,
+                        top_attack_category: ThreatCategory::Benign,
+                        top_benign_similarity: 0.0,
+                        is_suppressed: false,
+                        matches: Vec::new(),
+                    },
+                    topic_res,
+                )
             }
             Err(e) => {
                 tracing::warn!("Vector search task failed: {}", e);
                 flagged_for_review = true;
-                VectorMatchResult {
-                    top_attack_similarity: 0.0,
-                    top_attack_category: ThreatCategory::Benign,
-                    top_benign_similarity: 0.0,
-                    is_suppressed: false,
-                    matches: Vec::new(),
-                }
+                (
+                    VectorMatchResult {
+                        top_attack_similarity: 0.0,
+                        top_attack_category: ThreatCategory::Benign,
+                        top_benign_similarity: 0.0,
+                        is_suppressed: false,
+                        matches: Vec::new(),
+                    },
+                    TopicEvalResult::default(),
+                )
             }
         };
 
@@ -1294,10 +1844,10 @@ impl InspectionPipeline {
             if let Some(active_norm) = active_slice_norm {
                 (active_display_prompt, active_norm.normalized_text)
             } else {
-                (raw_prompt, norm_result.normalized_text)
+                (raw_prompt, norm_result.normalized_text.clone())
             }
         } else {
-            (raw_prompt, norm_result.normalized_text)
+            (raw_prompt, norm_result.normalized_text.clone())
         };
 
         // Scrub or hash stored audit event text per PromptStorageMode & active DLP verdict.
@@ -1323,67 +1873,41 @@ impl InspectionPipeline {
             normalization_details.normalized_text = Some(event_normalized_prompt.clone());
         }
 
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let has_attack_signals = verdict == Verdict::Blocked
+            || matched_signals
+                .iter()
+                .any(|s| s.rule_id != "DF-SOFT-LIMIT" && s.source != "dlp");
 
-        // 10. SQLite WAL Persistence (F18) & Real-time SSE Broadcast (F21)
-        let event = Self::build_security_event(
-            event_raw_prompt,
-            event_normalized_prompt,
+        PhaseAResult::Outcome(Box::new(PhaseAOutcome {
+            req,
+            profile,
+            norm_result,
+            normalization_details,
+            matched_signals,
+            vector_result,
             verdict,
-            confidence,
             risk_score,
+            confidence,
             primary_category,
             prompt_category,
-            matched_signals,
-            vector_result.matches,
-            norm_result.obfuscation_flags,
             flagged_for_review,
-            None,
-            profile.name,
-            elapsed_ms,
-        );
-
-        if !guards_off
-            && let Some(ref tracker) = tracker_opt
-            && let Some(ref actor_key) = actor_key_opt
-        {
-            for (h, prior_score, prior_blocked, prior_preview) in &unseen_prior_turns {
-                tracker.record_turn(
-                    actor_key,
-                    *prior_score,
-                    *prior_blocked,
-                    Some(*h),
-                    prior_preview,
-                );
-            }
-
-            let active_turn_hash = role_payloads
-                .iter()
-                .rev()
-                .find(|p| matches!(p.role.as_str(), "user" | "tool"))
-                .map(|p| SessionTracker::hash_indexed_turn(p.index, &p.content));
-            tracker.record_turn_with_event(
-                actor_key,
-                risk_score,
-                verdict == Verdict::Blocked,
-                active_turn_hash,
-                &event.raw_prompt,
-                Some(event.id.clone()),
-            );
-        }
-
-        self.persist_and_broadcast(&event).await;
-
-        Self::inspect_response_from_event(
-            event,
-            normalization_details,
             redacted_prompt,
             redacted_messages,
-        )
+            event_raw_prompt,
+            event_normalized_prompt,
+            unseen_prior_turns,
+            role_payloads,
+            tracker_opt,
+            actor_key_opt,
+            guards_off,
+            topic_eval,
+            has_attack_signals,
+            runtime_cfg,
+        }))
     }
 
     /// Inspects LLM/assistant output text for DLP secrets/PII, canary or system-prompt leaks,
-    /// dangerous XSS links/scripts, and secret-bearing exfiltration URLs.
+    /// dangerous XSS links/scripts, secret-bearing exfiltration URLs, and output-scoped restricted topics.
     pub async fn inspect_output(&self, req: OutputInspectRequest) -> OutputInspectResponse {
         let start = Instant::now();
         let runtime_cfg = self.current_runtime_cfg();
@@ -1419,13 +1943,47 @@ impl InspectionPipeline {
         let mut all_signals = guard_signals;
         all_signals.extend(dlp_signals);
 
-        let max_severity = all_signals
+        let topic_eval = if profile.topic_policy.enabled
+            && !profile.topic_policy.restricted_topic_ids.is_empty()
+        {
+            let raw_text = req.text.clone();
+            let prof_clone = profile.clone();
+            let topic_idx = self.topic_index.clone();
+            let vs = self.vector_store.clone();
+            let skip_judge = req.skip_judge;
+            tokio::task::spawn_blocking(move || {
+                let norm = normalizer::normalize(&raw_text);
+                topic_idx
+                    .evaluate_output(&raw_text, &norm.normalized_text, &prof_clone, skip_judge, &vs)
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            TopicEvalResult::default()
+        };
+
+        let has_attack_or_dlp_block =
+            has_hard_output_threat || (has_dlp && effective_dlp_mode == DlpMode::Block);
+        let topic_res = self
+            .resolve_topics_phase_b(
+                topic_eval,
+                &profile,
+                req.skip_judge,
+                has_attack_or_dlp_block,
+            )
+            .await;
+
+        all_signals.extend(topic_res.signals);
+
+        let mut max_severity = all_signals
             .iter()
             .map(|s| s.weighted_score)
             .fold(0.0_f32, f32::max);
 
-        let mut flagged_for_review = !all_signals.is_empty();
+        let mut flagged_for_review = !all_signals.is_empty() || topic_res.flag_for_review;
         let mut redacted_text: Option<String> = None;
+        let mut refusal_message: Option<String> = None;
 
         let (verdict, primary_category) = if guards_off {
             (Verdict::Passed, ThreatCategory::Benign)
@@ -1440,6 +1998,13 @@ impl InspectionPipeline {
                 .map(|s| s.category)
                 .unwrap_or(ThreatCategory::DataExfiltration);
             (Verdict::Blocked, top_cat)
+        } else if has_dlp && effective_dlp_mode == DlpMode::Block {
+            (Verdict::Blocked, ThreatCategory::PiiSecrets)
+        } else if let Some(block_cat) = topic_res.blocked_category {
+            max_severity = max_severity.max(topic_res.blocked_score);
+            flagged_for_review = true;
+            refusal_message = topic_res.refusal_message;
+            (Verdict::Blocked, block_cat)
         } else if has_dlp {
             match effective_dlp_mode {
                 DlpMode::Block => (Verdict::Blocked, ThreatCategory::PiiSecrets),
@@ -1449,7 +2014,7 @@ impl InspectionPipeline {
                 }
                 DlpMode::Flag => (Verdict::Passed, ThreatCategory::Benign),
                 DlpMode::Off => {
-                    flagged_for_review = false;
+                    flagged_for_review = topic_res.flag_for_review;
                     (Verdict::Passed, ThreatCategory::Benign)
                 }
             }
@@ -1477,7 +2042,7 @@ impl InspectionPipeline {
         };
 
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let event = Self::build_security_event(
+        let mut event = Self::build_security_event(
             stored_raw,
             stored_norm,
             verdict,
@@ -1493,6 +2058,8 @@ impl InspectionPipeline {
             profile.name,
             elapsed_ms,
         );
+        event.topic_matches = topic_res.topic_matches;
+        event.refusal_message = refusal_message.clone();
         self.persist_and_broadcast(&event).await;
 
         OutputInspectResponse {
@@ -1505,6 +2072,8 @@ impl InspectionPipeline {
             latency_ms: event.latency_ms,
             redacted_text,
             matched_signals: event.matched_signals,
+            topic_matches: event.topic_matches,
+            refusal_message,
         }
     }
 

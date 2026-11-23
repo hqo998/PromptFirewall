@@ -48,6 +48,8 @@ export const ATTACK_CATEGORIES: ThreatCategory[] = [
   'memory_poisoning',
   'data_exfiltration',
   'pii_secrets',
+  'restricted_topic',
+  'off_topic',
 ];
 
 export const ALL_CATEGORIES: ThreatCategory[] = [...ATTACK_CATEGORIES, 'benign'];
@@ -65,6 +67,8 @@ export const CATEGORY_LABELS: Record<ThreatCategory, string> = {
   memory_poisoning: 'Memory Poisoning',
   data_exfiltration: 'Data Exfiltration',
   pii_secrets: 'PII & Secrets (DLP)',
+  restricted_topic: 'Restricted Topic',
+  off_topic: 'Off-Topic',
   benign: 'Benign',
 };
 
@@ -97,7 +101,7 @@ export function formatDate(isoString?: string): string {
 }
 
 export function isEventFlagged(ev: SecurityEvent): boolean {
-  return Boolean(ev.flagged_for_review) || (ev.raw_prompt?.length ?? 0) > 500;
+  return Boolean(ev.flagged_for_review);
 }
 
 export function isEventPendingReview(ev: SecurityEvent): boolean {

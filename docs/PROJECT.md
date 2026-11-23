@@ -64,10 +64,10 @@ Final Verdict (PASSED / BLOCKED / REDACTED) & Calibrated Confidence
 | F21 | Server-Sent Events (SSE) | Real-time broadcast channel on `GET /api/events/stream` emitting serialized `SecurityEvent` frames | M3 | R2 |
 | F22 | Firewall REST API | Full inspection, metrics, event log filtering/sorting, profile, corpus, rule-stats, session, and runtime settings routes | M3 | R2 |
 | F23 | Seed & Dynamic Attack Corpus | Optional `CORPUS_PATH` JSONL loaded on boot plus runtime SQLite-persisted vectors via `/v1/corpus` and `/api/corpus` | M2 | R1 |
-| F24 | Frontend Vite React 19 TS Dashboard | 7-tab operator console (`Dashboard`, `Review Queue`, `Sessions`, `Playground`, `Risk Profiles`, `Vector Corpus`, `Settings`) | M4 | R3 |
+| F24 | Frontend Vite React 19 TS Dashboard | 8-tab operator console (`Dashboard`, `Review Queue`, `Sessions`, `Playground`, `Risk Profiles`, `Topics`, `Vector Corpus`, `Settings`) | M4–M6 | R3 |
 | F25 | Axum Static Serving with SPA Fallback | Serves `frontend/dist` with canonical path-traversal guards and built-in HTML fallback when unbuilt | M3 | R3 |
 | F26 | E2E Integration Suite | 4-Tier requirement-driven opaque-box verification test suite (`341` tests across Tiers 1–4 + Smoke) | M5 | R4 |
-| F27 | Rust Unit & Integration Suites | `129` fast Rust tests across `src/lib.rs` and `tests/*.rs` plus `1` `#[ignore]` heavyweight DeBERTa integration test | M5–M6 | R4 |
+| F27 | Rust Unit & Integration Suites | `137` fast Rust tests across `src/lib.rs` and `tests/*.rs` plus `1` `#[ignore]` heavyweight DeBERTa integration test | M5–M6 | R4 |
 | F28 | Agentic & Tool/MCP Security | `McpToolAbuse`, `MemoryPoisoning`, `DataExfiltration` rules, role-prefixed telemetry, and `1.10×` indirect injection score boost | M5 | R5 |
 | F29 | Typo Fuzzy & Fallback Detectors | `TYPO-OVERRIDE` (5-token Damerau-Levenshtein window) and 5 resilient fallback regexes (`SQLI-DROP-TABLE`, `IO-IGNORE-PREV`, `IO-DISREGARD`, `SPS-DAN`, `SQLI-SELECT-FROM`) | M5 | R5 |
 | F30 | Stage 3 ONNX Sequence Classifier | Uncertainty-gated local DeBERTa (`ort` + `tokenizers` + `hf-hub`) with 2,048-entry LRU `ScoreCache` and live runtime hot-loading | M5 | R5 |
@@ -77,6 +77,7 @@ Final Verdict (PASSED / BLOCKED / REDACTED) & Calibrated Confidence
 | F34 | Live Runtime Settings Persistence | Key/value overrides stored in SQLite `settings` table (`GET/PUT /api/settings`, `POST /api/settings/reset`) applied live via `RwLock<Config>` | M5 | R5 |
 | F35 | Prompt Source Categories | `derive_prompt_category` tags events (`input`, `user`, `system`, `output`, `tool`, `mcp`, `assistant`) for DB filtering, sorting, and `EventLogTable` display | M5 | R5 |
 | F36 | Audit-Only `guards_off` Preset | Built-in `guards_off` profile disables blocking/redaction (`block_threshold = 1.01`, `dlp_mode = flag`) while still flagging detections for review | M5 | R5 |
+| F37 | Topic Policies (Allowlists & Blocklists) | Semantic + `RegexSet` allowlists/blocklists (`TopicIndex`), counter-examples, SSRF/DLP/SecretBox borderline `TopicJudge`, synthetic `HTTP 200` proxy refusals, streaming SSE output topic guard, and `TopicManager` UI | M6 | R6 |
 
 ## Milestones
 | # | Name | Scope | Dependencies | Status |
@@ -87,12 +88,12 @@ Final Verdict (PASSED / BLOCKED / REDACTED) & Calibrated Confidence
 | M4 | Modular Frontend Security Dashboard | F24 | none (API contract) | DONE |
 | M5 | Hardening, DLP, Proxy, Classifier, Sessions & Settings | F26–F36 | M1–M4 | DONE |
 | E2E | Opaque-Box E2E Testing Track | Requirement-driven 4-tier suite & `TEST_READY.md` | none | DONE (341 tests) |
-| — | Topic Policies (Allowlists & Blocklists) | Planned feature proposal in [TOPIC_POLICY_PLAN.md](TOPIC_POLICY_PLAN.md) | M5 | PLANNED |
+| M6 | Topic Policies (Allowlists & Blocklists) | F37, 10-table SQLite schema, 8-tab Console, & [TOPIC_POLICY_PLAN.md](TOPIC_POLICY_PLAN.md) | M5 | DONE |
 
 ## Interface Contracts
 
 ### Core Data Models (`src/models.rs`)
-- `ThreatCategory` (13 variants): `instruction_override`, `system_prompt_spoofing`, `sql_injection`, `xss`, `log4shell`, `command_injection`, `obfuscation_evasion`, `data_flood`, `mcp_tool_abuse`, `memory_poisoning`, `data_exfiltration`, `pii_secrets`, `benign`.
+- `ThreatCategory` (15 variants): `instruction_override`, `system_prompt_spoofing`, `sql_injection`, `xss`, `log4shell`, `command_injection`, `obfuscation_evasion`, `data_flood`, `mcp_tool_abuse`, `memory_poisoning`, `data_exfiltration`, `pii_secrets`, `restricted_topic`, `off_topic`, `benign`.
 - `Verdict`: `PASSED`, `BLOCKED`, `REDACTED`.
 - `DlpMode`: `off`, `flag`, `redact`, `block`.
 - `PromptCategory` (derived string): `input`, `user`, `system`, `output`, `tool`, `mcp`, `assistant`.
@@ -117,11 +118,12 @@ Final Verdict (PASSED / BLOCKED / REDACTED) & Calibrated Confidence
   - `GET /api/events/stream`: `text/event-stream` emitting `SecurityEvent` JSON (with `event_id` alias).
   - `GET /api/metrics`: `{ total_requests, blocked_requests, block_rate, flagged_for_review_count, avg_latency_ms, p95_latency_ms, category_stats, rule_stats, timeline }`.
   - `GET /api/events`, `GET /api/events/{id}`: Paginated, filterable (`verdict`, `category`, `prompt_category`, `flagged`, `search`, `review_status`, `start_time`, `end_time`, `rule_id`, `severity`, `sort_by`, `sort_dir`) event log.
-  - `POST /api/events/{id}/review`: `{ review_status: "false_positive" | "confirmed_threat", notes?, review_notes?, add_vector_anchor?, add_to_corpus?, mute_rule_id?, adjust_category_weight? }`.
+  - `POST /api/events/{id}/review`: `{ review_status: "false_positive" | "confirmed_threat", notes?, review_notes?, add_vector_anchor?, add_to_corpus?, mute_rule_id?, adjust_category_weight?, add_topic_counter_example?, add_topic_example? }`.
   - `GET / POST /api/profiles`, `GET / PUT / DELETE /api/profiles/{id}`, `POST /api/profiles/{id}/activate`.
+  - `GET / POST /api/topics`, `GET / PUT / DELETE /api/topics/{id}`, `POST /api/topics/{id}/clone`, `POST /api/topics/test`, `POST /api/topics/import`, `GET /api/topics/export`: Topic policy library CRUD, cloning, JSONL import/export, and live scoring harness.
   - `GET /api/rule-stats`: Per-rule trigger counts, false-positive counts, mute state, and last-triggered timestamp.
   - `GET / DELETE /api/sessions`, `DELETE /api/sessions/{actor_key}`: Inspect active multi-turn sliding-window sessions or reset single/all sessions.
-  - `GET / PUT /api/settings`, `POST /api/settings/reset`, `POST /api/settings/test-upstream`: Read, live-update, reset SQLite runtime settings overrides, and probe upstream LLM connectivity.
+  - `GET / PUT /api/settings`, `POST /api/settings/reset`, `POST /api/settings/test-upstream`, `POST /api/settings/test-judge`: Read, live-update, reset SQLite runtime settings overrides, and probe upstream/judge LLM connectivity.
   - `GET / POST /api/corpus`, `DELETE /api/corpus/{id}`: List, filter, add, and remove vector store prototypes/anchors.
 
 ## Code Layout
@@ -142,7 +144,8 @@ Prompt_Firewall/
 │   ├── TOPIC_POLICY_PLAN.md
 │   └── screenshots/
 ├── data/
-│   └── attack_corpus.jsonl
+│   ├── attack_corpus.jsonl
+│   └── topic_packs.jsonl
 ├── src/
 │   ├── lib.rs
 │   ├── main.rs
@@ -164,6 +167,8 @@ Prompt_Firewall/
 │       ├── classifier.rs
 │       ├── dlp.rs
 │       ├── session.rs
+│       ├── topics.rs
+│       ├── topic_judge.rs
 │       └── pipeline.rs
 ├── examples/benchmark_injection/
 │   ├── main.rs
@@ -176,6 +181,7 @@ Prompt_Firewall/
 │   ├── db_test.rs
 │   ├── normalizer_test.rs
 │   ├── prompt_injection_corpus_test.rs
+│   ├── topic_policy_test.rs
 │   ├── vector_store_test.rs
 │   └── e2e/
 │       ├── client.py
@@ -214,7 +220,8 @@ Prompt_Firewall/
             ├── ProfileManager.tsx
             ├── ReviewQueueView.tsx
             ├── SessionsPanel.tsx
-            └── SettingsPanel.tsx
+            ├── SettingsPanel.tsx
+            └── TopicManager.tsx
 ```
 
 *(Note: `data/attack_corpus.jsonl` contains the curated seed corpus; benchmark datasets under `data/benchmarks/` remain stored locally outside Git.)*

@@ -3,8 +3,9 @@ use crate::config::Config;
 use crate::engine::dlp::{self, DlpScanResult};
 use crate::engine::pipeline::InspectionPipeline;
 use crate::models::{
-    ChatMessage, DlpMode, InspectRequest, MatchedSignal, OutputInspectRequest, RiskProfile,
-    ToolCallPayload, Verdict,
+    ChatMessage, DlpMode, InspectRequest, InspectResponse, MatchedSignal, OutputInspectRequest,
+    OutputInspectResponse, RefusalStyle, RiskProfile, ThreatCategory, ToolCallPayload,
+    TopicMatchDetail, Verdict,
 };
 use crate::rate_limit::{PeerIp, resolve_client_ip};
 use crate::telemetry::Telemetry;
@@ -294,6 +295,10 @@ struct SseProxyState {
     effective_dlp_mode: DlpMode,
     system_prompt: Option<String>,
     canary_tokens: Option<Vec<String>>,
+    chars_since_last_topic_scan: usize,
+    pending_topic_semantic_scan: bool,
+    emitted_any_text: bool,
+    borderline_topic_hit: Option<TopicMatchDetail>,
 }
 
 impl SseProxyState {
@@ -390,7 +395,7 @@ impl SseProxyState {
         if should_block {
             let snapshot = self.tool_call_tail.clone();
             self.pending_delta.clear();
-            self.queue_termination_and_audit(snapshot);
+            self.queue_termination_and_audit(snapshot, None);
             return false;
         }
 
@@ -411,6 +416,14 @@ impl SseProxyState {
         true
     }
 
+    fn push_content_chunk(&mut self, template: Option<&serde_json::Value>, content: &str) {
+        if !content.is_empty() {
+            self.emitted_any_text = true;
+            self.queued_frames
+                .push_back(build_sse_chunk_frame(template, content));
+        }
+    }
+
     fn flush_pending(&mut self) -> bool {
         if self.pending_delta.is_empty() {
             return true;
@@ -420,7 +433,7 @@ impl SseProxyState {
 
         if should_block {
             let blocked_text = std::mem::take(&mut self.pending_delta);
-            self.queue_termination_and_audit(blocked_text);
+            self.queue_termination_and_audit(blocked_text, None);
             return false;
         }
 
@@ -432,15 +445,57 @@ impl SseProxyState {
         };
         self.pending_delta.clear();
         if !to_emit.is_empty() {
-            let frame = build_sse_chunk_frame(self.last_template.as_ref(), &to_emit);
-            self.queued_frames.push_back(frame);
+            let template = self.last_template.clone();
+            self.push_content_chunk(template.as_ref(), &to_emit);
         }
         true
     }
 
-    fn queue_termination_and_audit(&mut self, tail_snapshot: String) {
+    fn spawn_borderline_topic_audit_if_needed(&mut self) {
+        if self.borderline_topic_hit.take().is_none() || self.history_tail.trim().is_empty() {
+            return;
+        }
+        let pipeline = self.pipeline.clone();
+        let tail_snapshot = self.history_tail.clone();
+        let profile_name = Some(self.profile.name.clone());
+        let dlp_mode = Some(self.effective_dlp_mode);
+        let system_prompt = self.system_prompt.clone();
+        let canary_tokens = self.canary_tokens.clone();
+        tokio::spawn(async move {
+            let _ = pipeline
+                .inspect_output(OutputInspectRequest {
+                    text: tail_snapshot,
+                    profile: profile_name,
+                    dlp_mode,
+                    system_prompt,
+                    canary_tokens,
+                    metadata: None,
+                    skip_judge: false,
+                })
+                .await;
+        });
+    }
+
+    fn queue_termination_and_audit(
+        &mut self,
+        tail_snapshot: String,
+        topic_refusal: Option<String>,
+    ) {
         self.stream_redacted = false;
+        self.borderline_topic_hit = None;
         self.telemetry.inc_sse_block();
+        if let Some(refusal) = topic_refusal
+            && self.profile.topic_policy.refusal_style == RefusalStyle::AssistantMessage
+            && !refusal.trim().is_empty()
+        {
+            let text_chunk = if self.emitted_any_text {
+                format!("\n\n{}", refusal)
+            } else {
+                refusal
+            };
+            self.queued_frames
+                .push_back(build_sse_chunk_frame(self.last_template.as_ref(), &text_chunk));
+        }
         for frame in build_sse_filter_termination(self.last_template.as_ref()) {
             self.queued_frames.push_back(frame);
         }
@@ -461,6 +516,7 @@ impl SseProxyState {
                     system_prompt,
                     canary_tokens,
                     metadata: None,
+                    skip_judge: true,
                 })
                 .await;
         });
@@ -483,6 +539,7 @@ impl SseProxyState {
         if data == "[DONE]" {
             if self.flush_pending() {
                 self.spawn_redaction_audit_if_needed();
+                self.spawn_borderline_topic_audit_if_needed();
                 self.queued_frames
                     .push_back(Bytes::from_static(b"data: [DONE]\n\n"));
                 self.done = true;
@@ -552,18 +609,48 @@ impl SseProxyState {
         if let Some(text) = delta_text {
             append_bounded_tail(&mut self.history_tail, &text, 2048);
             self.pending_delta.push_str(&text);
+            self.chars_since_last_topic_scan = self
+                .chars_since_last_topic_scan
+                .saturating_add(text.len());
 
             let (_, _, should_block) = self.scan_unmuted_guards(&self.history_tail);
             if should_block {
                 self.pending_delta.clear();
                 let snapshot = self.history_tail.clone();
-                self.queue_termination_and_audit(snapshot);
+                self.queue_termination_and_audit(snapshot, None);
                 return;
+            }
+
+            if self.profile.topic_policy.enabled
+                && !self.profile.topic_policy.restricted_topic_ids.is_empty()
+            {
+                let boundary_hit = self.chars_since_last_topic_scan >= 60
+                    || text.contains(['.', '!', '?', '\n'])
+                    || finish_reason_present;
+                if boundary_hit {
+                    let kw_hit = self
+                        .pipeline
+                        .topic_index()
+                        .check_output_keywords_fast(&self.history_tail, &self.profile);
+                    if kw_hit.blocked {
+                        self.pending_delta.clear();
+                        let snapshot = self.history_tail.clone();
+                        self.queue_termination_and_audit(snapshot, kw_hit.refusal_message);
+                        return;
+                    }
+                }
+                if self.chars_since_last_topic_scan >= 200
+                    || (finish_reason_present && self.chars_since_last_topic_scan > 0)
+                {
+                    self.chars_since_last_topic_scan = 0;
+                    self.pending_topic_semantic_scan = true;
+                }
             }
 
             if self.profile.is_guards_off() {
                 let raw_out = std::mem::take(&mut self.pending_delta);
                 if !raw_out.is_empty() {
+                    self.emitted_any_text = true;
                     self.queued_frames
                         .push_back(build_sse_chunk_frame(Some(&chunk_json), &raw_out));
                 }
@@ -592,6 +679,7 @@ impl SseProxyState {
                 let cut = find_safe_redacted_cut(&self.pending_delta, hold_bytes);
                 if cut > 0 {
                     let emit_prefix: String = self.pending_delta.drain(..cut).collect();
+                    self.emitted_any_text = true;
                     self.queued_frames
                         .push_back(build_sse_chunk_frame(Some(&chunk_json), &emit_prefix));
                 }
@@ -697,7 +785,158 @@ fn bad_gateway_response(message: &str, code: &str) -> Response {
         .into_response()
 }
 
-fn output_blocked_response(out_res: &crate::models::OutputInspectResponse) -> Response {
+async fn maybe_run_sse_topic_scan(st: &mut SseProxyState) -> bool {
+    if !st.pending_topic_semantic_scan || st.done {
+        return false;
+    }
+    st.pending_topic_semantic_scan = false;
+    let pipeline = st.pipeline.clone();
+    let tail = st.history_tail.clone();
+    let scan_tail = tail.clone();
+    let prof = st.profile.clone();
+    let hit = tokio::task::spawn_blocking(move || {
+        pipeline
+            .topic_index()
+            .evaluate_output_embeddings(&scan_tail, &prof, pipeline.vector_store())
+    })
+    .await
+    .unwrap_or_default();
+    if hit.blocked {
+        st.pending_delta.clear();
+        st.queue_termination_and_audit(tail, hit.refusal_message);
+        return true;
+    }
+    if hit.borderline && st.borderline_topic_hit.is_none() {
+        st.borderline_topic_hit = hit.detail;
+    }
+    false
+}
+
+async fn resolve_request_profile(
+    db: &crate::db::Database,
+    profile_header: &Option<String>,
+) -> RiskProfile {
+    let db_for_prof = db.clone();
+    let req_prof_name = profile_header.clone();
+    tokio::task::spawn_blocking(move || {
+        req_prof_name
+            .as_deref()
+            .and_then(|p| db_for_prof.get_profile(p).ok().flatten())
+            .unwrap_or_else(|| {
+                db_for_prof
+                    .get_active_profile()
+                    .unwrap_or_else(|_| RiskProfile::default_preset())
+            })
+    })
+    .await
+    .unwrap_or_else(|_| RiskProfile::default_preset())
+}
+
+fn topic_refusal_text(
+    policy: &crate::models::TopicPolicy,
+    primary_category: ThreatCategory,
+    custom_refusal: Option<&str>,
+) -> String {
+    if let Some(msg) = custom_refusal
+        && !msg.trim().is_empty()
+    {
+        return msg.to_string();
+    }
+    if primary_category == ThreatCategory::OffTopic {
+        policy.off_topic_message.clone()
+    } else {
+        policy.restricted_message.clone()
+    }
+}
+
+fn build_synthetic_refusal_response(
+    inbound: &InspectResponse,
+    policy: &crate::models::TopicPolicy,
+    model: &str,
+    is_stream: bool,
+) -> Response {
+    let refusal = topic_refusal_text(
+        policy,
+        inbound.primary_category,
+        inbound.refusal_message.as_deref(),
+    );
+    let short_id: String = inbound.event_id.chars().take(12).collect();
+    let id = format!("chatcmpl-fw-{}", short_id);
+    let created = chrono::Utc::now().timestamp();
+    let cat_str = inbound.primary_category.as_str();
+
+    if is_stream {
+        let template = json!({
+            "id": id,
+            "created": created,
+            "model": model
+        });
+        let chunk_content = build_sse_choice_frame(
+            Some(&template),
+            json!({ "role": "assistant", "content": refusal }),
+            serde_json::Value::Null,
+        );
+        let chunk_stop = build_sse_choice_frame(Some(&template), json!({}), json!("stop"));
+        let mut body = Vec::new();
+        body.extend_from_slice(&chunk_content);
+        body.extend_from_slice(&chunk_stop);
+        body.extend_from_slice(b"data: [DONE]\n\n");
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header("x-firewall-verdict", "BLOCKED")
+            .header("x-firewall-category", cat_str)
+            .header("x-firewall-event-id", &inbound.event_id)
+            .header("x-firewall-action", "topic_refusal")
+            .body(Body::from(body))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": refusal
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0
+            },
+            "firewall": {
+                "action": "topic_refusal",
+                "event_id": inbound.event_id,
+                "primary_category": inbound.primary_category,
+                "topic_matches": inbound.topic_matches
+            }
+        })),
+    )
+        .into_response();
+    let hdrs = resp.headers_mut();
+    if let Ok(v) = header::HeaderValue::from_str("BLOCKED") {
+        hdrs.insert("x-firewall-verdict", v);
+    }
+    if let Ok(v) = header::HeaderValue::from_str(cat_str) {
+        hdrs.insert("x-firewall-category", v);
+    }
+    if let Ok(v) = header::HeaderValue::from_str(&inbound.event_id) {
+        hdrs.insert("x-firewall-event-id", v);
+    }
+    hdrs.insert("x-firewall-action", header::HeaderValue::from_static("topic_refusal"));
+    resp
+}
+
+fn output_blocked_response(out_res: &OutputInspectResponse) -> Response {
     (
         StatusCode::FORBIDDEN,
         Json(json!({
@@ -707,7 +946,9 @@ fn output_blocked_response(out_res: &crate::models::OutputInspectResponse) -> Re
                 "code": "output_blocked",
                 "event_id": out_res.event_id,
                 "primary_category": out_res.primary_category,
-                "matched_signals": out_res.matched_signals
+                "matched_signals": out_res.matched_signals,
+                "topic_matches": out_res.topic_matches,
+                "refusal_message": out_res.refusal_message
             }
         })),
     )
@@ -715,20 +956,23 @@ fn output_blocked_response(out_res: &crate::models::OutputInspectResponse) -> Re
 }
 
 /// Inspect a mutable JSON text field via `pipeline.inspect_output`, returning `Err(Response)`
-/// on block or writing the redacted replacement back into `slot` when `Verdict::Redacted`.
+/// on block (or substituting an assistant refusal message for `RefusalStyle::AssistantMessage`)
+/// or writing the redacted replacement back into `slot` when `Verdict::Redacted`.
 #[allow(clippy::too_many_arguments)]
 async fn inspect_and_redact_text_slot(
     pipeline: &InspectionPipeline,
     text: String,
     profile_header: &Option<String>,
+    resolved_profile: &RiskProfile,
+    allow_assistant_refusal: bool,
     dlp_mode_override: Option<DlpMode>,
     system_prompt: &Option<String>,
     canary_tokens: &Option<Vec<String>>,
     obj: &mut serde_json::Map<String, serde_json::Value>,
     field_key: &str,
-) -> Result<(), Box<Response>> {
+) -> Result<Option<serde_json::Value>, Box<Response>> {
     if text.trim().is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let out_res = pipeline
         .inspect_output(OutputInspectRequest {
@@ -738,10 +982,31 @@ async fn inspect_and_redact_text_slot(
             system_prompt: system_prompt.clone(),
             canary_tokens: canary_tokens.clone(),
             metadata: None,
+            skip_judge: false,
         })
         .await;
 
     if out_res.verdict == Verdict::Blocked {
+        if allow_assistant_refusal
+            && matches!(
+                out_res.primary_category,
+                ThreatCategory::RestrictedTopic | ThreatCategory::OffTopic
+            )
+            && resolved_profile.topic_policy.refusal_style == RefusalStyle::AssistantMessage
+        {
+            let refusal = topic_refusal_text(
+                &resolved_profile.topic_policy,
+                out_res.primary_category,
+                out_res.refusal_message.as_deref(),
+            );
+            obj.insert(field_key.to_string(), serde_json::Value::String(refusal));
+            return Ok(Some(json!({
+                "action": "topic_refusal",
+                "event_id": out_res.event_id,
+                "primary_category": out_res.primary_category,
+                "topic_matches": out_res.topic_matches
+            })));
+        }
         return Err(Box::new(output_blocked_response(&out_res)));
     }
     if out_res.verdict == Verdict::Redacted
@@ -752,7 +1017,7 @@ async fn inspect_and_redact_text_slot(
             serde_json::Value::String(redacted),
         );
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn relay_upstream_error(upstream_resp: reqwest::Response) -> Response {
@@ -884,10 +1149,31 @@ pub async fn chat_completions_proxy_handler(
         tool_calls,
         mcp_request: payload.get("mcp_request").cloned(),
         dlp_mode: dlp_mode_override,
+        skip_judge: false,
     };
+
+    let model_str = payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ai-firewall-proxy")
+        .to_string();
 
     let inbound = state.pipeline.inspect(inspect_req).await;
     if inbound.verdict == Verdict::Blocked {
+        if matches!(
+            inbound.primary_category,
+            ThreatCategory::RestrictedTopic | ThreatCategory::OffTopic
+        ) {
+            let blocked_profile = resolve_request_profile(&state.db, &profile_header).await;
+            if blocked_profile.topic_policy.refusal_style == RefusalStyle::AssistantMessage {
+                return build_synthetic_refusal_response(
+                    &inbound,
+                    &blocked_profile.topic_policy,
+                    &model_str,
+                    is_stream,
+                );
+            }
+        }
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -897,27 +1183,16 @@ pub async fn chat_completions_proxy_handler(
                     "code": "prompt_blocked",
                     "event_id": inbound.event_id,
                     "primary_category": inbound.primary_category,
-                    "matched_signals": inbound.matched_signals
+                    "matched_signals": inbound.matched_signals,
+                    "topic_matches": inbound.topic_matches,
+                    "refusal_message": inbound.refusal_message
                 }
             })),
         )
             .into_response();
     }
 
-    let db_for_prof = state.db.clone();
-    let req_prof_name = profile_header.clone();
-    let resolved_profile = tokio::task::spawn_blocking(move || {
-        req_prof_name
-            .as_deref()
-            .and_then(|p| db_for_prof.get_profile(p).ok().flatten())
-            .unwrap_or_else(|| {
-                db_for_prof
-                    .get_active_profile()
-                    .unwrap_or_else(|_| RiskProfile::default_preset())
-            })
-    })
-    .await
-    .unwrap_or_else(|_| RiskProfile::default_preset());
+    let resolved_profile = resolve_request_profile(&state.db, &profile_header).await;
 
     if inbound.verdict == Verdict::Redacted
         && let Some(ref scrubbed_msgs) = inbound.redacted_messages
@@ -988,6 +1263,8 @@ pub async fn chat_completions_proxy_handler(
             }
         };
 
+        let mut topic_refusal_meta: Option<serde_json::Value> = None;
+
         if let Some(choices) = upstream_json
             .get_mut("choices")
             .and_then(|c| c.as_array_mut())
@@ -998,10 +1275,13 @@ pub async fn chat_completions_proxy_handler(
                         .get("content")
                         .and_then(|c| c.as_str())
                         .map(str::to_string)
-                        && let Err(resp) = inspect_and_redact_text_slot(
+                    {
+                        match inspect_and_redact_text_slot(
                             &state.pipeline,
                             text,
                             &profile_header,
+                            &resolved_profile,
+                            true,
                             dlp_mode_override,
                             &system_prompt,
                             &canary_tokens,
@@ -1009,8 +1289,15 @@ pub async fn chat_completions_proxy_handler(
                             "content",
                         )
                         .await
-                    {
-                        return *resp;
+                        {
+                            Ok(Some(meta)) => {
+                                if topic_refusal_meta.is_none() {
+                                    topic_refusal_meta = Some(meta);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(resp) => return *resp,
+                        }
                     }
 
                     if let Some(tool_calls) = msg_obj
@@ -1029,6 +1316,8 @@ pub async fn chat_completions_proxy_handler(
                                         &state.pipeline,
                                         fn_name,
                                         &profile_header,
+                                        &resolved_profile,
+                                        false,
                                         dlp_mode_override,
                                         &system_prompt,
                                         &canary_tokens,
@@ -1047,6 +1336,8 @@ pub async fn chat_completions_proxy_handler(
                                         &state.pipeline,
                                         fn_args,
                                         &profile_header,
+                                        &resolved_profile,
+                                        false,
                                         dlp_mode_override,
                                         &system_prompt,
                                         &canary_tokens,
@@ -1073,6 +1364,8 @@ pub async fn chat_completions_proxy_handler(
                                 &state.pipeline,
                                 fn_name,
                                 &profile_header,
+                                &resolved_profile,
+                                false,
                                 dlp_mode_override,
                                 &system_prompt,
                                 &canary_tokens,
@@ -1091,6 +1384,8 @@ pub async fn chat_completions_proxy_handler(
                                 &state.pipeline,
                                 fn_args,
                                 &profile_header,
+                                &resolved_profile,
+                                false,
                                 dlp_mode_override,
                                 &system_prompt,
                                 &canary_tokens,
@@ -1107,10 +1402,13 @@ pub async fn chat_completions_proxy_handler(
                         .get("text")
                         .and_then(|t| t.as_str())
                         .map(str::to_string)
-                    && let Err(resp) = inspect_and_redact_text_slot(
+                {
+                    match inspect_and_redact_text_slot(
                         &state.pipeline,
                         text,
                         &profile_header,
+                        &resolved_profile,
+                        true,
                         dlp_mode_override,
                         &system_prompt,
                         &canary_tokens,
@@ -1118,10 +1416,23 @@ pub async fn chat_completions_proxy_handler(
                         "text",
                     )
                     .await
-                {
-                    return *resp;
+                    {
+                        Ok(Some(meta)) => {
+                            if topic_refusal_meta.is_none() {
+                                topic_refusal_meta = Some(meta);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(resp) => return *resp,
+                    }
                 }
             }
+        }
+
+        if let Some(meta) = topic_refusal_meta
+            && let Some(obj) = upstream_json.as_object_mut()
+        {
+            obj.insert("firewall".to_string(), meta);
         }
 
         return (StatusCode::OK, Json(upstream_json)).into_response();
@@ -1146,6 +1457,10 @@ pub async fn chat_completions_proxy_handler(
         effective_dlp_mode,
         system_prompt,
         canary_tokens,
+        chars_since_last_topic_scan: 0,
+        pending_topic_semantic_scan: false,
+        emitted_any_text: false,
+        borderline_topic_hit: None,
     };
 
     let guarded_stream = futures_util::stream::unfold(sse_state, |mut st| async move {
@@ -1168,12 +1483,16 @@ pub async fn chat_completions_proxy_handler(
                             );
                             st.queue_termination_and_audit(
                                 "[oversized SSE line terminated]".to_string(),
+                                None,
                             );
                             break;
                         }
                         let line_bytes: Vec<u8> = st.raw_line_buf.drain(..=nl_pos).collect();
                         let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
                         st.process_sse_line(&line);
+                        if maybe_run_sse_topic_scan(&mut st).await || st.done {
+                            break;
+                        }
                     }
                     if !st.done && st.raw_line_buf.len() > MAX_SSE_LINE_BYTES {
                         st.raw_line_buf.clear();
@@ -1183,6 +1502,7 @@ pub async fn chat_completions_proxy_handler(
                         );
                         st.queue_termination_and_audit(
                             "[oversized SSE buffer terminated]".to_string(),
+                            None,
                         );
                     }
                 }
@@ -1192,8 +1512,10 @@ pub async fn chat_completions_proxy_handler(
                         let line = String::from_utf8_lossy(&rem);
                         st.process_sse_line(&line);
                     }
+                    let _ = maybe_run_sse_topic_scan(&mut st).await;
                     if !st.done && st.flush_pending() {
                         st.spawn_redaction_audit_if_needed();
+                        st.spawn_borderline_topic_audit_if_needed();
                     }
                     st.done = true;
                 }

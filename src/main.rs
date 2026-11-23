@@ -106,7 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 5. Initialize Linear-Time RegexSet Blacklist Engine (88 rules)
+    // 5. Initialize Linear-Time RegexSet Blacklist Engine (124 rules)
     let blacklist = Arc::new(
         BlacklistEngine::new()
             .map_err(|e| format!("Blacklist engine initialization failed: {}", e))?,
@@ -165,6 +165,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let pipeline = Arc::new(pipeline);
     pipeline.update_runtime_config(&config);
+
+    // 7b. Seed built-in topic packs from JSONL (cached in seed_embedding_cache) and load custom topics
+    let topic_seed_path = Path::new(&config.topic_packs_path);
+    if topic_seed_path.is_file() {
+        match pipeline
+            .topic_index()
+            .seed_from_jsonl_cached(topic_seed_path, &db, &vector_store)
+        {
+            Ok(count) => {
+                tracing::info!(
+                    "TopicIndex initialized with {} topic packs from '{}'",
+                    count,
+                    config.topic_packs_path
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed seeding topic packs from '{}': {}; loading existing DB topics",
+                    config.topic_packs_path,
+                    e
+                );
+                if let Err(load_err) = pipeline.topic_index().load_from_db(&db, &vector_store) {
+                    tracing::warn!("Failed loading topics from database: {}", load_err);
+                }
+            }
+        }
+    } else {
+        match pipeline.topic_index().load_from_db(&db, &vector_store) {
+            Ok(count) => {
+                tracing::info!("TopicIndex loaded {} topics from database", count);
+            }
+            Err(e) => {
+                tracing::warn!("Failed loading topics from database: {}", e);
+            }
+        }
+    }
 
     let is_loopback_host = matches!(
         config.host.trim().to_ascii_lowercase().as_str(),

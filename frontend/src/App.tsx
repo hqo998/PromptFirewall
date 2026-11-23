@@ -10,6 +10,7 @@ import { EventLogTable } from './components/EventLogTable';
 import { EventInspectorDrawer } from './components/EventInspectorDrawer';
 import { ReviewQueueView } from './components/ReviewQueueView';
 import { ProfileManager } from './components/ProfileManager';
+import { TopicManager } from './components/TopicManager';
 import { Playground } from './components/Playground';
 import { CorpusManager } from './components/CorpusManager';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -19,7 +20,7 @@ import { LoginGate } from './components/LoginGate';
 
 import { LogOut, RefreshCw, X } from 'lucide-react';
 
-type TabKey = 'dashboard' | 'review' | 'sessions' | 'playground' | 'profiles' | 'corpus' | 'settings';
+type TabKey = 'dashboard' | 'review' | 'sessions' | 'playground' | 'profiles' | 'topics' | 'corpus' | 'settings';
 
 const TAB_ROUTES: Record<TabKey, string> = {
   dashboard: '/dashboard',
@@ -27,6 +28,7 @@ const TAB_ROUTES: Record<TabKey, string> = {
   sessions: '/sessions',
   playground: '/playground',
   profiles: '/profiles',
+  topics: '/topics',
   corpus: '/corpus',
   settings: '/settings',
 };
@@ -37,6 +39,7 @@ const TAB_TITLES: Record<TabKey, string> = {
   sessions: 'Sessions',
   playground: 'Playground',
   profiles: 'Risk Profiles',
+  topics: 'Topic Policies',
   corpus: 'Vector Corpus',
   settings: 'Settings',
 };
@@ -47,6 +50,7 @@ function getInitialTab(): TabKey {
   if (path.startsWith('/sessions')) return 'sessions';
   if (path.startsWith('/playground')) return 'playground';
   if (path.startsWith('/profiles')) return 'profiles';
+  if (path.startsWith('/topics')) return 'topics';
   if (path.startsWith('/corpus')) return 'corpus';
   if (path.startsWith('/settings')) return 'settings';
   return 'dashboard';
@@ -356,6 +360,14 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
+            className={`nav-tab-btn ${activeTab === 'topics' ? 'active' : ''}`}
+            aria-current={activeTab === 'topics' ? 'page' : undefined}
+            onClick={() => navigateTab('topics')}
+          >
+            Topics
+          </button>
+          <button
+            type="button"
             className={`nav-tab-btn ${activeTab === 'corpus' ? 'active' : ''}`}
             aria-current={activeTab === 'corpus' ? 'page' : undefined}
             onClick={() => navigateTab('corpus')}
@@ -510,6 +522,8 @@ export const App: React.FC = () => {
             onProfileActivated={handleProfileActivated}
           />
         )}
+
+        {activeTab === 'topics' && <TopicManager />}
 
         {activeTab === 'corpus' && <CorpusManager />}
 

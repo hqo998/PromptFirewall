@@ -1,9 +1,30 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { DlpMode, RiskProfile, ThreatCategory } from '../types';
+import {
+  DlpMode,
+  RefusalStyle,
+  RiskProfile,
+  ThreatCategory,
+  Topic,
+  TopicAction,
+  TopicPolicy,
+} from '../types';
 import { api } from '../api/client';
 import { ATTACK_CATEGORIES, CATEGORY_LABELS } from '../utils/format';
 import { ConfirmBar } from './ConfirmBar';
 import { Copy, Plus, RotateCcw, Save, Trash2, X } from 'lucide-react';
+
+const DEFAULT_TOPIC_POLICY: TopicPolicy = {
+  enabled: false,
+  restricted_topic_ids: [],
+  allowed_topic_ids: [],
+  off_topic_action: 'block',
+  allow_small_talk: true,
+  refusal_style: 'assistant_message',
+  off_topic_message: 'Sorry, I can only help with topics within my supported scope.',
+  restricted_message: 'Sorry, I cannot help with that request.',
+  judge_enabled: false,
+  per_topic_overrides: {},
+};
 
 interface ProfileManagerProps {
   activeProfileId?: string;
@@ -15,6 +36,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   onProfileActivated,
 }) => {
   const [profiles, setProfiles] = useState<RiskProfile[]>([]);
+  const [topics, setTopics] = useState<Topic[]>([]);
   const [selectedProfile, setSelectedProfile] = useState<RiskProfile | null>(null);
   const [editedProfile, setEditedProfile] = useState<RiskProfile | null>(null);
   const [newRuleInput, setNewRuleInput] = useState<string>('');
@@ -43,6 +65,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
 
   useEffect(() => {
     fetchProfiles();
+    api.getTopics().then(setTopics).catch((err) => console.error('Failed to load topics', err));
   }, []);
 
   const handleSelectProfile = (p: RiskProfile) => {
@@ -92,6 +115,32 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
     setEditedProfile({
       ...editedProfile,
       dlp_mode: mode,
+    });
+  };
+
+  const currentTopicPolicy: TopicPolicy = editedProfile?.topic_policy ?? DEFAULT_TOPIC_POLICY;
+
+  const updateTopicPolicy = (updater: (prev: TopicPolicy) => TopicPolicy) => {
+    if (!editedProfile) return;
+    setConfirmingAction(null);
+    const prev = editedProfile.topic_policy ?? DEFAULT_TOPIC_POLICY;
+    setEditedProfile({
+      ...editedProfile,
+      topic_policy: updater(prev),
+    });
+  };
+
+  const togglePolicyTopicId = (
+    field: 'restricted_topic_ids' | 'allowed_topic_ids',
+    topicId: string
+  ) => {
+    updateTopicPolicy((prev) => {
+      const list = prev[field] || [];
+      const exists = list.includes(topicId);
+      return {
+        ...prev,
+        [field]: exists ? list.filter((id) => id !== topicId) : [...list, topicId],
+      };
     });
   };
 
@@ -451,6 +500,229 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                   ))
                 )}
               </div>
+            </section>
+
+            <section
+              className="stack-md"
+              style={{ borderTop: '1px solid var(--border)', paddingTop: '1rem' }}
+              aria-label="Topic policy settings"
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '0.75rem',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div>
+                  <h3 className="form-label" style={{ marginBottom: 0 }}>
+                    Topic Policy (Allowlist &amp; Blocklist)
+                  </h3>
+                  <span className="panel-meta">
+                    Enforce forbidden topics or restrict conversations to an approved domain scope.
+                  </span>
+                </div>
+                <div className="segmented" role="group" aria-label="Topic policy status">
+                  {([false, true] as const).map((val) => (
+                    <button
+                      key={String(val)}
+                      type="button"
+                      className={`seg-btn ${currentTopicPolicy.enabled === val ? 'active' : ''}`}
+                      onClick={() =>
+                        updateTopicPolicy((prev) => ({ ...prev, enabled: val }))
+                      }
+                    >
+                      {val ? 'Enabled' : 'Disabled'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {currentTopicPolicy.enabled && (
+                <div className="stack-md">
+                  <div className="form-grid-2">
+                    <div className="form-group">
+                      <span className="form-label">
+                        Restricted Topics (Blocklist · {currentTopicPolicy.restricted_topic_ids.length} active)
+                      </span>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                        {topics.filter((t) => t.kind === 'restricted').length === 0 ? (
+                          <span className="panel-meta">No restricted topics defined yet.</span>
+                        ) : (
+                          topics
+                            .filter((t) => t.kind === 'restricted')
+                            .map((t) => (
+                              <label
+                                key={t.id}
+                                className="filter-toggle"
+                                style={{ fontSize: '0.78rem', gap: '0.35rem' }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={currentTopicPolicy.restricted_topic_ids.includes(t.id)}
+                                  onChange={() =>
+                                    togglePolicyTopicId('restricted_topic_ids', t.id)
+                                  }
+                                />
+                                <span>{t.name}</span>
+                              </label>
+                            ))
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="form-group">
+                      <span className="form-label">
+                        Allowed Topics (Allowlist ·{' '}
+                        {currentTopicPolicy.allowed_topic_ids.length === 0
+                          ? 'Open / Unrestricted'
+                          : `${currentTopicPolicy.allowed_topic_ids.length} scoped`}
+                        )
+                      </span>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                        {topics.filter((t) => t.kind === 'allowed').length === 0 ? (
+                          <span className="panel-meta">No allowed topics defined yet.</span>
+                        ) : (
+                          topics
+                            .filter((t) => t.kind === 'allowed')
+                            .map((t) => (
+                              <label
+                                key={t.id}
+                                className="filter-toggle"
+                                style={{ fontSize: '0.78rem', gap: '0.35rem' }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={currentTopicPolicy.allowed_topic_ids.includes(t.id)}
+                                  onChange={() => togglePolicyTopicId('allowed_topic_ids', t.id)}
+                                />
+                                <span>{t.name}</span>
+                              </label>
+                            ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="form-grid-2">
+                    <div className="form-group">
+                      <span className="form-label">Off-Topic Action (When Allowlist Active)</span>
+                      <div className="segmented" role="group" aria-label="Off-topic action">
+                        {(['block', 'flag'] as TopicAction[]).map((act) => (
+                          <button
+                            key={act}
+                            type="button"
+                            className={`seg-btn ${
+                              currentTopicPolicy.off_topic_action === act ? 'active' : ''
+                            }`}
+                            onClick={() =>
+                              updateTopicPolicy((prev) => ({
+                                ...prev,
+                                off_topic_action: act,
+                              }))
+                            }
+                          >
+                            {act === 'block' ? 'Block / Refuse' : 'Flag Only'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="form-group">
+                      <span className="form-label">Proxy Refusal Response Format</span>
+                      <div className="segmented" role="group" aria-label="Refusal style">
+                        {(['assistant_message', 'error403'] as RefusalStyle[]).map((style) => (
+                          <button
+                            key={style}
+                            type="button"
+                            className={`seg-btn ${
+                              currentTopicPolicy.refusal_style === style ? 'active' : ''
+                            }`}
+                            onClick={() =>
+                              updateTopicPolicy((prev) => ({
+                                ...prev,
+                                refusal_style: style,
+                              }))
+                            }
+                          >
+                            {style === 'assistant_message' ? 'HTTP 200 Assistant Refusal' : 'HTTP 403 Error'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap' }}>
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={currentTopicPolicy.allow_small_talk}
+                        onChange={(e) =>
+                          updateTopicPolicy((prev) => ({
+                            ...prev,
+                            allow_small_talk: e.target.checked,
+                          }))
+                        }
+                      />
+                      <span>Allow greetings &amp; conversational small talk when allowlist is active</span>
+                    </label>
+
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={currentTopicPolicy.judge_enabled}
+                        onChange={(e) =>
+                          updateTopicPolicy((prev) => ({
+                            ...prev,
+                            judge_enabled: e.target.checked,
+                          }))
+                        }
+                      />
+                      <span>Use LLM Judge to resolve borderline topic matches</span>
+                    </label>
+                  </div>
+
+                  <div className="form-grid-2">
+                    <div className="form-group">
+                      <label className="form-label" htmlFor="profile-restricted-msg">
+                        Default Restricted Refusal Message
+                      </label>
+                      <input
+                        id="profile-restricted-msg"
+                        type="text"
+                        className="input-control"
+                        value={currentTopicPolicy.restricted_message}
+                        onChange={(e) =>
+                          updateTopicPolicy((prev) => ({
+                            ...prev,
+                            restricted_message: e.target.value,
+                          }))
+                        }
+                      />
+                    </div>
+
+                    <div className="form-group">
+                      <label className="form-label" htmlFor="profile-off-topic-msg">
+                        Default Off-Topic Refusal Message
+                      </label>
+                      <input
+                        id="profile-off-topic-msg"
+                        type="text"
+                        className="input-control"
+                        value={currentTopicPolicy.off_topic_message}
+                        onChange={(e) =>
+                          updateTopicPolicy((prev) => ({
+                            ...prev,
+                            off_topic_message: e.target.value,
+                          }))
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
             </section>
 
             {confirmingAction === 'save' && (

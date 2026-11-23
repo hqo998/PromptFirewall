@@ -29,7 +29,7 @@ pub fn sha256_hex(text: &str) -> String {
     out
 }
 
-fn normalize_l2(v: &mut [f32]) {
+pub fn normalize_l2(v: &mut [f32]) {
     let norm_sq: f32 = v.iter().map(|x| x * x).sum();
     if norm_sq > 0.0 {
         let inv = norm_sq.sqrt().recip();
@@ -39,7 +39,7 @@ fn normalize_l2(v: &mut [f32]) {
     }
 }
 
-fn dot_product_normalized(a: &[f32], b: &[f32]) -> f32 {
+pub fn dot_product_normalized(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }
@@ -353,9 +353,13 @@ impl VectorStore {
                 .map_err(|e| VectorStoreError::LockError(format!("Model lock poisoned: {}", e)))?,
         };
 
-        let res = model
+        let mut res = model
             .embed(texts, None)
             .map_err(|e| VectorStoreError::FastEmbed(format!("Batch embedding failed: {}", e)))?;
+
+        for emb in &mut res {
+            normalize_l2(emb);
+        }
 
         Ok(res)
     }

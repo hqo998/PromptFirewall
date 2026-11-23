@@ -71,12 +71,12 @@ In addition to the opaque-box Python E2E suite, the repository maintains Rust un
 
 | Suite | File | Scope |
 |---|---|---|
-| Crate Unit Tests | `src/lib.rs` (30 tests) | Config, models, classifier logits/cache, DLP/Luhn/IBAN/output guards, session tracker & chat anchor keys |
-| API & Proxy Integration | `tests/api_test.rs` (30 tests) | REST routes, Bearer auth, OpenAI `/v1/chat/completions` + `/v1/models` proxy, SSE guard/redaction, sessions, runtime settings |
+| Crate Unit Tests | `src/` (`src/lib.rs`, 38 tests) | Config, crypto, models, rate limiter, SSRF, telemetry, classifier logits/cache, normalizer, blacklist, DLP/Luhn/IBAN/output guards, session tracker & chat anchor keys |
+| API & Proxy Integration | `tests/api_test.rs` (35 tests) | REST routes, split auth & cookies, SSRF/encryption, OpenAI `/v1/chat/completions` + `/v1/models` proxy, SSE guard/redaction, sessions, runtime settings, `/metrics` |
 | Normalizer Suite | `tests/normalizer_test.rs` (20 tests) | NFKC, invisible/bidi stripping, homoglyphs, leetspeak, URL/HTML/Hex/Base64/Decimal ASCII, scatter collapse, multi-pass bounds |
-| Database Suite | `tests/db_test.rs` (13 tests) | SQLite WAL initialization, migrations (`dlp_mode`, `prompt_category`), profile CRUD, event filtering/sorting, settings, review loop |
-| Vector Store Suite | `tests/vector_store_test.rs` (9 tests) | FastEmbed pre-warming, LRU cache, UTF-8 chunking, benign suppression, dynamic DB vectors (expects local `data/attack_corpus.jsonl`) |
-| Blacklist Suite | `tests/blacklist_test.rs` (7 tests) | All 124 `RegexSet` rules across 11 categories, `TYPO-OVERRIDE`, muting, category weight scaling |
+| Database Suite | `tests/db_test.rs` (16 tests) | SQLite WAL initialization, read/write pool stress, pruning, migrations (`dlp_mode`, `prompt_category`), profile CRUD, event filtering/sorting, settings, review loop |
+| Vector Store Suite | `tests/vector_store_test.rs` (10 tests) | FastEmbed pre-warming, LRU cache, SQLite seed cache, UTF-8 chunking, benign suppression, dynamic DB vectors (expects local `data/attack_corpus.jsonl`) |
+| Blacklist Suite | `tests/blacklist_test.rs` (8 tests) | All 124 `RegexSet` rules across 11 categories, `TYPO-OVERRIDE`, muting, category weight scaling |
 | Corpus Suite | `tests/prompt_injection_corpus_test.rs` (2 tests) | Benign control pass rate & injection category coverage (expects local `data/attack_corpus.jsonl`) |
 | Heavyweight Classifier | `tests/classifier_heavy_test.rs` (1 `#[ignore]` test) | End-to-end DeBERTa ONNX classification coexisting with `VectorStore` (`cargo test --test classifier_heavy_test -- --ignored --nocapture`) |
 

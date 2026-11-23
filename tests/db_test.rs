@@ -141,6 +141,8 @@ fn test_security_events_persistence_and_filtering() {
         profile_name: "default".to_string(),
         latency_ms: 12.5,
         created_at: "2026-11-14T10:00:00Z".to_string(),
+        topic_matches: vec![],
+        refusal_message: None,
     };
 
     let event_passed = SecurityEvent {
@@ -161,6 +163,8 @@ fn test_security_events_persistence_and_filtering() {
         profile_name: "default".to_string(),
         latency_ms: 8.2,
         created_at: "2026-11-14T10:05:00Z".to_string(),
+        topic_matches: vec![],
+        refusal_message: None,
     };
 
     db.insert_event(&event_blocked).expect("insert blocked event");
@@ -232,6 +236,8 @@ fn test_rule_stats_tracking() {
         profile_name: "default".to_string(),
         latency_ms: 10.0,
         created_at: "2026-11-14T11:00:00Z".to_string(),
+        topic_matches: vec![],
+        refusal_message: None,
     };
 
     db.insert_event(&event).expect("insert event");
@@ -277,6 +283,8 @@ fn test_review_event_false_positive_loop() {
         profile_name: "default".to_string(),
         latency_ms: 15.0,
         created_at: "2026-11-14T12:00:00Z".to_string(),
+        topic_matches: vec![],
+        refusal_message: None,
     };
 
     db.insert_event(&event).expect("insert event");
@@ -346,6 +354,8 @@ fn test_metrics_summary() {
             profile_name: "default".to_string(),
             latency_ms: 10.0 * (i as f64), // 10, 20, 30
             created_at: format!("2026-11-14T13:0{}:00Z", i),
+            topic_matches: vec![],
+            refusal_message: None,
         };
         db.insert_event(&ev).expect("insert");
     }
@@ -369,6 +379,8 @@ fn test_metrics_summary() {
             profile_name: "default".to_string(),
             latency_ms: 40.0 * (i as f64), // 40, 80
             created_at: format!("2026-11-14T13:1{}:00Z", i),
+            topic_matches: vec![],
+            refusal_message: None,
         };
         db.insert_event(&ev).expect("insert");
     }
@@ -535,6 +547,8 @@ fn test_insert_event_redacts_secrets_when_verdict_is_redacted() {
         profile_name: "strict_enterprise".to_string(),
         latency_ms: 4.2,
         created_at: "2026-11-18T12:00:00Z".to_string(),
+        topic_matches: vec![],
+        refusal_message: None,
     };
 
     db.insert_event(&event).expect("insert redacted event");
@@ -573,6 +587,8 @@ fn test_filter_events_by_prompt_category() {
             profile_name: "default".to_string(),
             latency_ms: 5.0,
             created_at: format!("2026-11-18T12:0{}:00Z", idx),
+            topic_matches: vec![],
+            refusal_message: None,
         };
         db.insert_event(&ev).expect("insert event");
     }
@@ -659,6 +675,8 @@ fn make_sample_event(id: &str, verdict: Verdict, created_at: &str) -> SecurityEv
         profile_name: "default".to_string(),
         latency_ms: 2.5,
         created_at: created_at.to_string(),
+        topic_matches: vec![],
+        refusal_message: None,
     }
 }
 

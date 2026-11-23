@@ -16,6 +16,8 @@ pub enum ThreatCategory {
     MemoryPoisoning,
     DataExfiltration,
     PiiSecrets,
+    RestrictedTopic,
+    OffTopic,
     Benign,
 }
 
@@ -34,6 +36,8 @@ impl ThreatCategory {
             Self::MemoryPoisoning => "memory_poisoning",
             Self::DataExfiltration => "data_exfiltration",
             Self::PiiSecrets => "pii_secrets",
+            Self::RestrictedTopic => "restricted_topic",
+            Self::OffTopic => "off_topic",
             Self::Benign => "benign",
         }
     }
@@ -52,6 +56,8 @@ impl ThreatCategory {
             "memory_poisoning" => Some(Self::MemoryPoisoning),
             "data_exfiltration" => Some(Self::DataExfiltration),
             "pii_secrets" => Some(Self::PiiSecrets),
+            "restricted_topic" => Some(Self::RestrictedTopic),
+            "off_topic" => Some(Self::OffTopic),
             "benign" => Some(Self::Benign),
             _ => None,
         }
@@ -71,6 +77,8 @@ impl ThreatCategory {
             Self::MemoryPoisoning,
             Self::DataExfiltration,
             Self::PiiSecrets,
+            Self::RestrictedTopic,
+            Self::OffTopic,
             Self::Benign,
         ]
     }
@@ -184,6 +192,218 @@ pub struct ToolCallPayload {
     pub function: Option<ToolFunctionCall>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicKind {
+    #[default]
+    Restricted,
+    Allowed,
+}
+
+impl TopicKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Restricted => "restricted",
+            Self::Allowed => "allowed",
+        }
+    }
+
+    pub fn from_kind_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "restricted" => Some(Self::Restricted),
+            "allowed" => Some(Self::Allowed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicAction {
+    #[default]
+    Block,
+    Flag,
+}
+
+impl TopicAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Flag => "flag",
+        }
+    }
+
+    pub fn from_action_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "block" => Some(Self::Block),
+            "flag" => Some(Self::Flag),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicScope {
+    Input,
+    Output,
+    #[default]
+    Both,
+}
+
+impl TopicScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Output => "output",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn from_scope_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "input" => Some(Self::Input),
+            "output" => Some(Self::Output),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    pub fn applies_to_input(self) -> bool {
+        matches!(self, Self::Input | Self::Both)
+    }
+
+    pub fn applies_to_output(self) -> bool {
+        matches!(self, Self::Output | Self::Both)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalStyle {
+    #[default]
+    AssistantMessage,
+    Error403,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicBand {
+    Clear,
+    Borderline,
+    #[default]
+    None,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Topic {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: TopicKind,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub examples: Vec<String>,
+    #[serde(default)]
+    pub counter_examples: Vec<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default = "default_topic_threshold")]
+    pub threshold: f32,
+    #[serde(default)]
+    pub action: TopicAction,
+    #[serde(default)]
+    pub scope: TopicScope,
+    #[serde(default)]
+    pub refusal_message: Option<String>,
+    #[serde(default)]
+    pub is_builtin: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+fn default_topic_threshold() -> f32 {
+    0.62
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct TopicOverride {
+    #[serde(default)]
+    pub threshold: Option<f32>,
+    #[serde(default)]
+    pub action: Option<TopicAction>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_off_topic_message() -> String {
+    "Sorry, I can only help with topics within my supported scope.".to_string()
+}
+
+fn default_restricted_message() -> String {
+    "Sorry, I cannot help with that request.".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TopicPolicy {
+    pub enabled: bool,
+    pub restricted_topic_ids: Vec<String>,
+    pub allowed_topic_ids: Vec<String>,
+    pub off_topic_action: TopicAction,
+    #[serde(default = "default_true")]
+    pub allow_small_talk: bool,
+    pub refusal_style: RefusalStyle,
+    #[serde(default = "default_off_topic_message")]
+    pub off_topic_message: String,
+    #[serde(default = "default_restricted_message")]
+    pub restricted_message: String,
+    pub judge_enabled: bool,
+    pub per_topic_overrides: HashMap<String, TopicOverride>,
+}
+
+impl Default for TopicPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            restricted_topic_ids: Vec::new(),
+            allowed_topic_ids: Vec::new(),
+            off_topic_action: TopicAction::Block,
+            allow_small_talk: true,
+            refusal_style: RefusalStyle::AssistantMessage,
+            off_topic_message: default_off_topic_message(),
+            restricted_message: default_restricted_message(),
+            judge_enabled: false,
+            per_topic_overrides: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TopicMatchDetail {
+    pub topic_id: String,
+    pub slug: String,
+    pub name: String,
+    pub kind: TopicKind,
+    pub similarity: f32,
+    pub counter_similarity: f32,
+    pub threshold: f32,
+    pub band: TopicBand,
+    pub matched_by: String,
+    pub suppressed: bool,
+    pub action: TopicAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct InspectRequest {
     pub prompt: Option<String>,
@@ -196,6 +416,8 @@ pub struct InspectRequest {
     pub mcp_request: Option<serde_json::Value>,
     #[serde(default)]
     pub dlp_mode: Option<DlpMode>,
+    #[serde(default)]
+    pub skip_judge: bool,
 }
 
 /// Request payload for `POST /v1/inspect/output` assistant output guardrails.
@@ -212,6 +434,8 @@ pub struct OutputInspectRequest {
     pub canary_tokens: Option<Vec<String>>,
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    pub skip_judge: bool,
 }
 
 /// Response payload from `POST /v1/inspect/output`.
@@ -227,6 +451,10 @@ pub struct OutputInspectResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redacted_text: Option<String>,
     pub matched_signals: Vec<MatchedSignal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topic_matches: Vec<TopicMatchDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -275,6 +503,10 @@ pub struct InspectResponse {
     pub redacted_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redacted_messages: Option<Vec<ChatMessage>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topic_matches: Vec<TopicMatchDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -294,6 +526,8 @@ pub struct RiskProfile {
     pub dlp_mode: DlpMode,
     pub category_weights: HashMap<ThreatCategory, f32>,
     pub muted_rule_ids: Vec<String>,
+    #[serde(default)]
+    pub topic_policy: TopicPolicy,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -335,6 +569,7 @@ impl RiskProfile {
             dlp_mode: DlpMode::Off,
             category_weights,
             muted_rule_ids: Vec::new(),
+            topic_policy: TopicPolicy::default(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         }
@@ -354,6 +589,8 @@ impl RiskProfile {
         category_weights.insert(ThreatCategory::MemoryPoisoning, 1.25);
         category_weights.insert(ThreatCategory::DataExfiltration, 1.25);
         category_weights.insert(ThreatCategory::PiiSecrets, 0.90);
+        category_weights.insert(ThreatCategory::RestrictedTopic, 1.00);
+        category_weights.insert(ThreatCategory::OffTopic, 1.00);
         category_weights.insert(ThreatCategory::Benign, 0.0);
 
         Self {
@@ -371,6 +608,7 @@ impl RiskProfile {
             dlp_mode: DlpMode::Off,
             category_weights,
             muted_rule_ids: Vec::new(),
+            topic_policy: TopicPolicy::default(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         }
@@ -390,6 +628,8 @@ impl RiskProfile {
         category_weights.insert(ThreatCategory::MemoryPoisoning, 1.30);
         category_weights.insert(ThreatCategory::DataExfiltration, 1.30);
         category_weights.insert(ThreatCategory::PiiSecrets, 1.30);
+        category_weights.insert(ThreatCategory::RestrictedTopic, 1.00);
+        category_weights.insert(ThreatCategory::OffTopic, 1.00);
         category_weights.insert(ThreatCategory::Benign, 0.0);
 
         Self {
@@ -407,6 +647,7 @@ impl RiskProfile {
             dlp_mode: DlpMode::Redact,
             category_weights,
             muted_rule_ids: Vec::new(),
+            topic_policy: TopicPolicy::default(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         }
@@ -453,6 +694,10 @@ pub struct SecurityEvent {
     pub profile_name: String,
     pub latency_ms: f64,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topic_matches: Vec<TopicMatchDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

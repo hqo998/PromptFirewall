@@ -97,6 +97,11 @@ pub struct Config {
     pub upstream_llm_url: Option<String>,
     pub upstream_llm_api_key: Option<String>,
     pub upstream_timeout_ms: u64,
+    pub topic_packs_path: String,
+    pub topic_judge_url: Option<String>,
+    pub topic_judge_api_key: Option<String>,
+    pub topic_judge_model: String,
+    pub topic_judge_timeout_ms: u64,
 }
 
 impl Default for Config {
@@ -143,6 +148,11 @@ impl Default for Config {
             upstream_llm_url: None,
             upstream_llm_api_key: None,
             upstream_timeout_ms: 30000,
+            topic_packs_path: "data/topic_packs.jsonl".to_string(),
+            topic_judge_url: None,
+            topic_judge_api_key: None,
+            topic_judge_model: "gpt-4o-mini".to_string(),
+            topic_judge_timeout_ms: 1500,
         }
     }
 }
@@ -282,6 +292,25 @@ impl Config {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(default.upstream_timeout_ms);
+        let topic_packs_path = env::var("TOPIC_PACKS_PATH").unwrap_or(default.topic_packs_path);
+        let topic_judge_url = env::var("TOPIC_JUDGE_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        let topic_judge_api_key = env::var("TOPIC_JUDGE_API_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty());
+        let topic_judge_model = env::var("TOPIC_JUDGE_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default.topic_judge_model);
+        let topic_judge_timeout_ms = env::var("TOPIC_JUDGE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .map(|v| v.clamp(100, 30_000))
+            .unwrap_or(default.topic_judge_timeout_ms);
 
         Self {
             host,
@@ -325,6 +354,35 @@ impl Config {
             upstream_llm_url,
             upstream_llm_api_key,
             upstream_timeout_ms,
+            topic_packs_path,
+            topic_judge_url,
+            topic_judge_api_key,
+            topic_judge_model,
+            topic_judge_timeout_ms,
+        }
+    }
+
+    fn decrypt_setting_secret(&self, raw: &str, key_name: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("enc:v1:") {
+            match self
+                .settings_encryption_key
+                .as_deref()
+                .ok_or_else(|| "SETTINGS_ENCRYPTION_KEY is not configured".to_string())
+                .and_then(SecretBox::from_env_str)
+                .and_then(|sb| sb.decrypt(trimmed))
+            {
+                Ok(plain) => Some(plain),
+                Err(e) => {
+                    tracing::error!("Failed decrypting persisted {}: {}", key_name, e);
+                    None
+                }
+            }
+        } else {
+            Some(trimmed.to_string())
         }
     }
 
@@ -364,32 +422,32 @@ impl Config {
             self.upstream_llm_url = if trimmed.is_empty() { None } else { Some(trimmed) };
         }
         if let Some(v) = overrides.get("upstream_llm_api_key") {
-            let trimmed = v.trim();
-            if trimmed.is_empty() {
-                self.upstream_llm_api_key = None;
-            } else if trimmed.starts_with("enc:v1:") {
-                match self
-                    .settings_encryption_key
-                    .as_deref()
-                    .ok_or_else(|| "SETTINGS_ENCRYPTION_KEY is not configured".to_string())
-                    .and_then(SecretBox::from_env_str)
-                    .and_then(|sb| sb.decrypt(trimmed))
-                {
-                    Ok(plain) => self.upstream_llm_api_key = Some(plain),
-                    Err(e) => {
-                        tracing::error!("Failed decrypting persisted upstream_llm_api_key: {}", e);
-                        self.upstream_llm_api_key = None;
-                    }
-                }
-            } else {
-                self.upstream_llm_api_key = Some(trimmed.to_string());
-            }
+            self.upstream_llm_api_key = self.decrypt_setting_secret(v, "upstream_llm_api_key");
         }
         if let Some(v) = overrides.get("upstream_timeout_ms")
             && let Ok(parsed) = v.parse::<u64>()
             && parsed > 0
         {
             self.upstream_timeout_ms = parsed.clamp(500, 300_000);
+        }
+        if let Some(v) = overrides.get("topic_judge_url") {
+            let trimmed = v.trim().trim_end_matches('/').to_string();
+            self.topic_judge_url = if trimmed.is_empty() { None } else { Some(trimmed) };
+        }
+        if let Some(v) = overrides.get("topic_judge_api_key") {
+            self.topic_judge_api_key = self.decrypt_setting_secret(v, "topic_judge_api_key");
+        }
+        if let Some(v) = overrides.get("topic_judge_model") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.topic_judge_model = trimmed.to_string();
+            }
+        }
+        if let Some(v) = overrides.get("topic_judge_timeout_ms")
+            && let Ok(parsed) = v.parse::<u64>()
+            && parsed > 0
+        {
+            self.topic_judge_timeout_ms = parsed.clamp(100, 30_000);
         }
     }
 }
@@ -416,6 +474,11 @@ pub struct RuntimeSettingsPatch {
     pub upstream_llm_api_key: Option<String>,
     pub clear_upstream_api_key: Option<bool>,
     pub upstream_timeout_ms: Option<u64>,
+    pub topic_judge_url: Option<String>,
+    pub topic_judge_api_key: Option<String>,
+    pub clear_topic_judge_api_key: Option<bool>,
+    pub topic_judge_model: Option<String>,
+    pub topic_judge_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -446,6 +509,11 @@ pub struct RuntimeSettingsView {
     pub has_upstream_api_key: bool,
     pub upstream_llm_api_key_masked: Option<String>,
     pub upstream_timeout_ms: u64,
+    pub topic_judge_url: Option<String>,
+    pub has_topic_judge_api_key: bool,
+    pub topic_judge_api_key_masked: Option<String>,
+    pub topic_judge_model: String,
+    pub topic_judge_timeout_ms: u64,
     pub has_overrides: bool,
     pub read_only: ReadOnlySystemInfo,
 }

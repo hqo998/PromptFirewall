@@ -11,7 +11,111 @@ export type ThreatCategory =
   | 'memory_poisoning'
   | 'data_exfiltration'
   | 'pii_secrets'
+  | 'restricted_topic'
+  | 'off_topic'
   | 'benign';
+
+export type TopicKind = 'restricted' | 'allowed';
+export type TopicAction = 'block' | 'flag';
+export type TopicScope = 'input' | 'output' | 'both';
+export type RefusalStyle = 'assistant_message' | 'error403';
+export type TopicBand = 'clear' | 'borderline' | 'none';
+
+export interface Topic {
+  id: string;
+  slug: string;
+  name: string;
+  kind: TopicKind;
+  description: string;
+  examples: string[];
+  counter_examples: string[];
+  keywords: string[];
+  threshold: number;
+  action: TopicAction;
+  scope: TopicScope;
+  refusal_message?: string | null;
+  is_builtin: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TopicPayload {
+  id?: string;
+  slug?: string;
+  name?: string;
+  kind?: TopicKind;
+  description?: string;
+  examples?: string[];
+  counter_examples?: string[];
+  keywords?: string[];
+  threshold?: number;
+  action?: TopicAction;
+  scope?: TopicScope;
+  refusal_message?: string | null;
+}
+
+export interface TopicOverride {
+  threshold?: number;
+  action?: TopicAction;
+}
+
+export interface TopicPolicy {
+  enabled: boolean;
+  restricted_topic_ids: string[];
+  allowed_topic_ids: string[];
+  off_topic_action: TopicAction;
+  allow_small_talk: boolean;
+  refusal_style: RefusalStyle;
+  off_topic_message: string;
+  restricted_message: string;
+  judge_enabled: boolean;
+  per_topic_overrides: Record<string, TopicOverride>;
+}
+
+export interface TopicMatchDetail {
+  topic_id: string;
+  slug: string;
+  name: string;
+  kind: TopicKind;
+  similarity: number;
+  counter_similarity: number;
+  threshold: number;
+  band: TopicBand;
+  matched_by: string;
+  suppressed: boolean;
+  action: TopicAction;
+  judge_verdict?: string | null;
+  judge_reason?: string | null;
+}
+
+export interface TopicTestRequest {
+  text: string;
+  profile?: string;
+  direction?: TopicScope;
+  use_judge?: boolean;
+}
+
+export interface TopicTestResponse {
+  text: string;
+  normalized_text: string;
+  obfuscation_flags: string[];
+  profile_used: string;
+  policy_enabled: boolean;
+  direction: TopicScope;
+  effective_verdict: Verdict;
+  flagged_for_review: boolean;
+  primary_category: ThreatCategory;
+  refusal_message?: string | null;
+  matched_topics: TopicMatchDetail[];
+  topic_scores: TopicMatchDetail[];
+}
+
+export interface TopicImportResponse {
+  imported: number;
+  updated: number;
+  skipped: number;
+  topics: Topic[];
+}
 
 export type Verdict = 'PASSED' | 'BLOCKED' | 'REDACTED';
 
@@ -72,6 +176,8 @@ export interface SecurityEvent {
   normalization_flags?: string[];
   matched_signals: MatchedSignal[];
   vector_matches: VectorMatch[];
+  topic_matches?: TopicMatchDetail[];
+  refusal_message?: string | null;
 }
 
 export interface RiskProfile {
@@ -89,6 +195,7 @@ export interface RiskProfile {
   category_weights: Record<ThreatCategory, number>;
   muted_rule_ids: string[];
   dlp_mode?: DlpMode;
+  topic_policy?: TopicPolicy;
 }
 
 export interface CategoryMetric {
@@ -139,6 +246,7 @@ export interface InspectRequest {
   messages?: Array<{ role: string; content: string }>;
   profile?: string;
   dlp_mode?: DlpMode;
+  skip_judge?: boolean;
 }
 
 export interface InspectResponse {
@@ -156,6 +264,8 @@ export interface InspectResponse {
   vector_matches: VectorMatch[];
   redacted_prompt?: string | null;
   redacted_messages?: Array<{ role: string; content: string }> | null;
+  topic_matches?: TopicMatchDetail[];
+  refusal_message?: string | null;
 }
 
 export interface OutputInspectRequest {
@@ -164,6 +274,7 @@ export interface OutputInspectRequest {
   dlp_mode?: DlpMode;
   system_prompt?: string;
   canary_tokens?: string[];
+  skip_judge?: boolean;
 }
 
 export interface OutputInspectResponse {
@@ -177,6 +288,8 @@ export interface OutputInspectResponse {
   latency_ms: number;
   redacted_text?: string | null;
   matched_signals: MatchedSignal[];
+  topic_matches?: TopicMatchDetail[];
+  refusal_message?: string | null;
 }
 
 export interface AuthSessionStatus {
@@ -211,6 +324,11 @@ export interface RuntimeSettingsView {
   has_upstream_api_key: boolean;
   upstream_llm_api_key_masked: string | null;
   upstream_timeout_ms: number;
+  topic_judge_url?: string | null;
+  has_topic_judge_api_key: boolean;
+  topic_judge_api_key_masked?: string | null;
+  topic_judge_model: string;
+  topic_judge_timeout_ms: number;
   has_overrides: boolean;
   read_only: ReadOnlySystemInfo;
 }
@@ -226,6 +344,11 @@ export interface RuntimeSettingsPatch {
   upstream_llm_api_key?: string;
   clear_upstream_api_key?: boolean;
   upstream_timeout_ms?: number;
+  topic_judge_url?: string;
+  topic_judge_api_key?: string;
+  clear_topic_judge_api_key?: boolean;
+  topic_judge_model?: string;
+  topic_judge_timeout_ms?: number;
 }
 
 export interface UpstreamProbeResult {
@@ -241,6 +364,12 @@ export interface ReviewEventRequest {
   notes?: string;
   mute_rule_id?: string;
   add_vector_anchor?: boolean;
+  adjust_category_weight?: {
+    category: ThreatCategory;
+    new_weight: number;
+  };
+  add_topic_counter_example?: string;
+  add_topic_example?: string;
 }
 
 export type ReviewActionRequest = ReviewEventRequest;

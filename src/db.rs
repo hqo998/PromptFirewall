@@ -1,6 +1,7 @@
 use crate::models::{
     CategoryMetric, DlpMode, EventFilter, MetricsSummary, ReviewResult, RiskProfile, RuleStat,
-    SecurityEvent, ThreatCategory, TimelinePoint, VectorEntry, Verdict,
+    SecurityEvent, ThreatCategory, TimelinePoint, Topic, TopicAction, TopicKind, TopicPolicy,
+    TopicScope, VectorEntry, Verdict,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -17,14 +18,26 @@ const P95_LATENCY_WINDOW: i64 = 1000;
 const PROFILE_COLS: &str = "id, name, description, is_active, is_builtin,
     soft_char_limit, hard_char_limit, block_threshold,
     vector_block_threshold, vector_flag_threshold, benign_suppression_threshold,
-    category_weights, muted_rule_ids, dlp_mode, created_at, updated_at";
+    category_weights, muted_rule_ids, dlp_mode, created_at, updated_at, topic_policy";
 
 const EVENT_COLS: &str = "id, raw_prompt, normalized_prompt, verdict, confidence,
     risk_score, primary_category, matched_signals, vector_matches,
     normalization_flags, flagged_for_review, review_status,
-    review_notes, profile_name, latency_ms, created_at, prompt_category";
+    review_notes, profile_name, latency_ms, created_at, prompt_category,
+    topic_matches, refusal_message";
 
 const VECTOR_COLS: &str = "id, text, category, polarity, embedding, created_at";
+
+const TOPIC_COLS: &str = "id, slug, name, kind, description, examples, counter_examples, keywords,
+    threshold, action, scope, refusal_message, is_builtin,
+    example_embeddings, counter_embeddings, created_at, updated_at";
+
+#[derive(Debug, Clone)]
+pub struct StoredTopicRecord {
+    pub topic: Topic,
+    pub example_embeddings: Option<Vec<Vec<f32>>>,
+    pub counter_embeddings: Option<Vec<Vec<f32>>>,
+}
 
 #[derive(Debug)]
 pub enum DbError {
@@ -265,6 +278,26 @@ impl Database {
                 blocked INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS topics (
+                id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                description TEXT NOT NULL,
+                examples TEXT NOT NULL,
+                counter_examples TEXT NOT NULL,
+                keywords TEXT NOT NULL,
+                threshold REAL NOT NULL DEFAULT 0.62,
+                action TEXT NOT NULL DEFAULT 'block',
+                scope TEXT NOT NULL DEFAULT 'both',
+                refusal_message TEXT,
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                example_embeddings TEXT,
+                counter_embeddings TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_events_created_at ON security_events (created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_events_verdict ON security_events (verdict);
             CREATE INDEX IF NOT EXISTS idx_events_primary_category ON security_events (primary_category);
@@ -272,18 +305,17 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_events_flagged_review ON security_events (created_at DESC) WHERE flagged_for_review = 1;
             CREATE INDEX IF NOT EXISTS idx_events_verdict_created ON security_events (verdict, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_vector_entries_polarity ON vector_entries (polarity);
-            CREATE INDEX IF NOT EXISTS idx_vector_entries_category ON vector_entries (category);",
+            CREATE INDEX IF NOT EXISTS idx_vector_entries_category ON vector_entries (category);
+            CREATE INDEX IF NOT EXISTS idx_topics_kind ON topics (kind);",
         )?;
 
-        // Idempotent schema migration for pre-Phase-4 SQLite files missing `dlp_mode`
-        let has_dlp_mode: bool = {
+        // Idempotent schema migration for pre-Phase-4 SQLite files missing `dlp_mode` or `topic_policy`
+        let profile_cols: Vec<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(profiles)")?;
-            let cols = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            cols.iter().any(|c| c == "dlp_mode")
+            stmt.query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        if !has_dlp_mode {
+        if !profile_cols.iter().any(|c| c == "dlp_mode") {
             conn.execute(
                 "ALTER TABLE profiles ADD COLUMN dlp_mode TEXT NOT NULL DEFAULT 'off'",
                 [],
@@ -293,18 +325,34 @@ impl Database {
                 [],
             )?;
         }
+        if !profile_cols.iter().any(|c| c == "topic_policy") {
+            conn.execute(
+                "ALTER TABLE profiles ADD COLUMN topic_policy TEXT NOT NULL DEFAULT '{\"enabled\":false}'",
+                [],
+            )?;
+        }
 
-        // Idempotent schema migration for SQLite files missing `prompt_category`
-        let has_prompt_category: bool = {
+        // Idempotent schema migration for SQLite files missing `prompt_category`, `topic_matches`, or `refusal_message`
+        let event_cols: Vec<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(security_events)")?;
-            let cols = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            cols.iter().any(|c| c == "prompt_category")
+            stmt.query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        if !has_prompt_category {
+        if !event_cols.iter().any(|c| c == "prompt_category") {
             conn.execute(
                 "ALTER TABLE security_events ADD COLUMN prompt_category TEXT NOT NULL DEFAULT 'input'",
+                [],
+            )?;
+        }
+        if !event_cols.iter().any(|c| c == "topic_matches") {
+            conn.execute(
+                "ALTER TABLE security_events ADD COLUMN topic_matches TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
+        if !event_cols.iter().any(|c| c == "refusal_message") {
+            conn.execute(
+                "ALTER TABLE security_events ADD COLUMN refusal_message TEXT",
                 [],
             )?;
         }
@@ -361,6 +409,17 @@ impl Database {
         let weights_str: String = row.get(11)?;
         let muted_str: String = row.get(12)?;
         let dlp_mode_str: String = row.get(13)?;
+        let topic_policy_str: String = row
+            .get::<_, Option<String>>(16)?
+            .unwrap_or_else(|| "{\"enabled\":false}".to_string());
+        let mut category_weights: HashMap<ThreatCategory, f32> =
+            serde_json::from_str(&weights_str).unwrap_or_default();
+        category_weights
+            .entry(ThreatCategory::RestrictedTopic)
+            .or_insert(1.0);
+        category_weights
+            .entry(ThreatCategory::OffTopic)
+            .or_insert(1.0);
 
         Ok(RiskProfile {
             id: row.get(0)?,
@@ -375,8 +434,9 @@ impl Database {
             vector_flag_threshold: row.get::<_, f64>(9)? as f32,
             benign_suppression_threshold: row.get::<_, f64>(10)? as f32,
             dlp_mode: DlpMode::from_mode_str(&dlp_mode_str).unwrap_or_default(),
-            category_weights: serde_json::from_str(&weights_str).unwrap_or_default(),
+            category_weights,
             muted_rule_ids: serde_json::from_str(&muted_str).unwrap_or_default(),
+            topic_policy: serde_json::from_str(&topic_policy_str).unwrap_or_default(),
             created_at: row.get(14)?,
             updated_at: row.get(15)?,
         })
@@ -388,6 +448,9 @@ impl Database {
         let matched_signals_str: String = row.get(7)?;
         let vector_matches_str: String = row.get(8)?;
         let norm_flags_str: String = row.get(9)?;
+        let topic_matches_str: String = row
+            .get::<_, Option<String>>(17)?
+            .unwrap_or_else(|| "[]".to_string());
 
         Ok(SecurityEvent {
             id: row.get(0)?,
@@ -408,6 +471,8 @@ impl Database {
             latency_ms: row.get(14)?,
             created_at: row.get(15)?,
             prompt_category: row.get::<_, String>(16).unwrap_or_else(|_| "input".to_string()),
+            topic_matches: serde_json::from_str(&topic_matches_str).unwrap_or_default(),
+            refusal_message: row.get(18)?,
         })
     }
 
@@ -430,14 +495,15 @@ impl Database {
     fn insert_profile_tx(conn: &Connection, profile: &RiskProfile) -> Result<()> {
         let weights_json = serde_json::to_string(&profile.category_weights)?;
         let muted_json = serde_json::to_string(&profile.muted_rule_ids)?;
+        let topic_policy_json = serde_json::to_string(&profile.topic_policy)?;
 
         conn.execute(
             "INSERT INTO profiles (
                 id, name, description, is_active, is_builtin,
                 soft_char_limit, hard_char_limit, block_threshold,
                 vector_block_threshold, vector_flag_threshold, benign_suppression_threshold,
-                category_weights, muted_rule_ids, dlp_mode, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                category_weights, muted_rule_ids, dlp_mode, created_at, updated_at, topic_policy
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 profile.id,
                 profile.name,
@@ -455,6 +521,7 @@ impl Database {
                 profile.dlp_mode.as_str(),
                 profile.created_at,
                 profile.updated_at,
+                topic_policy_json,
             ],
         )?;
 
@@ -542,6 +609,7 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let weights_json = serde_json::to_string(&profile.category_weights)?;
         let muted_json = serde_json::to_string(&profile.muted_rule_ids)?;
+        let topic_policy_json = serde_json::to_string(&profile.topic_policy)?;
 
         let mut conn = self.lock_writer()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -573,8 +641,9 @@ impl Database {
                 category_weights = ?10,
                 muted_rule_ids = ?11,
                 dlp_mode = ?12,
-                updated_at = ?13
-             WHERE id = ?14",
+                updated_at = ?13,
+                topic_policy = ?14
+             WHERE id = ?15",
             params![
                 profile.name,
                 profile.description,
@@ -589,6 +658,7 @@ impl Database {
                 muted_json,
                 profile.dlp_mode.as_str(),
                 now,
+                topic_policy_json,
                 target_id,
             ],
         )?;
@@ -656,6 +726,7 @@ impl Database {
         let matched_signals_json = serde_json::to_string(&event.matched_signals)?;
         let vector_matches_json = serde_json::to_string(&event.vector_matches)?;
         let norm_flags_json = serde_json::to_string(&event.normalization_flags)?;
+        let topic_matches_json = serde_json::to_string(&event.topic_matches)?;
 
         let (stored_raw_prompt, stored_normalized_prompt) =
             if event.verdict == Verdict::Redacted {
@@ -677,8 +748,9 @@ impl Database {
                 id, raw_prompt, normalized_prompt, verdict, confidence,
                 risk_score, primary_category, matched_signals, vector_matches,
                 normalization_flags, flagged_for_review, review_status,
-                review_notes, profile_name, latency_ms, created_at, prompt_category
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                review_notes, profile_name, latency_ms, created_at, prompt_category,
+                topic_matches, refusal_message
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 event.id,
                 stored_raw_prompt,
@@ -697,6 +769,8 @@ impl Database {
                 event.latency_ms,
                 event.created_at,
                 event.prompt_category,
+                topic_matches_json,
+                event.refusal_message,
             ],
         )?;
 
@@ -947,9 +1021,10 @@ impl Database {
 
         let mut vector_anchor_added = false;
         let mut vector_entry_id = None;
+        let is_hash_only = event.raw_prompt.starts_with("sha256:");
 
         if action == "false_positive" {
-            if add_vector_anchor {
+            if add_vector_anchor && !is_hash_only {
                 let vector_id = format!("anchor-{}", Uuid::new_v4());
                 tx.execute(
                     "INSERT INTO vector_entries (id, text, category, polarity, embedding, created_at)
@@ -1451,5 +1526,298 @@ impl Database {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    // =========================================================================
+    // Topic Policy Library CRUD
+    // =========================================================================
+
+    fn row_to_stored_topic(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTopicRecord> {
+        let kind_str: String = row.get(3)?;
+        let examples_str: String = row.get(5)?;
+        let counter_examples_str: String = row.get(6)?;
+        let keywords_str: String = row.get(7)?;
+        let action_str: String = row.get(9)?;
+        let scope_str: String = row.get(10)?;
+        let example_embs_str: Option<String> = row.get(13)?;
+        let counter_embs_str: Option<String> = row.get(14)?;
+
+        Ok(StoredTopicRecord {
+            topic: Topic {
+                id: row.get(0)?,
+                slug: row.get(1)?,
+                name: row.get(2)?,
+                kind: TopicKind::from_kind_str(&kind_str).unwrap_or_default(),
+                description: row.get(4)?,
+                examples: serde_json::from_str(&examples_str).unwrap_or_default(),
+                counter_examples: serde_json::from_str(&counter_examples_str).unwrap_or_default(),
+                keywords: serde_json::from_str(&keywords_str).unwrap_or_default(),
+                threshold: row.get::<_, f64>(8)? as f32,
+                action: TopicAction::from_action_str(&action_str).unwrap_or_default(),
+                scope: TopicScope::from_scope_str(&scope_str).unwrap_or_default(),
+                refusal_message: row.get(11)?,
+                is_builtin: row.get::<_, i64>(12)? != 0,
+                created_at: row.get(15)?,
+                updated_at: row.get(16)?,
+            },
+            example_embeddings: example_embs_str
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<Vec<f32>>>(s).ok()),
+            counter_embeddings: counter_embs_str
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<Vec<f32>>>(s).ok()),
+        })
+    }
+
+    pub fn list_topics(&self, kind: Option<&str>, search: Option<&str>) -> Result<Vec<Topic>> {
+        let conn = self.lock_reader()?;
+        let mut conditions = Vec::new();
+        let mut param_values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(k) = kind
+            && !k.trim().is_empty()
+        {
+            conditions.push("kind = ?");
+            param_values.push(k.trim().to_ascii_lowercase().into());
+        }
+        if let Some(s) = search
+            && !s.trim().is_empty()
+        {
+            conditions.push("(name LIKE ? OR description LIKE ? OR slug LIKE ?)");
+            let pat = format!("%{}%", s.trim());
+            param_values.push(pat.clone().into());
+            param_values.push(pat.clone().into());
+            param_values.push(pat.into());
+        }
+
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {} FROM topics {} ORDER BY is_builtin DESC, kind DESC, name ASC",
+            TOPIC_COLS, where_clause
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(param_values.iter()),
+                Self::row_to_stored_topic,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().map(|r| r.topic).collect())
+    }
+
+    pub fn list_stored_topics(&self) -> Result<Vec<StoredTopicRecord>> {
+        let conn = self.lock_reader()?;
+        let sql = format!(
+            "SELECT {} FROM topics ORDER BY is_builtin DESC, kind DESC, name ASC",
+            TOPIC_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], Self::row_to_stored_topic)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_topic(&self, id_or_slug: &str) -> Result<Option<Topic>> {
+        Ok(self.get_stored_topic(id_or_slug)?.map(|r| r.topic))
+    }
+
+    pub fn get_stored_topic(&self, id_or_slug: &str) -> Result<Option<StoredTopicRecord>> {
+        let conn = self.lock_reader()?;
+        let sql = format!(
+            "SELECT {} FROM topics WHERE id = ?1 OR slug = ?1 LIMIT 1",
+            TOPIC_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        Ok(stmt
+            .query_row(params![id_or_slug], Self::row_to_stored_topic)
+            .optional()?)
+    }
+
+    pub fn seed_topic_if_missing(&self, record: &StoredTopicRecord) -> Result<bool> {
+        let t = &record.topic;
+        let examples_json = serde_json::to_string(&t.examples)?;
+        let counter_json = serde_json::to_string(&t.counter_examples)?;
+        let keywords_json = serde_json::to_string(&t.keywords)?;
+        let ex_emb_json = record
+            .example_embeddings
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let counter_emb_json = record
+            .counter_embeddings
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+
+        let conn = self.lock_writer()?;
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO topics (
+                id, slug, name, kind, description, examples, counter_examples, keywords,
+                threshold, action, scope, refusal_message, is_builtin,
+                example_embeddings, counter_embeddings, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                t.id,
+                t.slug,
+                t.name,
+                t.kind.as_str(),
+                t.description,
+                examples_json,
+                counter_json,
+                keywords_json,
+                t.threshold as f64,
+                t.action.as_str(),
+                t.scope.as_str(),
+                t.refusal_message,
+                i64::from(t.is_builtin),
+                ex_emb_json,
+                counter_emb_json,
+                t.created_at,
+                t.updated_at,
+            ],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    pub fn upsert_topic(&self, record: &StoredTopicRecord) -> Result<Topic> {
+        let now = Utc::now().to_rfc3339();
+        let mut t = record.topic.clone();
+        if t.created_at.is_empty() {
+            t.created_at = now.clone();
+        }
+        t.updated_at = now;
+
+        let examples_json = serde_json::to_string(&t.examples)?;
+        let counter_json = serde_json::to_string(&t.counter_examples)?;
+        let keywords_json = serde_json::to_string(&t.keywords)?;
+        let ex_emb_json = record
+            .example_embeddings
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let counter_emb_json = record
+            .counter_embeddings
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let slug_conflict: Option<String> = tx
+            .query_row(
+                "SELECT id FROM topics WHERE slug = ?1 AND id != ?2 LIMIT 1",
+                params![t.slug, t.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if slug_conflict.is_some() {
+            return Err(DbError::Validation(format!(
+                "Topic slug '{}' already exists",
+                t.slug
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO topics (
+                id, slug, name, kind, description, examples, counter_examples, keywords,
+                threshold, action, scope, refusal_message, is_builtin,
+                example_embeddings, counter_embeddings, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            ON CONFLICT(id) DO UPDATE SET
+                slug = excluded.slug,
+                name = excluded.name,
+                kind = excluded.kind,
+                description = excluded.description,
+                examples = excluded.examples,
+                counter_examples = excluded.counter_examples,
+                keywords = excluded.keywords,
+                threshold = excluded.threshold,
+                action = excluded.action,
+                scope = excluded.scope,
+                refusal_message = excluded.refusal_message,
+                example_embeddings = excluded.example_embeddings,
+                counter_embeddings = excluded.counter_embeddings,
+                updated_at = excluded.updated_at",
+            params![
+                t.id,
+                t.slug,
+                t.name,
+                t.kind.as_str(),
+                t.description,
+                examples_json,
+                counter_json,
+                keywords_json,
+                t.threshold as f64,
+                t.action.as_str(),
+                t.scope.as_str(),
+                t.refusal_message,
+                i64::from(t.is_builtin),
+                ex_emb_json,
+                counter_emb_json,
+                t.created_at,
+                t.updated_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(t)
+    }
+
+    pub fn delete_topic(&self, id: &str) -> Result<bool> {
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT id, is_builtin FROM topics WHERE id = ?1 OR slug = ?1 LIMIT 1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((target_id, is_builtin)) = row else {
+            return Ok(false);
+        };
+        if is_builtin != 0 {
+            return Err(DbError::Validation(
+                "Cannot delete a built-in topic".to_string(),
+            ));
+        }
+
+        let affected = tx.execute("DELETE FROM topics WHERE id = ?1", params![target_id])?;
+        if affected > 0 {
+            let now = Utc::now().to_rfc3339();
+            let mut stmt = tx.prepare("SELECT id, topic_policy FROM profiles")?;
+            let prof_rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+
+            for (prof_id, raw_policy) in prof_rows {
+                if let Ok(mut policy) = serde_json::from_str::<TopicPolicy>(&raw_policy) {
+                    let before_len = policy.restricted_topic_ids.len()
+                        + policy.allowed_topic_ids.len()
+                        + policy.per_topic_overrides.len();
+                    policy.restricted_topic_ids.retain(|tid| tid != &target_id);
+                    policy.allowed_topic_ids.retain(|tid| tid != &target_id);
+                    policy.per_topic_overrides.remove(&target_id);
+                    let after_len = policy.restricted_topic_ids.len()
+                        + policy.allowed_topic_ids.len()
+                        + policy.per_topic_overrides.len();
+                    if after_len != before_len {
+                        let updated_json = serde_json::to_string(&policy)?;
+                        tx.execute(
+                            "UPDATE profiles SET topic_policy = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![updated_json, now, prof_id],
+                        )?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(affected > 0)
     }
 }

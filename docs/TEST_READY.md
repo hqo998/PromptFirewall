@@ -19,15 +19,16 @@
 ## Rust Test Suite Summary (`src/` & `tests/`)
 | Suite | Count | Notes |
 |-------|------:|-------|
-| Crate Unit Tests (`src/lib.rs`) | 30 | Config, models, classifier logits/cache, DLP & output guards, `SessionTracker` |
-| API & Proxy Integration (`tests/api_test.rs`) | 30 | REST endpoints, OpenAI proxy, streaming SSE guard, sessions, runtime settings |
+| Crate Unit Tests (`src/` via `src/lib.rs`) | 38 | Config, crypto, models, rate limiter, SSRF, telemetry, normalizer, blacklist, classifier logits/cache, DLP & output guards, `SessionTracker` |
+| API & Proxy Integration (`tests/api_test.rs`) | 35 | REST endpoints, split auth/cookies, SSRF/encryption, OpenAI proxy, streaming SSE guard, sessions, runtime settings, `/metrics` |
 | Normalizer (`tests/normalizer_test.rs`) | 20 | 5-pass 10-stage normalization & obfuscation flags |
-| Database (`tests/db_test.rs`) | 13 | SQLite WAL schema, migrations, profiles, events, review loop |
-| Vector Store (`tests/vector_store_test.rs`) | 9 | Embeddings, cache, chunking, benign suppression *(corpus-loading tests expect local `data/attack_corpus.jsonl`)* |
-| Blacklist (`tests/blacklist_test.rs`) | 7 | 124 `RegexSet` rules across 11 categories, `TYPO-OVERRIDE`, weights |
+| Database (`tests/db_test.rs`) | 16 | SQLite WAL schema, read/write pool stress, pruning, migrations, profiles, events, review loop |
+| Vector Store (`tests/vector_store_test.rs`) | 10 | Embeddings, LRU + SQLite seed cache, chunking, benign suppression *(corpus-loading tests expect local `data/attack_corpus.jsonl`)* |
+| Blacklist (`tests/blacklist_test.rs`) | 8 | 124 `RegexSet` rules across 11 categories, `TYPO-OVERRIDE`, weights |
 | Prompt Injection Corpus (`tests/prompt_injection_corpus_test.rs`) | 2 | Benign control & category sweep *(expects local `data/attack_corpus.jsonl`)* |
+| Topic Policies (`tests/topic_policy_test.rs`) | 8 | Blocklist/allowlist matching, counter-example suppression, multi-turn `OffTopic` isolation, borderline Judge + SSRF/SecretBox/DLP/fallback, HTTP 200 vs 403 refusals, streaming/sync output guard, review refinement |
 | Heavyweight Classifier (`tests/classifier_heavy_test.rs`) | 1 | Marked `#[ignore]`; exercises real DeBERTa ONNX weights |
-| **Total Rust Test Cases** | **112** | **111 fast CI tests + 1 ignored heavyweight classifier test** |
+| **Total Rust Test Cases** | **138** | **137 fast CI tests + 1 ignored heavyweight classifier test** |
 
 ## E2E Feature Checklist
 | Feature # | Feature Name | Tier 1 (≥5) | Tier 2 (≥5) | Tier 3 | Tier 4 |

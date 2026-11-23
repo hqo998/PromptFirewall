@@ -4,4 +4,6 @@ pub mod vector_store;
 pub mod classifier;
 pub mod dlp;
 pub mod session;
+pub mod topics;
+pub mod topic_judge;
 pub mod pipeline;
