@@ -86,8 +86,32 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
       };
     }
 
+    // Trap Tab / Shift+Tab focus inside the modal drawer while open
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return;
+      const focusable = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => el.offsetParent !== null);
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !dialog.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !dialog.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    dialog.addEventListener('keydown', handleKeyDown);
+
     return () => {
       dialog.removeEventListener('close', handleClose);
+      dialog.removeEventListener('keydown', handleKeyDown);
       cleanupOutside?.();
     };
   }, [onClose]);
@@ -120,6 +144,12 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
       }
     };
   }, [event?.id]);
+
+  useEffect(() => {
+    if (!event) return;
+    const currentWeight = targetProfile?.category_weights?.[event.primary_category];
+    setAttenuatedWeight(currentWeight !== undefined ? Math.max(0, Number((currentWeight * 0.5).toFixed(2))) : 0.5);
+  }, [event?.id, targetProfile?.id]);
 
   const handleToggleRuleMute = (ruleId: string) => {
     setSelectedRulesToMute((prev) =>
@@ -573,6 +603,7 @@ export const EventInspectorDrawer: React.FC<EventInspectorDrawerProps> = ({
                             min="0.0"
                             max="1.5"
                             step="0.05"
+                            aria-label={`Category weight multiplier for ${formatCategory(event.primary_category)}`}
                             className="form-range"
                             style={{ maxWidth: 180 }}
                             value={attenuatedWeight}

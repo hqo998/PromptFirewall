@@ -638,13 +638,12 @@ impl InspectionPipeline {
         reason: &str,
     ) -> InspectResponse {
         let runtime_cfg = self.current_runtime_cfg();
-        let db_for_prof = self.db.clone();
-        let req_prof_name = req.profile.clone();
-        let profile = tokio::task::spawn_blocking(move || {
-            Self::resolve_profile_from_db(&db_for_prof, req_prof_name.as_deref())
-        })
-        .await
-        .unwrap_or_else(|_| self.resolve_profile(req.profile.as_deref()));
+        let profile = RiskProfile::default_preset();
+        let profile_name = req
+            .profile
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| profile.name.clone());
 
         let raw_prompt = req.prompt.clone().unwrap_or_else(|| {
             extract_payloads_with_roles(req)
@@ -686,10 +685,45 @@ impl InspectionPipeline {
             Vec::new(),
             true,
             Some(reason.to_string()),
-            profile.name,
+            profile_name,
             latency_ms,
         );
-        self.persist_and_broadcast(&event).await;
+
+        if let Some(tracker) = self.session_tracker()
+            && let Some(actor_key) = crate::engine::session::SessionTracker::resolve_actor_key(
+                req.metadata.as_ref(),
+                req.messages.as_deref(),
+            )
+        {
+            tracker.record_turn_with_event(
+                &actor_key,
+                1.0,
+                true,
+                None,
+                &event.raw_prompt,
+                Some(event.id.clone()),
+            );
+        }
+
+        // Persist & broadcast asynchronously so the 500ms fail-closed response returns immediately.
+        let db = self.db.clone();
+        let sse_tx = self.sse_tx.clone();
+        let telemetry = self.telemetry.get().cloned();
+        let event_for_bg = event.clone();
+        tokio::spawn(async move {
+            let db_evt = event_for_bg.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || db.insert_event(&db_evt)).await {
+                tracing::error!("Failed spawning DB insert on fail-closed timeout: {}", e);
+            }
+            if let Some(t) = telemetry {
+                t.record_inspection(
+                    event_for_bg.verdict,
+                    event_for_bg.flagged_for_review,
+                    event_for_bg.latency_ms,
+                );
+            }
+            let _ = sse_tx.send(event_for_bg);
+        });
 
         Self::inspect_response_from_event(event, NormalizationDetails::default(), None, None)
     }

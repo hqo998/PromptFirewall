@@ -213,6 +213,7 @@ export interface TimelineDataPoint {
 export interface MetricsSummary {
   total_inspections: number;
   passed_count: number;
+  redacted_count: number;
   blocked_count: number;
   block_rate_pct: number;
   review_queue_count: number;

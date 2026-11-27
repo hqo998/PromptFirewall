@@ -21,13 +21,27 @@ export const CorpusManager: React.FC = () => {
   const [confirmingAdd, setConfirmingAdd] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const didMountSearchRef = useRef<boolean>(false);
+  const fetchSeqRef = useRef<number>(0);
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const showToast = (type: 'success' | 'error', text: string) => {
     setFeedback({ type, text });
-    window.setTimeout(() => setFeedback(null), 4000);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => setFeedback(null), 4000);
   };
 
   const fetchCorpus = async () => {
+    const seq = ++fetchSeqRef.current;
     setIsLoading(true);
     try {
       const res = await api.getCorpus({
@@ -35,11 +49,15 @@ export const CorpusManager: React.FC = () => {
         category: categoryFilter === 'ALL' ? undefined : categoryFilter,
         search: searchQuery.trim() || undefined,
       });
-      setEntries(res.entries || []);
+      if (seq === fetchSeqRef.current) {
+        setEntries(res.entries || []);
+      }
     } catch (err) {
       console.error('Failed to load corpus', err);
     } finally {
-      setIsLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setIsLoading(false);
+      }
     }
   };
 

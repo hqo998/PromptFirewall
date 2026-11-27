@@ -910,16 +910,16 @@ pre,
 }
 
 .btn-primary {
-  background-color: var(--accent);
+  background-color: #2563eb;
   color: #ffffff;
 }
 
 .btn-primary:hover:not(:disabled) {
-  background-color: #2563eb;
+  background-color: #1d4ed8;
 }
 
 .btn-primary:active:not(:disabled) {
-  background-color: #1d4ed8;
+  background-color: #1e40af;
 }
 
 .btn-secondary {
@@ -1338,6 +1338,11 @@ dialog.drawer-dialog::backdrop {
   .profile-editor-grid {
     grid-template-columns: 1fr;
   }
+  .stats-grid > *,
+  .profile-editor-grid > * {
+    min-width: 0;
+    max-width: 100%;
+  }
   .pipeline-grid {
     grid-template-columns: repeat(2, 1fr);
   }
@@ -1371,6 +1376,26 @@ dialog.drawer-dialog::backdrop {
 @media (max-width: 768px) {
   .main-content {
     padding: 1rem;
+  }
+  .surface,
+  .stack-lg,
+  .stack-md,
+  .stack-sm,
+  .form-group {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .form-label-row,
+  .panel-header {
+    flex-wrap: wrap;
+    gap: 0.35rem 0.75rem;
+  }
+  .form-label-row > *,
+  .panel-header > *,
+  .mono {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
   .kpi-strip,
   .pipeline-grid,

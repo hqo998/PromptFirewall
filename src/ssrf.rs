@@ -1,4 +1,5 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
 /// Returns `true` when `ip` targets loopback, private/RFC1918, link-local/cloud metadata,
 /// CGNAT, multicast, broadcast, documentation, or unspecified network ranges.
@@ -40,6 +41,9 @@ fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
         || (segs[0] & 0xfe00) == 0xfc00 // Unique local fc00::/7
         || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // Documentation 2001:db8::/32
+        || segs[0] == 0x2002 // 6to4 transition 2002::/16
+        || (segs[0] == 0x2001 && segs[1] == 0x0000) // Teredo tunneling 2001::/32
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0) // NAT64 64:ff9b::/96
 }
 
 /// Checks if `host` matches an explicit entry in `allowed_hosts` (exact host or `.suffix` match).
@@ -129,6 +133,76 @@ pub async fn validate_upstream_url(
     }
 
     Ok(parsed)
+}
+
+/// DNS resolver for `reqwest::Client` that enforces SSRF IP checks at connect time
+/// (preventing DNS rebinding / TOCTOU between `validate_upstream_url` and TCP connect).
+#[derive(Debug, Clone)]
+pub struct SsrfSafeDnsResolver {
+    allowed_hosts: Vec<String>,
+}
+
+impl SsrfSafeDnsResolver {
+    pub fn new(allowed_hosts: Vec<String>) -> Self {
+        Self { allowed_hosts }
+    }
+}
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let allowed_hosts = self.allowed_hosts.clone();
+        Box::pin(async move {
+            let allowlisted = host_is_allowlisted(&host, &allowed_hosts);
+            let host_no_brackets = host.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = host_no_brackets.parse::<IpAddr>() {
+                if !allowlisted && is_forbidden_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("SSRF blocked forbidden IP '{}'", ip),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let addrs: Vec<SocketAddr> = vec![SocketAddr::new(ip, 0)];
+                let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                return Ok(iter);
+            }
+
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host_no_brackets, 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+
+            if !allowlisted && let Some(bad) = resolved.iter().find(|a| is_forbidden_ip(a.ip())) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "SSRF blocked DNS rebinding for '{}' to forbidden IP '{}'",
+                        host,
+                        bad.ip()
+                    ),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+
+            let iter: reqwest::dns::Addrs = Box::new(resolved.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Builds a `reqwest::Client` with redirects disabled and `SsrfSafeDnsResolver` pinned.
+pub fn build_ssrf_safe_client(
+    allowed_hosts: &[String],
+    connect_timeout: std::time::Duration,
+    pool_max_idle_per_host: usize,
+) -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .pool_idle_timeout(std::time::Duration::from_secs(60))
+        .pool_max_idle_per_host(pool_max_idle_per_host)
+        .dns_resolver(Arc::new(SsrfSafeDnsResolver::new(allowed_hosts.to_vec())))
+        .build()
+        .expect("valid SSRF-safe HTTP client")
 }
 
 #[cfg(test)]

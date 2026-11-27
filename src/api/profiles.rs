@@ -49,8 +49,18 @@ pub struct ProfilePayload {
     pub topic_policy: Option<TopicPolicy>,
 }
 
+fn validate_unit_threshold(name: &str, v: f32) -> Result<f32, DbError> {
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err(DbError::Validation(format!(
+            "{} must be a finite number between 0.0 and 1.0",
+            name
+        )));
+    }
+    Ok(v)
+}
+
 impl ProfilePayload {
-    fn apply_to(self, profile: &mut RiskProfile) {
+    fn apply_to(self, profile: &mut RiskProfile) -> Result<(), DbError> {
         if let Some(name) = self.name {
             profile.name = name;
         }
@@ -61,24 +71,48 @@ impl ProfilePayload {
             profile.is_active = act;
         }
         if let Some(soft) = self.soft_char_limit {
+            if soft == 0 {
+                return Err(DbError::Validation(
+                    "soft_char_limit must be greater than 0".to_string(),
+                ));
+            }
             profile.soft_char_limit = soft;
         }
         if let Some(hard) = self.hard_char_limit {
+            if hard == 0 {
+                return Err(DbError::Validation(
+                    "hard_char_limit must be greater than 0".to_string(),
+                ));
+            }
             profile.hard_char_limit = hard;
         }
+        if profile.soft_char_limit > profile.hard_char_limit {
+            return Err(DbError::Validation(
+                "soft_char_limit must not exceed hard_char_limit".to_string(),
+            ));
+        }
         if let Some(bt) = self.block_threshold {
-            profile.block_threshold = bt;
+            profile.block_threshold = validate_unit_threshold("block_threshold", bt)?;
         }
         if let Some(vbt) = self.vector_block_threshold {
-            profile.vector_block_threshold = vbt;
+            profile.vector_block_threshold = validate_unit_threshold("vector_block_threshold", vbt)?;
         }
         if let Some(vft) = self.vector_flag_threshold {
-            profile.vector_flag_threshold = vft;
+            profile.vector_flag_threshold = validate_unit_threshold("vector_flag_threshold", vft)?;
         }
         if let Some(bst) = self.benign_suppression_threshold {
-            profile.benign_suppression_threshold = bst;
+            profile.benign_suppression_threshold =
+                validate_unit_threshold("benign_suppression_threshold", bst)?;
         }
         if let Some(weights) = self.category_weights {
+            for (cat, w) in &weights {
+                if !w.is_finite() || *w < 0.0 {
+                    return Err(DbError::Validation(format!(
+                        "category_weights[{:?}] must be a finite non-negative number",
+                        cat
+                    )));
+                }
+            }
             profile.category_weights.extend(weights);
         }
         if let Some(muted) = self.muted_rule_ids {
@@ -90,11 +124,17 @@ impl ProfilePayload {
         if let Some(mut tp) = self.topic_policy {
             for ov in tp.per_topic_overrides.values_mut() {
                 if let Some(th) = ov.threshold {
+                    if !th.is_finite() {
+                        return Err(DbError::Validation(
+                            "topic override threshold must be finite".to_string(),
+                        ));
+                    }
                     ov.threshold = Some(th.clamp(0.10, 0.99));
                 }
             }
             profile.topic_policy = tp;
         }
+        Ok(())
     }
 }
 
@@ -110,7 +150,7 @@ pub(super) async fn create_profile_handler(
     profile.name = profile.id.clone();
     profile.is_active = false;
     profile.is_builtin = payload.is_builtin.unwrap_or(false);
-    payload.apply_to(&mut profile);
+    payload.apply_to(&mut profile).map_err(super::db_err)?;
 
     let db = state.db.clone();
     let created = run_db(move || db.create_profile(&profile)).await?;
@@ -127,7 +167,7 @@ pub(super) async fn update_profile_handler(
         let mut profile = db
             .get_profile(&id)?
             .ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found", id)))?;
-        payload.apply_to(&mut profile);
+        payload.apply_to(&mut profile)?;
         db.update_profile(&id, &profile)
     })
     .await?;

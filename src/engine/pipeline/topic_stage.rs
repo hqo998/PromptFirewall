@@ -25,16 +25,34 @@ impl InspectionPipeline {
         {
             let judge_cfg = self.current_full_config();
             let candidates = std::mem::take(&mut topic_eval.borderline_candidates);
-            for cand in candidates {
-                let outcome = self
-                    .topic_judge
-                    .evaluate(
+            let agg_timeout =
+                std::time::Duration::from_millis(judge_cfg.topic_judge_timeout_ms.clamp(100, 30_000));
+            let outcomes: Vec<JudgeOutcome> = match tokio::time::timeout(
+                agg_timeout,
+                futures_util::future::join_all(candidates.iter().map(|cand| {
+                    self.topic_judge.evaluate(
                         &cand.target_text,
                         &cand.topic,
                         &cand.allowed_topic_names,
                         &judge_cfg,
                     )
-                    .await;
+                })),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => candidates
+                    .iter()
+                    .map(|_| {
+                        JudgeOutcome::FallbackFlag(format!(
+                            "Topic judge aggregate timeout ({}ms)",
+                            agg_timeout.as_millis()
+                        ))
+                    })
+                    .collect(),
+            };
+
+            for (cand, outcome) in candidates.into_iter().zip(outcomes) {
                 let mut updated = cand.detail.clone();
 
                 if !cand.is_allowlist_scope {

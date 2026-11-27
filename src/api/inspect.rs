@@ -1,6 +1,6 @@
 use super::{ApiResult, AppState, api_err, event_to_json};
 use crate::models::{
-    EventFilter, InspectRequest, InspectResponse, OutputInspectRequest, OutputInspectResponse,
+    InspectRequest, InspectResponse, OutputInspectRequest, OutputInspectResponse,
 };
 use axum::{
     Json,
@@ -158,17 +158,10 @@ pub(super) async fn sse_handler(
 
     // Prepare initial event frame so newly connected SSE subscribers receive data immediately
     let db = state.db.clone();
-    let latest = tokio::task::spawn_blocking(move || {
-        db.list_events(&EventFilter {
-            limit: Some(1),
-            ..Default::default()
-        })
+    let latest = tokio::task::spawn_blocking(move || db.get_latest_event().ok().flatten())
+        .await
         .ok()
-        .and_then(|evts| evts.into_iter().next())
-    })
-    .await
-    .ok()
-    .flatten();
+        .flatten();
 
     let initial_data = {
         let fallback = || {
@@ -195,9 +188,17 @@ pub(super) async fn sse_handler(
 
     let live_stream =
         tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|msg| async move {
-            let event = msg.ok()?;
-            let json_str = serde_json::to_string(&event_to_json(event)).ok()?;
-            Some(Ok(Event::default().data(json_str)))
+            match msg {
+                Ok(event) => {
+                    let json_str = serde_json::to_string(&event_to_json(event)).ok()?;
+                    Some(Ok(Event::default().data(json_str)))
+                }
+                Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "SSE subscriber lagged behind broadcast buffer");
+                    let payload = json!({ "skipped": skipped }).to_string();
+                    Some(Ok(Event::default().event("lagged").data(payload)))
+                }
+            }
         });
 
     Sse::new(initial_stream.chain(live_stream)).keep_alive(KeepAlive::default())

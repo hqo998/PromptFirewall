@@ -71,6 +71,9 @@ export const App: React.FC = () => {
   const [isStreamPaused, setIsStreamPaused] = useState<boolean>(false);
   const [pausedQueue, setPausedQueue] = useState<SecurityEvent[]>([]);
   const isStreamPausedRef = useRef<boolean>(false);
+  const pausedQueueRef = useRef<SecurityEvent[]>([]);
+  const seenEventIdsRef = useRef<Set<string>>(new Set());
+  const reviewBannerTimerRef = useRef<number | null>(null);
   const [dashboardCategoryFilter, setDashboardCategoryFilter] = useState<string>('ALL');
   const [dashboardTimeBucket, setDashboardTimeBucket] = useState<string | null>(null);
   const [authChecked, setAuthChecked] = useState<boolean>(false);
@@ -117,7 +120,9 @@ export const App: React.FC = () => {
         api.health().catch(() => null),
       ]);
 
-      setEvents(eventsRes.events || []);
+      const loadedEvents = eventsRes.events || [];
+      seenEventIdsRef.current = new Set(loadedEvents.map((e) => e.id));
+      setEvents(loadedEvents);
       if (metricsRes) setMetrics(metricsRes);
       if (profilesRes.length > 0) {
         setProfiles(profilesRes);
@@ -176,16 +181,28 @@ export const App: React.FC = () => {
     return () => clearInterval(interval);
   }, [isConsoleAuthorized, loadData]);
 
+  useEffect(() => {
+    return () => {
+      if (reviewBannerTimerRef.current !== null) {
+        clearTimeout(reviewBannerTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleLiveEvent = useCallback((incoming: SecurityEvent) => {
     if (isStreamPausedRef.current) {
       setPausedQueue((prev) => {
-        if (prev.some((e) => e.id === incoming.id)) {
-          return prev.map((e) => (e.id === incoming.id ? incoming : e));
-        }
-        return [incoming, ...prev.slice(0, 499)];
+        const next = prev.some((e) => e.id === incoming.id)
+          ? prev.map((e) => (e.id === incoming.id ? incoming : e))
+          : [incoming, ...prev.slice(0, 499)];
+        pausedQueueRef.current = next;
+        return next;
       });
       return;
     }
+
+    const isNewEvent = !seenEventIdsRef.current.has(incoming.id);
+    seenEventIdsRef.current.add(incoming.id);
 
     setEvents((prev) => {
       if (prev.some((e) => e.id === incoming.id)) {
@@ -194,12 +211,17 @@ export const App: React.FC = () => {
       return [incoming, ...prev.slice(0, 499)];
     });
 
+    if (!isNewEvent) return;
+
     setMetrics((prev) => {
       if (!prev) return null;
       const isBlocked = incoming.verdict === 'BLOCKED';
+      const isRedacted = incoming.verdict === 'REDACTED';
+      const isPassed = incoming.verdict === 'PASSED';
       const newTotal = prev.total_inspections + 1;
       const newBlocked = prev.blocked_count + (isBlocked ? 1 : 0);
-      const newPassed = prev.passed_count + (isBlocked ? 0 : 1);
+      const newRedacted = (prev.redacted_count ?? 0) + (isRedacted ? 1 : 0);
+      const newPassed = prev.passed_count + (isPassed ? 1 : 0);
       const newReviewCount =
         prev.review_queue_count + (isEventPendingReview(incoming) ? 1 : 0);
 
@@ -212,6 +234,7 @@ export const App: React.FC = () => {
         ...prev,
         total_inspections: newTotal,
         passed_count: newPassed,
+        redacted_count: newRedacted,
         blocked_count: newBlocked,
         block_rate_pct: newTotal > 0 ? (newBlocked / newTotal) * 100 : 0,
         review_queue_count: newReviewCount,
@@ -227,19 +250,27 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const { isConnected } = useEventStream(handleLiveEvent, isConsoleAuthorized);
+  const handleSseUnauthorized = useCallback(() => {
+    setAuthSession((prev) => ({ ...prev, authenticated: false }));
+  }, []);
+
+  const { isConnected } = useEventStream(handleLiveEvent, isConsoleAuthorized, {
+    onLagged: loadData,
+    onUnauthorized: handleSseUnauthorized,
+  });
 
   const toggleStreamPause = useCallback(() => {
     if (isStreamPausedRef.current) {
-      setPausedQueue((queued) => {
-        if (queued.length > 0) {
-          setEvents((prev) => {
-            const seen = new Set(queued.map((e) => e.id));
-            return [...queued, ...prev.filter((e) => !seen.has(e.id))].slice(0, 500);
-          });
+      const queued = pausedQueueRef.current;
+      pausedQueueRef.current = [];
+      setPausedQueue([]);
+      if (queued.length > 0) {
+        const seen = new Set(queued.map((e) => e.id));
+        for (const id of seen) {
+          seenEventIdsRef.current.add(id);
         }
-        return [];
-      });
+        setEvents((prev) => [...queued, ...prev.filter((e) => !seen.has(e.id))].slice(0, 500));
+      }
       setIsStreamPaused(false);
       api.getMetrics().then(setMetrics).catch(() => {});
     } else {
@@ -271,7 +302,10 @@ export const App: React.FC = () => {
     setReviewBanner(
       `Event ${updated.id.slice(0, 12)} marked as ${updated.review_status.replace('_', ' ')}.`
     );
-    window.setTimeout(() => setReviewBanner(null), 4000);
+    if (reviewBannerTimerRef.current !== null) {
+      clearTimeout(reviewBannerTimerRef.current);
+    }
+    reviewBannerTimerRef.current = window.setTimeout(() => setReviewBanner(null), 4000);
   };
 
   const handleProfileActivated = (newProfileId: string) => {

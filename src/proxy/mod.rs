@@ -210,7 +210,7 @@ pub async fn chat_completions_proxy_handler(
     }
 
     let upstream_url = build_upstream_endpoint(raw_base_url, "chat/completions");
-    let mut req_builder = proxy_http_client()
+    let mut req_builder = proxy_http_client(&live_cfg.upstream_allowed_hosts)
         .post(&upstream_url)
         .timeout(Duration::from_millis(live_cfg.upstream_timeout_ms))
         .json(&payload);
@@ -553,7 +553,7 @@ pub async fn test_upstream_handler(
 
     let probe_url = build_upstream_endpoint(raw_base, "models");
     let start = std::time::Instant::now();
-    let mut req = proxy_http_client()
+    let mut req = proxy_http_client(&live_cfg.upstream_allowed_hosts)
         .get(&probe_url)
         .timeout(Duration::from_millis(live_cfg.upstream_timeout_ms.min(8000)));
     if let Some(auth_val) = resolve_upstream_auth(&headers, &live_cfg) {
@@ -621,7 +621,7 @@ pub async fn models_proxy_handler(
     }
 
     let upstream_url = build_upstream_endpoint(raw_base_url, "models");
-    let mut req_builder = proxy_http_client()
+    let mut req_builder = proxy_http_client(&live_cfg.upstream_allowed_hosts)
         .get(&upstream_url)
         .timeout(Duration::from_millis(live_cfg.upstream_timeout_ms));
 

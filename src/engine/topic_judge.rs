@@ -12,18 +12,28 @@ const JUDGE_CACHE_CAPACITY: usize = 2048;
 const MAX_JUDGE_TEXT_CHARS: usize = 3000;
 const MAX_JUDGE_RESPONSE_BYTES: usize = 64 * 1024;
 
-static JUDGE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static JUDGE_HTTP_CLIENTS: OnceLock<Mutex<HashMap<Vec<String>, reqwest::Client>>> = OnceLock::new();
 
-fn judge_http_client() -> &'static reqwest::Client {
-    JUDGE_HTTP_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(8)
-            .build()
-            .expect("valid topic judge HTTP client")
-    })
+fn judge_http_client(allowed_hosts: &[String]) -> reqwest::Client {
+    let mut key: Vec<String> = allowed_hosts
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    key.sort();
+    key.dedup();
+
+    let cache = JUDGE_HTTP_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = guard.get(&key) {
+        return client.clone();
+    }
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    let client = crate::ssrf::build_ssrf_safe_client(&key, Duration::from_secs(3), 8);
+    guard.insert(key, client.clone());
+    client
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,7 +278,7 @@ impl TopicJudge {
             ]
         });
 
-        let mut req_builder = judge_http_client()
+        let mut req_builder = judge_http_client(&cfg.upstream_allowed_hosts)
             .post(&endpoint)
             .timeout(timeout)
             .json(&payload);
@@ -384,7 +394,7 @@ impl TopicJudge {
             ]
         });
 
-        let mut req_builder = judge_http_client()
+        let mut req_builder = judge_http_client(&cfg.upstream_allowed_hosts)
             .post(&endpoint)
             .timeout(timeout)
             .json(&payload);

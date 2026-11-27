@@ -80,6 +80,7 @@ const SampleListEditor: React.FC<SampleListEditorProps> = ({
         <input
           type="text"
           className="input-control"
+          aria-label={label}
           placeholder={placeholder}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
@@ -110,7 +111,7 @@ const SampleListEditor: React.FC<SampleListEditorProps> = ({
             maxHeight: '150px',
             overflowY: 'auto',
             padding: '8px',
-            backgroundColor: 'var(--bg-inset)',
+            backgroundColor: 'var(--bg-input)',
             border: '1px solid var(--border)',
             borderRadius: 'var(--radius-sm)',
           }}
@@ -151,7 +152,7 @@ const SampleListEditor: React.FC<SampleListEditorProps> = ({
                 style={{
                   background: 'none',
                   border: 'none',
-                  color: 'var(--text-tertiary)',
+                  color: 'var(--text-muted)',
                   cursor: 'pointer',
                   padding: '0 2px',
                   fontSize: '0.9rem',
@@ -542,6 +543,7 @@ export const TopicManager: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
+                aria-expanded={importOpen}
                 onClick={() => setImportOpen((prev) => !prev)}
               >
                 {importOpen ? 'Close Import' : 'Import'}
@@ -562,7 +564,7 @@ export const TopicManager: React.FC = () => {
               className="stack-sm"
               style={{
                 padding: '12px',
-                backgroundColor: 'var(--bg-inset)',
+                backgroundColor: 'var(--bg-input)',
                 border: '1px solid var(--border)',
                 borderRadius: 'var(--radius-sm)',
               }}
@@ -602,6 +604,7 @@ export const TopicManager: React.FC = () => {
             <input
               type="search"
               className="input-control"
+              aria-label="Filter topics"
               placeholder="Filter topics by name, slug, keyword..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -611,6 +614,7 @@ export const TopicManager: React.FC = () => {
                 <button
                   key={k}
                   type="button"
+                  aria-pressed={kindFilter === k}
                   className={`seg-btn ${kindFilter === k ? 'active' : ''}`}
                   onClick={() => setKindFilter(k)}
                 >
@@ -658,12 +662,25 @@ export const TopicManager: React.FC = () => {
                       style={{
                         display: 'flex',
                         justifyContent: 'space-between',
-                        gap: '8px',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '4px 10px',
                         marginTop: '4px',
                       }}
                     >
-                      <span className="mono">{topic.slug}</span>
-                      <span className="tabular">
+                      <span
+                        className="mono"
+                        style={{
+                          flex: '1 1 0%',
+                          minWidth: 0,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {topic.slug}
+                      </span>
+                      <span className="tabular" style={{ flexShrink: 0 }}>
                         thr {topic.threshold.toFixed(2)} · {topic.is_builtin ? 'Built-in' : 'Custom'}
                       </span>
                     </div>
@@ -784,6 +801,7 @@ export const TopicManager: React.FC = () => {
                       <button
                         key={kind}
                         type="button"
+                        aria-pressed={draft.kind === kind}
                         className={`seg-btn ${draft.kind === kind ? 'active' : ''}`}
                         disabled={!creating && Boolean(selectedTopic?.is_builtin)}
                         onClick={() => setDraft((prev) => ({ ...prev, kind }))}
@@ -801,6 +819,7 @@ export const TopicManager: React.FC = () => {
                       <button
                         key={scope}
                         type="button"
+                        aria-pressed={draft.scope === scope}
                         className={`seg-btn ${draft.scope === scope ? 'active' : ''}`}
                         onClick={() => setDraft((prev) => ({ ...prev, scope }))}
                       >
@@ -819,6 +838,7 @@ export const TopicManager: React.FC = () => {
                       <button
                         key={action}
                         type="button"
+                        aria-pressed={draft.action === action}
                         className={`seg-btn ${draft.action === action ? 'active' : ''}`}
                         onClick={() => setDraft((prev) => ({ ...prev, action }))}
                       >
@@ -1002,6 +1022,7 @@ export const TopicManager: React.FC = () => {
                       <button
                         key={dir}
                         type="button"
+                        aria-pressed={testDirection === dir}
                         className={`seg-btn ${testDirection === dir ? 'active' : ''}`}
                         onClick={() => setTestDirection(dir)}
                       >
@@ -1051,7 +1072,7 @@ export const TopicManager: React.FC = () => {
                 <div
                   style={{
                     padding: '12px',
-                    backgroundColor: 'var(--bg-inset)',
+                    backgroundColor: 'var(--bg-input)',
                     border: '1px solid var(--border)',
                     borderRadius: 'var(--radius-sm)',
                     display: 'flex',
@@ -1107,7 +1128,7 @@ export const TopicManager: React.FC = () => {
                     const pct = Math.max(0, Math.min(100, Math.round(item.similarity * 100)));
                     const fillColor =
                       item.suppressed
-                        ? 'var(--text-tertiary)'
+                        ? 'var(--text-muted)'
                         : item.band === 'clear'
                         ? item.kind === 'restricted'
                           ? 'var(--block)'
@@ -1120,7 +1141,7 @@ export const TopicManager: React.FC = () => {
                         key={item.topic_id}
                         style={{
                           padding: '8px 10px',
-                          backgroundColor: 'var(--bg-inset)',
+                          backgroundColor: 'var(--bg-input)',
                           border: '1px solid var(--border)',
                           borderRadius: 'var(--radius-sm)',
                         }}

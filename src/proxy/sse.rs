@@ -77,9 +77,11 @@ fn find_safe_redacted_cut(text: &str, hold_bytes: usize) -> usize {
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    // Never bisect a `[REDACTED:...]` tag across chunks.
+    // Never bisect a `[REDACTED:...]` tag across chunks, but cap holdback to avoid
+    // unbounded `pending_delta` growth if an unclosed `[REDACTED:` appears literally.
     if let Some(tag_start) = text[..cut].rfind("[REDACTED:")
         && !text[tag_start..cut].contains(']')
+        && cut - tag_start <= 64
     {
         cut = tag_start;
     }
@@ -539,6 +541,9 @@ pub(super) async fn maybe_run_sse_topic_scan(st: &mut SseProxyState) -> bool {
     .unwrap_or_default();
     if hit.blocked {
         st.pending_delta.clear();
+        // Discard unyielded content frames queued by `process_sse_line` in this iteration
+        // so offending text never reaches the client before the refusal/termination frame.
+        st.queued_frames.clear();
         st.queue_termination_and_audit(tail, hit.refusal_message);
         return true;
     }

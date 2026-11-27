@@ -31,6 +31,7 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
   const [selectedActorKey, setSelectedActorKey] = useState<string | null>(null);
   const [fetchedEvents, setFetchedEvents] = useState<Record<string, SecurityEvent>>({});
   const [loadingEvents, setLoadingEvents] = useState<boolean>(false);
+  const attemptedEventIdsRef = React.useRef<Set<string>>(new Set());
 
   const loadSessions = useCallback(async () => {
     setError(null);
@@ -69,9 +70,15 @@ export const SessionsPanel: React.FC<SessionsPanelProps> = ({
     if (!selectedSession) return;
     const missingIds = selectedSession.turns
       .map((t) => t.event_id)
-      .filter((id): id is string => Boolean(id) && !eventsById[id!]);
+      .filter(
+        (id): id is string =>
+          Boolean(id) && !eventsById[id!] && !attemptedEventIdsRef.current.has(id!)
+      );
 
     if (missingIds.length === 0) return;
+    for (const id of missingIds) {
+      attemptedEventIdsRef.current.add(id);
+    }
 
     let cancelled = false;
     setLoadingEvents(true);

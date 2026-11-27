@@ -67,6 +67,10 @@ pub(super) async fn spa_fallback_handler(
                     Some("css") => "text/css",
                     Some("svg") => "image/svg+xml",
                     Some("json") => "application/json",
+                    Some("woff2") => "font/woff2",
+                    Some("woff") => "font/woff",
+                    Some("png") => "image/png",
+                    Some("ico") => "image/x-icon",
                     _ => "application/octet-stream",
                 };
                 let cache_control = if path.starts_with("/assets/") {

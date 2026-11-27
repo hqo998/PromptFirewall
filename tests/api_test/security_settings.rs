@@ -834,3 +834,177 @@ async fn test_request_id_trace_and_prometheus_metrics_endpoint() {
     assert_eq!(scrape_resp.status(), StatusCode::OK);
 }
 
+#[tokio::test]
+async fn test_session_revocation_csrf_and_profile_validation_regressions() {
+    let cfg = Config {
+        database_path: ":memory:".to_string(),
+        inspect_timeout_ms: 2000,
+        firewall_api_key: Some("dp-rev-key".to_string()),
+        firewall_admin_key: Some("admin-rev-key".to_string()),
+        session_secret: Some("session-rev-secret".to_string()),
+        ..Config::default()
+    };
+    let (app, _) = build_app_with_custom_config(cfg);
+
+    // 1. Login to obtain pf_admin_session cookie
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"admin_key":"admin-rev-key"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let set_cookie = login_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    // 2. Cross-site Origin on cookie-authenticated POST is rejected with 403
+    let csrf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/profiles")
+                .header(header::COOKIE, &cookie_pair)
+                .header(header::HOST, "127.0.0.1:3000")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"bad_csrf"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. Invalid ProfilePayload limits (soft_char_limit > hard_char_limit) rejected with 400
+    let bad_profile = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/profiles")
+                .header(header::COOKIE, &cookie_pair)
+                .header(header::HOST, "127.0.0.1:3000")
+                .header(header::ORIGIN, "http://127.0.0.1:3000")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"id":"bad_prof","soft_char_limit":5000,"hard_char_limit":1000}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_profile.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Logout revokes the session token server-side
+    let logout_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), StatusCode::OK);
+
+    let after_logout = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/events")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_redacted_metrics_and_system_message_dlp_scrubbing() {
+    let (app, _state) = setup_test_app(None, 2000).await;
+
+    // Send a chat request with a secret inside a `system` message under `redact` DLP mode.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/inspect")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [
+                            { "role": "system", "content": "Internal key sk-proj-1234567890abcdef1234567890abcdef" },
+                            { "role": "user", "content": "Hello, please contact bob@example.com" }
+                        ],
+                        "dlp_mode": "redact"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let inspect_json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(inspect_json["verdict"], "REDACTED");
+    let evt_id = inspect_json["event_id"].as_str().unwrap();
+
+    // Persisted event must have scrubbed the secret in the system message too
+    let evt_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/events/{}", evt_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evt_resp.status(), StatusCode::OK);
+    let evt_bytes = to_bytes(evt_resp.into_body(), usize::MAX).await.unwrap();
+    let evt_json: serde_json::Value = serde_json::from_slice(&evt_bytes).unwrap();
+    let stored_raw = evt_json["raw_prompt"].as_str().unwrap();
+    assert!(!stored_raw.contains("sk-proj-1234567890abcdef"));
+    assert!(!stored_raw.contains("bob@example.com"));
+    assert!(stored_raw.contains("[REDACTED:EMAIL]"));
+
+    // /api/metrics must report redacted_requests = 1
+    let metrics_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let m_bytes = to_bytes(metrics_resp.into_body(), usize::MAX).await.unwrap();
+    let m_json: serde_json::Value = serde_json::from_slice(&m_bytes).unwrap();
+    assert_eq!(m_json["total_requests"], 1);
+    assert_eq!(m_json["redacted_requests"], 1);
+    assert_eq!(m_json["blocked_requests"], 0);
+}
+
+

@@ -381,7 +381,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
                       ? `Redacted (${formatCategory(result.primary_category)})`
                       : `Blocked (${formatCategory(result.primary_category)})`}
                   </div>
-                  <div className="panel-meta">
+                  <div className="panel-meta tabular">
                     Profile {result.profile_used} · {result.latency_ms?.toFixed(1)} ms
                   </div>
                 </div>
@@ -591,7 +591,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ activeProfileId, profile
                     ? `Assistant output redacted (${formatCategory(outputResult.primary_category)})`
                     : `Assistant output blocked (${formatCategory(outputResult.primary_category)})`}
                 </div>
-                <div className="panel-meta">
+                <div className="panel-meta tabular">
                   Profile {outputResult.profile_used} · {outputResult.latency_ms?.toFixed(1)} ms
                 </div>
               </div>

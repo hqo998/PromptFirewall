@@ -32,6 +32,7 @@ WORKDIR /app
 COPY --chown=firewall:firewall --from=rust-builder /app/target/release/prompt_firewall /app/prompt_firewall
 COPY --chown=firewall:firewall --from=frontend-builder /app/frontend/dist /app/frontend/dist
 COPY --chown=firewall:firewall data/attack_corpus.jsonl /app/data/attack_corpus.jsonl
+COPY --chown=firewall:firewall data/topic_packs.jsonl /app/data/topic_packs.jsonl
 
 ENV HOST=0.0.0.0 \
     PORT=3000 \
@@ -39,6 +40,7 @@ ENV HOST=0.0.0.0 \
     FASTEMBED_CACHE_DIR=/data/fastembed_cache \
     CLASSIFIER_CACHE_DIR=/data/classifier_cache \
     CORPUS_PATH=/app/data/attack_corpus.jsonl \
+    TOPIC_PACKS_PATH=/app/data/topic_packs.jsonl \
     FRONTEND_DIST_DIR=/app/frontend/dist \
     LOG_FORMAT=json
 

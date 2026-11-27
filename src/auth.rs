@@ -13,7 +13,8 @@ use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::LazyLock;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub const ADMIN_SESSION_COOKIE: &str = "pf_admin_session";
 
@@ -29,12 +30,15 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     hmac::verify(&EPHEMERAL_CMP_KEY, b.as_bytes(), tag_a.as_ref()).is_ok()
 }
 
+const MAX_REVOKED_NONCES: usize = 4096;
+
 /// HMAC-SHA256 signer for `HttpOnly` admin operator console session cookies.
 #[derive(Clone)]
 pub struct SessionSigner {
     key: hmac::Key,
     ttl_secs: u64,
     cookie_secure: bool,
+    revoked_nonces: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 impl SessionSigner {
@@ -50,6 +54,7 @@ impl SessionSigner {
             key: hmac::Key::new(hmac::HMAC_SHA256, &raw_key),
             ttl_secs: ttl_secs.max(60),
             cookie_secure,
+            revoked_nonces: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -76,14 +81,54 @@ impl SessionSigner {
         let Ok(exp) = exp_str.parse::<i64>() else {
             return false;
         };
-        if exp <= chrono::Utc::now().timestamp() {
+        let now = chrono::Utc::now().timestamp();
+        if exp <= now {
             return false;
         }
         let Ok(sig_bytes) = hex::decode(sig_hex) else {
             return false;
         };
         let payload = format!("{}.{}", exp_str, nonce_hex);
-        hmac::verify(&self.key, payload.as_bytes(), &sig_bytes).is_ok()
+        if hmac::verify(&self.key, payload.as_bytes(), &sig_bytes).is_err() {
+            return false;
+        }
+        let guard = self.revoked_nonces.lock().unwrap_or_else(|e| e.into_inner());
+        !guard.contains_key(nonce_hex)
+    }
+
+    /// Revokes a verified token's nonce until its expiration timestamp.
+    pub fn revoke_token(&self, token: &str) {
+        let mut parts = token.trim().splitn(3, '.');
+        let (Some(exp_str), Some(nonce_hex), Some(sig_hex)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return;
+        };
+        let Ok(exp) = exp_str.parse::<i64>() else {
+            return;
+        };
+        let Ok(sig_bytes) = hex::decode(sig_hex) else {
+            return;
+        };
+        let payload = format!("{}.{}", exp_str, nonce_hex);
+        if hmac::verify(&self.key, payload.as_bytes(), &sig_bytes).is_err() {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp();
+        if exp <= now {
+            return;
+        }
+        let mut guard = self.revoked_nonces.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, &mut v| v > now);
+        if guard.len() >= MAX_REVOKED_NONCES
+            && let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, v)| **v)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+        guard.insert(nonce_hex.to_string(), exp);
     }
 
     pub fn build_session_cookie(&self, is_https: bool) -> String {
@@ -222,13 +267,15 @@ pub async fn data_plane_auth_middleware(
     }
 
     let headers = req.headers();
-    if let Some(token) = extract_bearer_token(headers) {
-        if api_key.is_some_and(|k| constant_time_eq(token, k))
-            || admin_key.is_some_and(|k| constant_time_eq(token, k))
-        {
-            return Ok(next.run(req).await);
-        }
-    } else if admin_key.is_some() && has_valid_admin_cookie(&state, headers) {
+    let method = req.method().clone();
+    if admin_key.is_some() && has_valid_admin_cookie(&state, headers) {
+        verify_cookie_csrf(&state, &method, headers)?;
+        return Ok(next.run(req).await);
+    }
+    if let Some(token) = extract_bearer_token(headers)
+        && (api_key.is_some_and(|k| constant_time_eq(token, k))
+            || admin_key.is_some_and(|k| constant_time_eq(token, k)))
+    {
         return Ok(next.run(req).await);
     }
 
@@ -239,6 +286,54 @@ pub async fn data_plane_auth_middleware(
     ))
 }
 
+fn verify_cookie_csrf(
+    state: &AppState,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if matches!(
+        *method,
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) {
+        return Ok(());
+    }
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let sfs_norm = sfs.trim().to_ascii_lowercase();
+        if sfs_norm != "same-origin" && sfs_norm != "none" {
+            return Err(auth_fail(
+                state,
+                StatusCode::FORBIDDEN,
+                "Forbidden: Cross-site cookie request rejected",
+            ));
+        }
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let origin_trimmed = origin.trim();
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim);
+        let origin_host = origin_trimmed
+            .split("://")
+            .nth(1)
+            .map(|rest| rest.split('/').next().unwrap_or(rest));
+        let matches_host = host.is_some_and(|h| origin_host.is_some_and(|oh| oh.eq_ignore_ascii_case(h)));
+        let matches_cors = state
+            .config
+            .cors_allowed_origins
+            .iter()
+            .any(|allowed| allowed.trim().eq_ignore_ascii_case(origin_trimmed));
+        if !matches_host && !matches_cors {
+            return Err(auth_fail(
+                state,
+                StatusCode::FORBIDDEN,
+                "Forbidden: Origin mismatch on cookie-authenticated request",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Protects control-plane endpoints (`/api/*`, `/v1/corpus`).
 /// Requires `FIREWALL_ADMIN_KEY` (Bearer or signed `pf_admin_session` cookie) when auth is enabled.
 pub async fn admin_auth_middleware(
@@ -247,6 +342,9 @@ pub async fn admin_auth_middleware(
     next: Next,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     is_admin_authorized(&state, req.headers())?;
+    if extract_bearer_token(req.headers()).is_none() && has_valid_admin_cookie(&state, req.headers()) {
+        verify_cookie_csrf(&state, req.method(), req.headers())?;
+    }
     Ok(next.run(req).await)
 }
 
@@ -327,6 +425,12 @@ pub async fn logout_handler(
     peer_ip: Option<Extension<PeerIp>>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(err) = verify_cookie_csrf(&state, &axum::http::Method::POST, &headers) {
+        return err.into_response();
+    }
+    if let Some(token) = extract_cookie_value(&headers, ADMIN_SESSION_COOKIE) {
+        state.session_signer.revoke_token(&token);
+    }
     let is_https = request_is_https(
         peer_ip.and_then(|e| e.0.0),
         &headers,

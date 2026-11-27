@@ -10,6 +10,7 @@ interface MetricsCardsProps {
 export const MetricsCards: React.FC<MetricsCardsProps> = ({ metrics, onNavigateToReview }) => {
   const total = metrics?.total_inspections ?? 0;
   const passed = metrics?.passed_count ?? 0;
+  const redacted = metrics?.redacted_count ?? 0;
   const blocked = metrics?.blocked_count ?? 0;
   const blockRate = metrics?.block_rate_pct ?? (total > 0 ? (blocked / total) * 100 : 0);
   const reviewCount = metrics?.review_queue_count ?? 0;
@@ -33,6 +34,12 @@ export const MetricsCards: React.FC<MetricsCardsProps> = ({ metrics, onNavigateT
         <div className="kpi-value">{total.toLocaleString()}</div>
         <div className="kpi-sub">
           <span style={{ color: 'var(--pass)' }}>{passed.toLocaleString()} passed</span>
+          {redacted > 0 && (
+            <>
+              <span>·</span>
+              <span style={{ color: 'var(--warn)' }}>{redacted.toLocaleString()} redacted</span>
+            </>
+          )}
           <span>·</span>
           <span style={{ color: blocked > 0 ? 'var(--block)' : 'var(--text-muted)' }}>
             {blocked.toLocaleString()} blocked

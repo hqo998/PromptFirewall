@@ -15,24 +15,35 @@ use axum::{
 };
 use futures_util::StreamExt;
 use serde_json::json;
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const MAX_UPSTREAM_ERROR_BYTES: usize = 64 * 1024;
 
-static PROXY_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static PROXY_HTTP_CLIENTS: OnceLock<Mutex<HashMap<Vec<String>, reqwest::Client>>> = OnceLock::new();
 
-pub(super) fn proxy_http_client() -> &'static reqwest::Client {
-    PROXY_HTTP_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(16)
-            .build()
-            .expect("valid proxy HTTP client")
-    })
+pub(super) fn proxy_http_client(allowed_hosts: &[String]) -> reqwest::Client {
+    let mut key: Vec<String> = allowed_hosts
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    key.sort();
+    key.dedup();
+
+    let cache = PROXY_HTTP_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = guard.get(&key) {
+        return client.clone();
+    }
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    let client = crate::ssrf::build_ssrf_safe_client(&key, Duration::from_secs(5), 16);
+    guard.insert(key, client.clone());
+    client
 }
 
 pub(super) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {

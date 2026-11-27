@@ -1,11 +1,20 @@
 import { useEffect, useState, useRef } from 'react';
 import { SecurityEvent } from '../types';
+import { api } from './client';
 
-export function useEventStream(onEvent: (event: SecurityEvent) => void, enabled: boolean = true) {
+export function useEventStream(
+  onEvent: (event: SecurityEvent) => void,
+  enabled: boolean = true,
+  options?: { onLagged?: () => void; onUnauthorized?: () => void }
+) {
   const [isConnected, setIsConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
+  const onLaggedRef = useRef(options?.onLagged);
+  onLaggedRef.current = options?.onLagged;
+  const onUnauthorizedRef = useRef(options?.onUnauthorized);
+  onUnauthorizedRef.current = options?.onUnauthorized;
 
   useEffect(() => {
     if (!enabled) {
@@ -17,6 +26,15 @@ export function useEventStream(onEvent: (event: SecurityEvent) => void, enabled:
     let es: EventSource | null = null;
     let reconnectTimeout: number | undefined;
     let isDisposed = false;
+    let attempt = 0;
+
+    const scheduleReconnect = () => {
+      if (isDisposed || !enabled) return;
+      const baseMs = Math.min(30000, 1000 * Math.pow(2, attempt));
+      const jitterMs = Math.floor(Math.random() * 400);
+      attempt = Math.min(attempt + 1, 6);
+      reconnectTimeout = window.setTimeout(connect, baseMs + jitterMs);
+    };
 
     const connect = () => {
       if (isDisposed || !enabled) return;
@@ -28,9 +46,15 @@ export function useEventStream(onEvent: (event: SecurityEvent) => void, enabled:
             es?.close();
             return;
           }
+          attempt = 0;
           setIsConnected(true);
           setError(null);
         };
+
+        es.addEventListener('lagged', () => {
+          if (isDisposed) return;
+          onLaggedRef.current?.();
+        });
 
         es.onmessage = (e) => {
           if (isDisposed) return;
@@ -50,13 +74,28 @@ export function useEventStream(onEvent: (event: SecurityEvent) => void, enabled:
           setError('Live stream disconnected, reconnecting...');
           es?.close();
           es = null;
-          reconnectTimeout = window.setTimeout(connect, 3000);
+
+          // Probe auth session so expired cookies trigger LoginGate instead of infinite 401 loops
+          api
+            .getAuthSession()
+            .then((status) => {
+              if (isDisposed) return;
+              if (status.auth_required && !status.authenticated) {
+                setError('Session expired. Please sign in again.');
+                onUnauthorizedRef.current?.();
+                return;
+              }
+              scheduleReconnect();
+            })
+            .catch(() => {
+              if (!isDisposed) scheduleReconnect();
+            });
         };
       } catch (err) {
         if (isDisposed) return;
         setIsConnected(false);
         setError(`Failed to connect: ${String(err)}`);
-        reconnectTimeout = window.setTimeout(connect, 3000);
+        scheduleReconnect();
       }
     };
 

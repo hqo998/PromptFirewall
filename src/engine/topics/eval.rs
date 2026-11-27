@@ -158,16 +158,34 @@ impl TopicIndex {
         profile: &RiskProfile,
         vector_store: &VectorStore,
     ) -> Result<TopicEvalResult, String> {
+        self.evaluate_input_cancellable(req, raw_targets, norm_targets, profile, vector_store, None)
+    }
+
+    pub fn evaluate_input_cancellable(
+        &self,
+        req: &InspectRequest,
+        raw_targets: &[&str],
+        norm_targets: &[&str],
+        profile: &RiskProfile,
+        vector_store: &VectorStore,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<TopicEvalResult, String> {
         let policy = &profile.topic_policy;
         if !policy.enabled {
             return Ok(TopicEvalResult::default());
         }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Ok(TopicEvalResult::default());
+        }
 
-        let guard = self
-            .topics
-            .read()
-            .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
-        if guard.is_empty() {
+        let has_topics = {
+            let guard = self
+                .topics
+                .read()
+                .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
+            !guard.is_empty()
+        };
+        if !has_topics {
             return Ok(TopicEvalResult::default());
         }
 
@@ -176,9 +194,24 @@ impl TopicIndex {
         let combined_raw = raw_targets.join("\n");
         let combined_norm = norm_targets.join("\n");
 
+        // Compute restricted chunk embeddings BEFORE acquiring `self.topics.read()`
+        // so ONNX inference never blocks concurrent topic CRUD writes.
+        let chunk_embs = if !policy.restricted_topic_ids.is_empty() {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Ok(TopicEvalResult::default());
+            }
+            Self::embed_chunks(norm_targets, vector_store)?
+        } else {
+            Vec::new()
+        };
+
+        let guard = self
+            .topics
+            .read()
+            .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
+
         // 1. Evaluate Restricted (Blocklist) Topics
         if !policy.restricted_topic_ids.is_empty() {
-            let chunk_embs = Self::embed_chunks(norm_targets, vector_store)?;
             for topic_id in &policy.restricted_topic_ids {
                 let Some(compiled) = guard.get(topic_id) else {
                     continue;
@@ -432,15 +465,22 @@ impl TopicIndex {
             return Ok(TopicEvalResult::default());
         }
 
-        let guard = self
-            .topics
-            .read()
-            .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
-        if guard.is_empty() {
+        let has_topics = {
+            let guard = self
+                .topics
+                .read()
+                .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
+            !guard.is_empty()
+        };
+        if !has_topics {
             return Ok(TopicEvalResult::default());
         }
 
         let chunk_embs = Self::embed_chunks(&[norm_text], vector_store)?;
+        let guard = self
+            .topics
+            .read()
+            .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
         let judge_active = policy.judge_enabled && !skip_judge;
         let mut result = TopicEvalResult::default();
 

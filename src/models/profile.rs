@@ -194,6 +194,8 @@ pub struct TimelinePoint {
 pub struct MetricsSummary {
     pub total_requests: i64,
     pub blocked_requests: i64,
+    #[serde(default)]
+    pub redacted_requests: i64,
     pub block_rate: f64,
     pub flagged_for_review_count: i64,
     pub avg_latency_ms: f64,

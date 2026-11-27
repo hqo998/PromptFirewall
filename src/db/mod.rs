@@ -254,6 +254,7 @@ impl Database {
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 total_requests INTEGER NOT NULL DEFAULT 0,
                 blocked_requests INTEGER NOT NULL DEFAULT 0,
+                redacted_requests INTEGER NOT NULL DEFAULT 0,
                 flagged_for_review_count INTEGER NOT NULL DEFAULT 0,
                 sum_latency_ms REAL NOT NULL DEFAULT 0.0
             );
@@ -354,6 +355,23 @@ impl Database {
             "CREATE INDEX IF NOT EXISTS idx_events_prompt_category ON security_events (prompt_category)",
             [],
         )?;
+
+        // Idempotent schema migration for `metrics_totals.redacted_requests`
+        let metrics_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(metrics_totals)")?;
+            stmt.query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !metrics_cols.iter().any(|c| c == "redacted_requests") {
+            conn.execute(
+                "ALTER TABLE metrics_totals ADD COLUMN redacted_requests INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE metrics_totals SET redacted_requests = (SELECT COUNT(*) FROM security_events WHERE verdict = 'REDACTED') WHERE id = 1",
+                [],
+            )?;
+        }
 
         Ok(())
     }

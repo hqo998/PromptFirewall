@@ -706,6 +706,7 @@ export const ReviewQueueView: React.FC<ReviewQueueViewProps> = ({
                         <button
                           type="button"
                           className="row-open-btn"
+                          aria-label={`Inspect event ${ev.id}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             onSelectEvent(ev);

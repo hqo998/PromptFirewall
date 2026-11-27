@@ -174,15 +174,23 @@ impl RateLimiter {
         if !guard.contains_key(key) && guard.len() >= self.max_keys {
             let refill_window_secs = (self.burst / self.rps).ceil().max(60.0);
             let stale_cutoff = Duration::from_secs_f64((2.0 * refill_window_secs).max(60.0));
-            guard.retain(|_, b| now.saturating_duration_since(b.last_seen) <= stale_cutoff);
-
-            if guard.len() >= self.max_keys
-                && let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, b)| b.last_seen)
-                    .map(|(k, _)| k.clone())
+            // Bounded O(1)-capped eviction: inspect up to 64 entries and remove stale or oldest
+            let sample_keys: Vec<(String, Instant)> = guard
+                .iter()
+                .take(64)
+                .map(|(k, b)| (k.clone(), b.last_seen))
+                .collect();
+            let mut removed = false;
+            for (k, last_seen) in &sample_keys {
+                if now.saturating_duration_since(*last_seen) > stale_cutoff {
+                    guard.remove(k);
+                    removed = true;
+                }
+            }
+            if !removed
+                && let Some((oldest_key, _)) = sample_keys.iter().min_by_key(|(_, ts)| *ts)
             {
-                guard.remove(&oldest_key);
+                guard.remove(oldest_key);
             }
         }
 

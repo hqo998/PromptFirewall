@@ -197,8 +197,20 @@ impl InspectionPipeline {
                 };
             }
 
-            let norm_result = normalizer::normalize(&raw_for_scan);
-            let active_slice_norm = active_for_scan.as_deref().map(normalizer::normalize);
+            let norm_target = if guards_off {
+                crate::models::truncate_utf8_bytes(&raw_for_scan, 131_072)
+            } else {
+                raw_for_scan.as_str()
+            };
+            let norm_result = normalizer::normalize(norm_target);
+            let active_slice_norm = active_for_scan.as_deref().map(|s| {
+                let slice = if guards_off {
+                    crate::models::truncate_utf8_bytes(s, 131_072)
+                } else {
+                    s
+                };
+                normalizer::normalize(slice)
+            });
             let len_norm = active_slice_norm.as_ref().unwrap_or(&norm_result);
             let effective_length = len_norm.raw_chars.max(len_norm.normalized_chars);
 
@@ -500,6 +512,19 @@ impl InspectionPipeline {
                 profile.name,
                 elapsed_ms,
             );
+            if !guards_off
+                && let Some(ref tracker) = tracker_opt
+                && let Some(ref actor_key) = actor_key_opt
+            {
+                tracker.record_turn_with_event(
+                    actor_key,
+                    1.0,
+                    true,
+                    None,
+                    &event.raw_prompt,
+                    Some(event.id.clone()),
+                );
+            }
             self.persist_and_broadcast(&event).await;
             return PhaseAResult::EarlyResponse(Box::new(Self::inspect_response_from_event(
                 event,
@@ -512,7 +537,7 @@ impl InspectionPipeline {
         let scan_payloads: Vec<&ExtractedPayload> = scan_payloads_owned.iter().collect();
 
         // 8 & 8.5. Chunked Vector Store Search + TopicIndex Evaluation (reuses cached chunk embeddings)
-        let _embed_permit = match self.embedding_semaphore.acquire().await {
+        let embed_permit = match self.embedding_semaphore.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => {
                 return PhaseAResult::EarlyResponse(Box::new(
@@ -533,6 +558,7 @@ impl InspectionPipeline {
         let targets_owned = per_msg_norm_texts.clone();
         let cancel_for_search = cancelled.clone();
         let vector_and_topic_res = tokio::task::spawn_blocking(move || {
+            let _embed_permit = embed_permit;
             let norm_refs: Vec<&str> = targets_owned.iter().map(String::as_str).collect();
             let vec_res = vs_for_search.search_many_cancellable(
                 &norm_refs,
@@ -544,12 +570,13 @@ impl InspectionPipeline {
             {
                 let raw_refs: Vec<&str> = raw_targets_owned.iter().map(String::as_str).collect();
                 topic_idx_for_search
-                    .evaluate_input(
+                    .evaluate_input_cancellable(
                         &req_for_topics,
                         &raw_refs,
                         &norm_refs,
                         &profile_for_search,
                         &vs_for_search,
+                        Some(cancel_for_search.as_ref()),
                     )
                     .unwrap_or_else(|e| {
                         tracing::warn!("Topic evaluation failed: {}", e);
@@ -561,7 +588,6 @@ impl InspectionPipeline {
             (vec_res, topic_res)
         })
         .await;
-        drop(_embed_permit);
         let (vector_result, topic_eval) = match vector_and_topic_res {
             Ok((Ok(res), topic_res)) => (res, topic_res),
             Ok((Err(e), topic_res)) => {
@@ -663,6 +689,7 @@ impl InspectionPipeline {
                 .flat_map(|t| chunk_text(t, 1200, 200, 3))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .take(16)
                 .map(str::to_string)
                 .collect();
 
@@ -672,15 +699,19 @@ impl InspectionPipeline {
                 let clf_budget = Duration::from_millis(runtime_cfg.timeout_ms)
                     .saturating_sub(start.elapsed() + Duration::from_millis(35));
                 let clf_res = if clf_budget >= Duration::from_millis(50) {
-                    if let Ok(Ok(permit)) =
-                        tokio::time::timeout(clf_budget, self.classifier_semaphore.acquire()).await
+                    if let Ok(Ok(permit)) = tokio::time::timeout(
+                        clf_budget,
+                        self.classifier_semaphore.clone().acquire_owned(),
+                    )
+                    .await
                     {
                         let remaining_budget = Duration::from_millis(runtime_cfg.timeout_ms)
                             .saturating_sub(start.elapsed() + Duration::from_millis(35));
-                        let out = if remaining_budget >= Duration::from_millis(30) {
+                        if remaining_budget >= Duration::from_millis(30) {
                             tokio::time::timeout(
                                 remaining_budget,
                                 tokio::task::spawn_blocking(move || {
+                                    let _clf_permit = permit;
                                     let refs: Vec<&str> =
                                         chunks_owned.iter().map(String::as_str).collect();
                                     clf.classify_chunks_cancellable(
@@ -693,9 +724,7 @@ impl InspectionPipeline {
                             .ok()
                         } else {
                             None
-                        };
-                        drop(permit);
-                        out
+                        }
                     } else {
                         None
                     }
@@ -801,6 +830,7 @@ impl InspectionPipeline {
         let mut redacted_prompt: Option<String> = None;
         let mut redacted_messages: Option<Vec<ChatMessage>> = None;
 
+        let mut skipped_non_user_dlp = false;
         if effective_dlp_mode != DlpMode::Off {
             let mut seen_rule_ids: HashSet<String> = HashSet::new();
 
@@ -821,6 +851,9 @@ impl InspectionPipeline {
                         msg.role.to_ascii_lowercase().as_str(),
                         "system" | "assistant"
                     );
+                    if !untrusted_role && !msg.content.is_empty() {
+                        skipped_non_user_dlp = true;
+                    }
                     let within_scan_scope =
                         !(active_msg_start > 0 && skipped_prior_turns && idx < active_msg_start);
                     if untrusted_role
@@ -926,7 +959,8 @@ impl InspectionPipeline {
         let dlp_already_clean = effective_dlp_mode != DlpMode::Off
             && !has_dlp
             && !profile.muted_rule_ids.iter().any(|r| r.starts_with("DLP-"))
-            && !skipped_prior_turns;
+            && !skipped_prior_turns
+            && !skipped_non_user_dlp;
         let (event_raw_prompt, event_normalized_prompt) = Self::format_stored_prompt_pair(
             runtime_cfg.prompt_storage_mode,
             &base_raw_prompt,

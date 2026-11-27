@@ -118,6 +118,7 @@ impl Database {
 
         // Maintain O(1) greenfield metrics rollup tables inside the same transaction
         let is_blocked = i64::from(event.verdict == Verdict::Blocked);
+        let is_redacted = i64::from(event.verdict == Verdict::Redacted);
         let is_passed = 1 - is_blocked;
         let is_flagged = i64::from(event.flagged_for_review);
 
@@ -125,10 +126,11 @@ impl Database {
             "UPDATE metrics_totals
              SET total_requests = total_requests + 1,
                  blocked_requests = blocked_requests + ?1,
-                 flagged_for_review_count = flagged_for_review_count + ?2,
-                 sum_latency_ms = sum_latency_ms + ?3
+                 redacted_requests = redacted_requests + ?2,
+                 flagged_for_review_count = flagged_for_review_count + ?3,
+                 sum_latency_ms = sum_latency_ms + ?4
              WHERE id = 1",
-            params![is_blocked, is_flagged, event.latency_ms],
+            params![is_blocked, is_redacted, is_flagged, event.latency_ms],
         )?;
 
         tx.execute(
@@ -462,20 +464,38 @@ impl Database {
     // Metrics Aggregation
     // =========================================================================
 
+    pub fn get_latest_event(&self) -> Result<Option<SecurityEvent>> {
+        let conn = self.lock_reader()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, raw_prompt, normalized_prompt, verdict, confidence,
+                    risk_score, primary_category, matched_signals, vector_matches,
+                    normalization_flags, flagged_for_review, review_status,
+                    review_notes, profile_name, latency_ms, created_at, prompt_category,
+                    topic_matches, refusal_message
+             FROM security_events
+             ORDER BY created_at DESC
+             LIMIT 1",
+        )?;
+        stmt.query_row([], Self::row_to_security_event)
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn get_metrics(&self) -> Result<MetricsSummary> {
         let conn = self.lock_reader()?;
 
-        let (total_requests, blocked_requests, flagged_for_review_count, sum_latency_ms): (
-            i64,
-            i64,
-            i64,
-            f64,
-        ) = conn.query_row(
-            "SELECT total_requests, blocked_requests, flagged_for_review_count, sum_latency_ms
+        let (
+            total_requests,
+            blocked_requests,
+            redacted_requests,
+            flagged_for_review_count,
+            sum_latency_ms,
+        ): (i64, i64, i64, i64, f64) = conn.query_row(
+            "SELECT total_requests, blocked_requests, redacted_requests, flagged_for_review_count, sum_latency_ms
              FROM metrics_totals
              WHERE id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
 
         let avg_latency_ms = if total_requests > 0 {
@@ -556,6 +576,7 @@ impl Database {
         Ok(MetricsSummary {
             total_requests,
             blocked_requests,
+            redacted_requests,
             block_rate,
             flagged_for_review_count,
             avg_latency_ms,

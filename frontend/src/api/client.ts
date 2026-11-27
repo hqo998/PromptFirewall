@@ -31,8 +31,8 @@ export function setUnauthorizedHandler(handler: (() => void) | null) {
 async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', ...options?.headers },
     ...options,
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
   });
   if (!res.ok) {
     if (res.status === 401 && url !== '/api/auth/login' && unauthorizedHandler) {
@@ -84,6 +84,7 @@ export const api = {
     const raw = await fetchJson<{
       total_requests: number;
       blocked_requests: number;
+      redacted_requests?: number;
       block_rate: number;
       flagged_for_review_count: number;
       avg_latency_ms: number;
@@ -97,9 +98,11 @@ export const api = {
         { count: m.count, blocked: m.blocked, block_rate: m.block_rate * 100 },
       ])
     ) as MetricsSummary['category_stats'];
+    const redacted = raw.redacted_requests ?? 0;
     return {
       total_inspections: raw.total_requests,
-      passed_count: raw.total_requests - raw.blocked_requests,
+      passed_count: Math.max(0, raw.total_requests - raw.blocked_requests - redacted),
+      redacted_count: redacted,
       blocked_count: raw.blocked_requests,
       block_rate_pct: raw.block_rate * 100,
       review_queue_count: raw.flagged_for_review_count,
@@ -168,7 +171,7 @@ export const api = {
       success: boolean;
       topic_updated?: string | null;
       event: SecurityEvent;
-    }>(`/api/events/${id}/review`, {
+    }>(`/api/events/${encodeURIComponent(id)}/review`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -182,16 +185,21 @@ export const api = {
       body: JSON.stringify(profile),
     }),
   updateProfile: (id: string, profile: Partial<RiskProfile>) =>
-    fetchJson<RiskProfile>(`/api/profiles/${id}`, {
+    fetchJson<RiskProfile>(`/api/profiles/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(profile),
     }),
   activateProfile: (id: string) =>
-    fetchJson<{ success: boolean; active_profile: string }>(`/api/profiles/${id}/activate`, {
-      method: 'POST',
-    }),
+    fetchJson<{ success: boolean; active_profile: string }>(
+      `/api/profiles/${encodeURIComponent(id)}/activate`,
+      {
+        method: 'POST',
+      }
+    ),
   deleteProfile: (id: string) =>
-    fetchJson<{ success: boolean }>(`/api/profiles/${id}`, { method: 'DELETE' }),
+    fetchJson<{ success: boolean }>(`/api/profiles/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   // Corpus
   getCorpus: (params?: { polarity?: string; category?: string; search?: string }) => {
@@ -207,7 +215,9 @@ export const api = {
       body: JSON.stringify(entry),
     }),
   deleteCorpusEntry: (id: string) =>
-    fetchJson<{ success: boolean }>(`/api/corpus/${id}`, { method: 'DELETE' }),
+    fetchJson<{ success: boolean }>(`/api/corpus/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   // Rule Stats
   getRuleStats: () => fetchJson<RuleStat[]>('/api/rule-stats'),
@@ -285,6 +295,9 @@ export const api = {
   exportTopics: async () => {
     const res = await fetch('/api/topics/export', { credentials: 'same-origin' });
     if (!res.ok) {
+      if (res.status === 401 && unauthorizedHandler) {
+        unauthorizedHandler();
+      }
       throw new Error(`Export failed (${res.status})`);
     }
     return res.text();

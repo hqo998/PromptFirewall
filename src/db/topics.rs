@@ -246,7 +246,7 @@ impl Database {
         Ok(t)
     }
 
-    pub fn delete_topic(&self, id: &str) -> Result<bool> {
+    pub fn delete_topic(&self, id: &str) -> Result<Option<String>> {
         let mut conn = self.lock_writer()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<(String, i64)> = tx
@@ -258,7 +258,7 @@ impl Database {
             .optional()?;
 
         let Some((target_id, is_builtin)) = row else {
-            return Ok(false);
+            return Ok(None);
         };
         if is_builtin != 0 {
             return Err(DbError::Validation(
@@ -297,6 +297,6 @@ impl Database {
             }
         }
         tx.commit()?;
-        Ok(affected > 0)
+        Ok(if affected > 0 { Some(target_id) } else { None })
     }
 }

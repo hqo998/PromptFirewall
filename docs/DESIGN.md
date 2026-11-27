@@ -181,7 +181,7 @@ Content lives inside a centered `1440px` maximum-width viewport (`1.5rem` outer 
 
 Multi-metric summaries (the 4-column KPI strip and 4-column Playground pipeline trace) share a single outer container divided internally by 1px hairlines rather than floating as separate cards. Secondary panels (`Threat Categories` and `Traffic Timeline`) sit in a balanced 2-column grid (`1.25rem` gap), while the Profile Editor (`ProfileManager`) and Runtime Configuration (`SettingsPanel`) use an asymmetric `1.2fr 1fr` split (`.profile-editor-grid`).
 
-At `1024px` and below, 4-column strips collapse to `2×2` grids and 2-column panels stack to a single column. At `720px` and below, the top navigation wraps the tab strip onto a scrollable second row and all multi-column grids collapse to single-column stacks.
+At `1024px` and below, 4-column strips collapse to `2×2` grids and 2-column panels stack to a single column. At `900px` and below, the top navigation wraps the tab strip onto a scrollable second row; at `768px` and below, all multi-column grids collapse to single-column stacks.
 
 ## Elevation & Depth
 
@@ -206,7 +206,7 @@ Controls are compact, hairline-framed, and consistent across every view, relying
 
 ### Buttons
 - **Shape:** Slightly rounded rectangular controls (`6px` radius).
-- **Primary:** Solid Signal Cobalt (`#3b82f6`) with crisp white text and `0.42rem 0.8rem` padding; darkens to `#2563eb` on hover.
+- **Primary:** Solid Cobalt (`#2563eb`) with crisp white text (WCAG AA ~5.17:1 contrast) and `0.42rem 0.8rem` padding; darkens to `#1d4ed8` on hover.
 - **Secondary / Ghost:** Slate Elevated (`#161c28`) with a 1px hairline border (`#202836`) brightening to `#313d52` on hover; Ghost buttons stay transparent until hovered (`#1b2232`).
 - **Semantic Actions:** Pass (`#34d399`) and Danger (`#fb7185`) actions use translucent tinted fills (`0.1` opacity) and matching borders rather than solid neon blocks; compact table/toolbar actions scale down to `0.25rem 0.55rem` padding.
 - **Focus:** `2px solid` Cobalt Ice (`#93c5fd`) outline with `2px` offset on `:focus-visible`.
@@ -221,7 +221,7 @@ Controls are compact, hairline-framed, and consistent across every view, relying
 - **Native Ranges & Checkboxes:** Inherit root `accent-color: #3b82f6` under `color-scheme: dark`.
 
 ### Navigation
-- **Top Bar:** Sticky `52px` header on Obsidian Canvas (`#0b0e14`) with a 1px bottom border; 7 primary tabs (`Dashboard`, `Review Queue`, `Sessions`, `Playground`, `Risk Profiles`, `Vector Corpus`, `Settings`) sit flush with a `2px` Signal Cobalt bottom indicator on the active route and a compact numeric badge on Review Queue only when pending items exceed zero.
+- **Top Bar:** Sticky `52px` header on Obsidian Canvas (`#0b0e14`) with a 1px bottom border; 8 primary tabs (`Dashboard`, `Review Queue`, `Sessions`, `Playground`, `Risk Profiles`, `Topics`, `Vector Corpus`, `Settings`) sit flush with a `2px` Signal Cobalt bottom indicator on the active route and a compact numeric badge on Review Queue only when pending items exceed zero.
 
 ### Tables & Inspector Drawer
 - **Sortable Tables:** Full-width `<tbody>` rows on Slate Surface (`#111620`) with Recessed Well (`#0d1119`) headers; sortable headers render full-cell `<button>` elements inside `<th scope="col" aria-sort>`, and data rows are directly clickable (`#1b2232` hover) to open the inspector (`EventLogTable` includes a sortable/filterable `Type` column for `prompt_category`, and `SessionsPanel` expands rows inline to inspect linked turn history).

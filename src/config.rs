@@ -381,6 +381,12 @@ impl Config {
                     None
                 }
             }
+        } else if !self.allow_plaintext_db_secrets && self.settings_encryption_key.is_some() {
+            tracing::error!(
+                "Refusing plaintext persisted {} while ALLOW_PLAINTEXT_DB_SECRETS=false and SETTINGS_ENCRYPTION_KEY is set",
+                key_name
+            );
+            None
         } else {
             Some(trimmed.to_string())
         }

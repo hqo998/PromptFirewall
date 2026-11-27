@@ -6,7 +6,7 @@ A local-first, real-time AI security firewall and operator console built with Ru
 
 ## What Threats Are Detected & Blocked?
 
-Prompt Firewall protects AI applications and agents across 12 threat categories:
+Prompt Firewall protects AI applications and agents across 14 threat categories (including **Restricted Topic** and **Off-Topic** policy enforcement):
 
 | Threat Category | What It Catches |
 |---|---|
@@ -32,7 +32,7 @@ Prompt Firewall protects AI applications and agents across 12 threat categories:
 - **Bidirectional DLP & Output Guardrails:** Evaluates 12 secret/PII patterns and 4 output guards (`OUT-CANARY-LEAK`, `OUT-SYSTEM-LEAK` verbatim/trigram overlap, `OUT-XSS`, `OUT-EXFIL-URL`) in `off`, `flag`, `redact` (`[REDACTED:<TYPE>]`), or `block` mode, and automatically scrubs secrets before persisting audit events.
 - **Drop-In OpenAI Proxy (`/v1/chat/completions`, `/v1/models`):** Point any OpenAI-compatible client to `/v1` to inspect inbound messages/tool calls and outbound streaming or non-streaming completions before forwarding to your LLM provider (returning HTTP `403` on block). Supports `X-Firewall-Profile`, `X-Firewall-Dlp`, `X-Firewall-Canary`, `X-Upstream-Authorization`, `X-Session-Id`, and `X-Chat-Id`.
 - **Fail-Safe Timeouts & Multi-Turn Session Tracking:** Enforces a configurable fail-closed SLA timeout (default `500ms`) and tracks multi-turn probing/repeat-block escalation across sliding windows (`SessionTracker`, deterministic `chat:<12-hex>` keys, turn-hash deduplication, and dedicated **Sessions** UI).
-- **Live 7-Tab Operator Console:** Real-time dashboard with **Dashboard** (prompt source categories `input`/`user`/`system`/`output`/`tool`/`mcp`/`assistant`), **Review Queue**, **Sessions**, **Playground** (Input & Output Guard), **Risk Profiles** (`default`, `coding_assistant`, `strict_enterprise`, `guards_off`, plus custom CRUD), **Vector Corpus**, and live **Settings**.
+- **Live 8-Tab Operator Console:** Real-time dashboard with **Dashboard** (prompt source categories `input`/`user`/`system`/`output`/`tool`/`mcp`/`assistant`), **Review Queue**, **Sessions**, **Playground** (Input & Output Guard), **Risk Profiles** (`default`, `coding_assistant`, `strict_enterprise`, `guards_off`, plus custom CRUD), **Topics** (built-in & custom allowlist/blocklist packs + live tester), **Vector Corpus**, and live **Settings**.
 
 ## Dashboard Tour
 

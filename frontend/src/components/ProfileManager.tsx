@@ -529,6 +529,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                     <button
                       key={String(val)}
                       type="button"
+                      aria-pressed={currentTopicPolicy.enabled === val}
                       className={`seg-btn ${currentTopicPolicy.enabled === val ? 'active' : ''}`}
                       onClick={() =>
                         updateTopicPolicy((prev) => ({ ...prev, enabled: val }))

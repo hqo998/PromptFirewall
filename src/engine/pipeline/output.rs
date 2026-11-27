@@ -55,7 +55,8 @@ impl InspectionPipeline {
             let vs = self.vector_store.clone();
             let skip_judge = req.skip_judge;
             tokio::task::spawn_blocking(move || {
-                let norm = normalizer::normalize(&raw_text);
+                let norm_input = crate::models::truncate_utf8_bytes(&raw_text, 131_072);
+                let norm = normalizer::normalize(norm_input);
                 topic_idx
                     .evaluate_output(&raw_text, &norm.normalized_text, &prof_clone, skip_judge, &vs)
                     .unwrap_or_default()

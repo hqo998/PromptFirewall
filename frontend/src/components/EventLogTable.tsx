@@ -367,7 +367,7 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
                       >
                         <span className="prompt-cell">{ev.raw_prompt}</span>
                         {ruleCount > 0 && (
-                          <span className="tag tag-neutral mono" style={{ fontSize: '0.7rem' }}>
+                          <span className="tag tag-neutral mono tabular" style={{ fontSize: '0.7rem' }}>
                             {ruleCount} {ruleCount === 1 ? 'rule' : 'rules'}
                           </span>
                         )}

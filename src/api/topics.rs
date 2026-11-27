@@ -329,15 +329,14 @@ pub(super) async fn delete_topic_handler(
     ensure_topics_seeded(&state).await?;
     let db = state.db.clone();
     let delete_id = id.clone();
-    let deleted = run_db(move || db.delete_topic(&delete_id)).await?;
-    if !deleted {
+    let Some(deleted_id) = run_db(move || db.delete_topic(&delete_id)).await? else {
         return Err(api_err(
             StatusCode::NOT_FOUND,
             format!("Topic '{}' not found", id),
         ));
-    }
-    state.pipeline.topic_index().remove_topic(&id);
-    Ok(Json(json!({ "success": true, "id": id })))
+    };
+    state.pipeline.topic_index().remove_topic(&deleted_id);
+    Ok(Json(json!({ "success": true, "id": deleted_id })))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -528,6 +527,26 @@ pub(super) async fn import_topics_handler(
             StatusCode::BAD_REQUEST,
             "No valid topic records supplied for import",
         ));
+    }
+    if items.len() > 100 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Too many topics in single import (max 100)",
+        ));
+    }
+    for (idx, item) in items.iter().enumerate() {
+        if item.examples.len() > 100
+            || item.counter_examples.len() > 100
+            || item.keywords.len() > 100
+        {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Topic item {} exceeds per-field list limit (max 100 examples/counter_examples/keywords)",
+                    idx + 1
+                ),
+            ));
+        }
     }
 
     let db = state.db.clone();
