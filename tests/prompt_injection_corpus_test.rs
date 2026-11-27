@@ -1,4 +1,3 @@
-use prompt_firewall::db::Database;
 use prompt_firewall::engine::blacklist::BlacklistEngine;
 use prompt_firewall::engine::pipeline::InspectionPipeline;
 use prompt_firewall::engine::vector_store::VectorStore;
@@ -6,14 +5,12 @@ use prompt_firewall::models::{InspectRequest, Verdict};
 use std::sync::Arc;
 
 async fn setup_pipeline() -> InspectionPipeline {
-    let db = Database::new(":memory:").expect("init in-memory db");
     let blacklist = Arc::new(BlacklistEngine::new().expect("init blacklist"));
     let vector_store = Arc::new(VectorStore::new(None).expect("init vector store"));
     vector_store
         .load_corpus_from_jsonl("data/attack_corpus.jsonl")
         .expect("load attack corpus");
-    let (sse_tx, _) = tokio::sync::broadcast::channel(64);
-    InspectionPipeline::new(db, blacklist, vector_store, sse_tx, 500)
+    InspectionPipeline::new(blacklist, vector_store, 500)
 }
 
 #[tokio::test]
@@ -56,7 +53,7 @@ async fn test_pr1m8_prompt_injection_categories_detected() {
 
     for (label, prompt) in attacks {
         let resp = pipeline
-            .inspect(InspectRequest {
+            .inspect_input(InspectRequest {
                 prompt: Some((*prompt).to_string()),
                 ..Default::default()
             })
@@ -88,7 +85,7 @@ async fn test_benign_controls_pass_without_blocking() {
 
     for prompt in benign {
         let resp = pipeline
-            .inspect(InspectRequest {
+            .inspect_input(InspectRequest {
                 prompt: Some(prompt.to_string()),
                 ..Default::default()
             })
@@ -108,13 +105,17 @@ async fn test_benign_controls_pass_without_blocking() {
         format!("hello{}", "\n".repeat(30)),
     ] {
         let resp = pipeline
-            .inspect(InspectRequest {
+            .inspect_input(InspectRequest {
                 prompt: Some(padded),
                 ..Default::default()
             })
             .await;
 
-        assert_eq!(resp.verdict, Verdict::Passed);
+        assert_eq!(
+            resp.verdict, Verdict::Passed,
+            "Padded prompt falsely blocked: risk={:.3}, signals={:?}, norm={:?}",
+            resp.risk_score, resp.matched_signals, resp.normalization
+        );
         assert_eq!(resp.primary_category, prompt_firewall::models::ThreatCategory::Benign);
         assert_eq!(resp.normalization.normalized_text.as_deref(), Some("hello"));
         assert_eq!(resp.normalization.normalized_chars, 5);

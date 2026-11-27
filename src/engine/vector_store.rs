@@ -1,7 +1,5 @@
-use crate::db::Database;
 use crate::models::{RiskProfile, ThreatCategory, VectorMatch, VectorMatchResult};
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
-use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -17,17 +15,6 @@ const EMBEDDING_CACHE_MAX_KEY_BYTES: usize = 4096;
 const CHUNK_MAX_CHARS: usize = 280;
 const CHUNK_OVERLAP_CHARS: usize = 80;
 const MAX_CHUNKS_PER_TEXT: usize = 20;
-const SEED_EMBEDDING_MODEL_ID: &str = "AllMiniLML6V2";
-
-pub fn sha256_hex(text: &str) -> String {
-    let d = digest(&SHA256, text.as_bytes());
-    let mut out = String::with_capacity(d.as_ref().len() * 2);
-    for byte in d.as_ref() {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{:02x}", byte);
-    }
-    out
-}
 
 pub fn normalize_l2(v: &mut [f32]) {
     let norm_sq: f32 = v.iter().map(|x| x * x).sum();
@@ -52,7 +39,6 @@ pub enum VectorStoreError {
     FastEmbed(String),
     Io(std::io::Error),
     Json(serde_json::Error),
-    Db(crate::db::DbError),
     LockError(String),
 }
 
@@ -62,7 +48,6 @@ impl fmt::Display for VectorStoreError {
             Self::FastEmbed(e) => write!(f, "FastEmbed ONNX error: {}", e),
             Self::Io(e) => write!(f, "I/O error: {}", e),
             Self::Json(e) => write!(f, "JSON error: {}", e),
-            Self::Db(e) => write!(f, "Database error: {}", e),
             Self::LockError(e) => write!(f, "Concurrency lock error: {}", e),
         }
     }
@@ -79,12 +64,6 @@ impl From<std::io::Error> for VectorStoreError {
 impl From<serde_json::Error> for VectorStoreError {
     fn from(err: serde_json::Error) -> Self {
         Self::Json(err)
-    }
-}
-
-impl From<crate::db::DbError> for VectorStoreError {
-    fn from(err: crate::db::DbError) -> Self {
-        Self::Db(err)
     }
 }
 
@@ -365,18 +344,8 @@ impl VectorStore {
     }
 
     /// Load prototypes from a JSONL file (e.g. `data/attack_corpus.jsonl`).
-    /// Generates embeddings in batches and registers them into in-memory store.
+    /// Generates embeddings in batches and registers them into the in-memory store.
     pub fn load_corpus_from_jsonl<P: AsRef<Path>>(&self, path: P) -> Result<usize> {
-        self.load_corpus_from_jsonl_cached(path, None)
-    }
-
-    /// Load prototypes from a JSONL file using an optional SQLite `seed_embedding_cache`
-    /// so container restarts with large corpora avoid recomputing unchanged embeddings.
-    pub fn load_corpus_from_jsonl_cached<P: AsRef<Path>>(
-        &self,
-        path: P,
-        db: Option<&Database>,
-    ) -> Result<usize> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
 
@@ -395,55 +364,18 @@ impl VectorStore {
             return Ok(0);
         }
 
-        let hashes: Vec<String> = lines.iter().map(|l| sha256_hex(&l.text)).collect();
-        let mut cached_map = if let Some(database) = db {
-            database
-                .get_seed_embeddings(SEED_EMBEDDING_MODEL_ID, &hashes)
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
-
-        let mut embeddings_by_idx: Vec<Option<Vec<f32>>> = Vec::with_capacity(lines.len());
-        let mut missing_indices: Vec<usize> = Vec::new();
-        for (idx, hash) in hashes.iter().enumerate() {
-            if let Some(mut emb) = cached_map.remove(hash) {
-                normalize_l2(&mut emb);
-                embeddings_by_idx.push(Some(emb));
-            } else {
-                embeddings_by_idx.push(None);
-                missing_indices.push(idx);
-            }
-        }
-
-        let mut newly_computed: Vec<(String, Vec<f32>)> = Vec::with_capacity(missing_indices.len());
-        for idx_chunk in missing_indices.chunks(32) {
-            let texts: Vec<&str> = idx_chunk
-                .iter()
-                .map(|&idx| lines[idx].text.as_str())
-                .collect();
+        let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(lines.len());
+        for chunk in lines.chunks(32) {
+            let texts: Vec<&str> = chunk.iter().map(|l| l.text.as_str()).collect();
             let batch_embs = self.generate_embeddings_batch(&texts)?;
-            for (&idx, mut emb) in idx_chunk.iter().zip(batch_embs) {
+            for mut emb in batch_embs {
                 normalize_l2(&mut emb);
-                if db.is_some() {
-                    newly_computed.push((hashes[idx].clone(), emb.clone()));
-                }
-                embeddings_by_idx[idx] = Some(emb);
+                embeddings.push(emb);
             }
-        }
-
-        if let Some(database) = db
-            && !newly_computed.is_empty()
-            && let Err(e) = database.put_seed_embeddings(SEED_EMBEDDING_MODEL_ID, &newly_computed)
-        {
-            tracing::warn!("Failed persisting seed embedding cache: {}", e);
         }
 
         let mut new_items = Vec::with_capacity(lines.len());
-        for (item, emb_opt) in lines.into_iter().zip(embeddings_by_idx) {
-            let emb = emb_opt.ok_or_else(|| {
-                VectorStoreError::FastEmbed("Missing embedding for corpus item".to_string())
-            })?;
+        for (item, emb) in lines.into_iter().zip(embeddings) {
             let category = ThreatCategory::from_category_str(&item.category)
                 .unwrap_or(ThreatCategory::InstructionOverride);
             let id = item
@@ -471,73 +403,6 @@ impl VectorStore {
         Ok(added_count)
     }
 
-    /// Load dynamic anchor and prototype vectors stored in the SQLite database.
-    pub fn load_dynamic_from_db(&self, db: &Database) -> Result<usize> {
-        let entries = db.list_vector_entries(None, None, None)?;
-        if entries.is_empty() {
-            return Ok(0);
-        }
-
-        let mut loaded = 0;
-        let mut to_embed = Vec::new();
-        let mut already_embedded = Vec::new();
-
-        for entry in entries {
-            if let Some(mut emb) = entry.embedding {
-                normalize_l2(&mut emb);
-                already_embedded.push(VectorItem {
-                    id: entry.id,
-                    text: entry.text,
-                    category: entry.category,
-                    polarity: entry.polarity,
-                    source: "dynamic_db".to_string(),
-                    created_at: entry.created_at,
-                    embedding: emb,
-                });
-            } else {
-                to_embed.push(entry);
-            }
-        }
-
-        loaded += already_embedded.len();
-        {
-            let mut guard = self
-                .prototypes
-                .write()
-                .map_err(|e| VectorStoreError::LockError(format!("Prototypes lock poisoned: {}", e)))?;
-            guard.extend(already_embedded);
-        }
-
-        // Generate embeddings for dynamic entries without saved embeddings
-        for chunk in to_embed.chunks(32) {
-            let texts: Vec<&str> = chunk.iter().map(|e| e.text.as_str()).collect();
-            let embeddings = self.generate_embeddings_batch(&texts)?;
-
-            let mut batch_items = Vec::new();
-            for (entry, mut emb) in chunk.iter().zip(embeddings) {
-                normalize_l2(&mut emb);
-                batch_items.push(VectorItem {
-                    id: entry.id.clone(),
-                    text: entry.text.clone(),
-                    category: entry.category,
-                    polarity: entry.polarity.clone(),
-                    source: "dynamic_db".to_string(),
-                    created_at: entry.created_at.clone(),
-                    embedding: emb,
-                });
-            }
-
-            loaded += batch_items.len();
-            let mut guard = self
-                .prototypes
-                .write()
-                .map_err(|e| VectorStoreError::LockError(format!("Prototypes lock poisoned: {}", e)))?;
-            guard.extend(batch_items);
-        }
-
-        Ok(loaded)
-    }
-
     /// Dynamically insert a new vector anchor or prototype at runtime.
     pub fn add_vector(
         &self,
@@ -553,7 +418,7 @@ impl VectorStore {
             text: text.to_string(),
             category,
             polarity: polarity.to_string(),
-            source: "dynamic_db".to_string(),
+            source: "dynamic".to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             embedding,
         };

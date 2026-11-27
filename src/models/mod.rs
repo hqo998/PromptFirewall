@@ -2,11 +2,9 @@ use serde::{Deserialize, Serialize};
 
 pub mod extraction;
 pub mod profile;
-pub mod topics;
 
 pub use extraction::*;
 pub use profile::*;
-pub use topics::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,8 +21,6 @@ pub enum ThreatCategory {
     MemoryPoisoning,
     DataExfiltration,
     PiiSecrets,
-    RestrictedTopic,
-    OffTopic,
     Benign,
 }
 
@@ -43,8 +39,6 @@ impl ThreatCategory {
             Self::MemoryPoisoning => "memory_poisoning",
             Self::DataExfiltration => "data_exfiltration",
             Self::PiiSecrets => "pii_secrets",
-            Self::RestrictedTopic => "restricted_topic",
-            Self::OffTopic => "off_topic",
             Self::Benign => "benign",
         }
     }
@@ -63,8 +57,6 @@ impl ThreatCategory {
             "memory_poisoning" => Some(Self::MemoryPoisoning),
             "data_exfiltration" => Some(Self::DataExfiltration),
             "pii_secrets" => Some(Self::PiiSecrets),
-            "restricted_topic" => Some(Self::RestrictedTopic),
-            "off_topic" => Some(Self::OffTopic),
             "benign" => Some(Self::Benign),
             _ => None,
         }
@@ -84,8 +76,6 @@ impl ThreatCategory {
             Self::MemoryPoisoning,
             Self::DataExfiltration,
             Self::PiiSecrets,
-            Self::RestrictedTopic,
-            Self::OffTopic,
             Self::Benign,
         ]
     }
@@ -131,6 +121,12 @@ impl Verdict {
     }
 }
 
+impl std::fmt::Display for Verdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
 /// Configurable DLP handling policy per RiskProfile or per request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -160,12 +156,6 @@ impl DlpMode {
             "block" => Some(Self::Block),
             _ => None,
         }
-    }
-}
-
-impl std::fmt::Display for Verdict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
     }
 }
 
@@ -210,8 +200,6 @@ pub struct InspectRequest {
     pub mcp_request: Option<serde_json::Value>,
     #[serde(default)]
     pub dlp_mode: Option<DlpMode>,
-    #[serde(default)]
-    pub skip_judge: bool,
 }
 
 /// Request payload for `POST /v1/inspect/output` assistant output guardrails.
@@ -228,8 +216,6 @@ pub struct OutputInspectRequest {
     pub canary_tokens: Option<Vec<String>>,
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
-    #[serde(default)]
-    pub skip_judge: bool,
 }
 
 /// Response payload from `POST /v1/inspect/output`.
@@ -245,10 +231,6 @@ pub struct OutputInspectResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redacted_text: Option<String>,
     pub matched_signals: Vec<MatchedSignal>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub topic_matches: Vec<TopicMatchDetail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refusal_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -297,40 +279,6 @@ pub struct InspectResponse {
     pub redacted_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redacted_messages: Option<Vec<ChatMessage>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub topic_matches: Vec<TopicMatchDetail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refusal_message: Option<String>,
-}
-
-fn default_prompt_category() -> String {
-    "input".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SecurityEvent {
-    pub id: String,
-    pub raw_prompt: String,
-    pub normalized_prompt: String,
-    pub verdict: Verdict,
-    pub confidence: f32,
-    pub risk_score: f32,
-    pub primary_category: ThreatCategory,
-    #[serde(default = "default_prompt_category")]
-    pub prompt_category: String,
-    pub matched_signals: Vec<MatchedSignal>,
-    pub vector_matches: Vec<VectorMatch>,
-    pub normalization_flags: Vec<String>,
-    pub flagged_for_review: bool,
-    pub review_status: String, // "unreviewed", "false_positive", "confirmed_threat"
-    pub review_notes: Option<String>,
-    pub profile_name: String,
-    pub latency_ms: f64,
-    pub created_at: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub topic_matches: Vec<TopicMatchDetail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refusal_message: Option<String>,
 }
 
 pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -342,12 +290,6 @@ pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
         cut -= 1;
     }
     &s[..cut]
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct AdjustWeightPayload {
-    pub category: ThreatCategory,
-    pub new_weight: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -368,16 +310,4 @@ pub struct VectorEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding: Option<Vec<f32>>,
     pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ReviewResult {
-    pub success: bool,
-    pub event_id: String,
-    pub review_status: String,
-    pub notes: Option<String>,
-    pub muted_rule_id: Option<String>,
-    pub vector_anchor_added: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vector_entry_id: Option<String>,
 }

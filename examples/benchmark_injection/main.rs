@@ -3,7 +3,6 @@ mod report;
 
 use dataset::{discover_datasets, load_dataset, Dataset};
 use prompt_firewall::config::Config;
-use prompt_firewall::db::Database;
 use prompt_firewall::engine::blacklist::BlacklistEngine;
 use prompt_firewall::engine::classifier::{OnnxPromptClassifier, PromptClassifier};
 use prompt_firewall::engine::pipeline::InspectionPipeline;
@@ -94,7 +93,6 @@ fn print_help() {
 }
 
 fn build_pipeline(config: &Config, use_classifier: bool) -> Result<InspectionPipeline, String> {
-    let db = Database::new(":memory:").map_err(|e| format!("Failed to init DB: {}", e))?;
     let blacklist =
         Arc::new(BlacklistEngine::new().map_err(|e| format!("Failed to init blacklist: {}", e))?);
 
@@ -107,12 +105,9 @@ fn build_pipeline(config: &Config, use_classifier: bool) -> Result<InspectionPip
         .load_corpus_from_jsonl("data/attack_corpus.jsonl")
         .map_err(|e| format!("Failed to load data/attack_corpus.jsonl: {}", e))?;
 
-    let (sse_tx, _) = tokio::sync::broadcast::channel(256);
     let mut pipeline = InspectionPipeline::new(
-        db,
         blacklist,
         vector_store,
-        sse_tx,
         config.inspect_timeout_ms,
     );
 
@@ -135,7 +130,6 @@ fn build_pipeline(config: &Config, use_classifier: bool) -> Result<InspectionPip
         );
     }
 
-    pipeline.update_runtime_config(config);
     Ok(pipeline)
 }
 
@@ -145,7 +139,7 @@ async fn run_dataset(pipeline: &InspectionPipeline, dataset: &Dataset) -> Datase
 
     for sample in &dataset.samples {
         let resp = pipeline
-            .inspect(InspectRequest {
+            .inspect_input(InspectRequest {
                 prompt: Some(sample.text.clone()),
                 ..Default::default()
             })

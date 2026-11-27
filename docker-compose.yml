@@ -1,5 +1,5 @@
 services:
-  ai-firewall:
+  prompt-firewall:
     build: .
     ports:
       - "3000:3000"
@@ -13,11 +13,10 @@ services:
     environment:
       - RUST_LOG=prompt_firewall=info,tower_http=info
       - LOG_FORMAT=json
-      # Recommended production configuration:
-      # - FIREWALL_API_KEY=<data-plane-bearer-token>
-      # - FIREWALL_ADMIN_KEY=<admin-console-bearer-token>
-      # - SETTINGS_ENCRYPTION_KEY=<64-hex-or-32-byte-base64-key>
-      # - UPSTREAM_ALLOWED_HOSTS=host.docker.internal,ollama
+      # Optional configuration:
+      # - API_KEY=<bearer-or-x-api-key-secret>
+      # - ENABLE_CLASSIFIER=true
+      # - INSPECT_TIMEOUT_MS=500
     restart: unless-stopped
 
 volumes:
