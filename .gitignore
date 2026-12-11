@@ -10,3 +10,4 @@ prompt_firewall.db*
 docs/
 .env
 .DS_Store
+graphify*
