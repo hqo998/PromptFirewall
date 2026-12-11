@@ -1,0 +1,7 @@
+[advisories]
+ignore = [
+    # Transitive proc-macro dependency via `tokenizers 0.23.2`; no fixed upgrade available yet.
+    "RUSTSEC-2024-0436",
+    # `chrono 0.4.45` unmaintained notice; no fixed upgrade available yet (used for UTC timestamp formatting).
+    "RUSTSEC-2026-0543",
+]
