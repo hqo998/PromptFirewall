@@ -62,8 +62,8 @@ impl Database {
         if let Some(s) = search
             && !s.trim().is_empty()
         {
-            conditions.push("(name LIKE ? OR description LIKE ? OR slug LIKE ?)");
-            let pat = format!("%{}%", s.trim());
+            conditions.push(r"(name LIKE ? ESCAPE '\' OR description LIKE ? ESCAPE '\' OR slug LIKE ? ESCAPE '\')");
+            let pat = format!("%{}%", super::escape_like(s.trim()));
             param_values.push(pat.clone().into());
             param_values.push(pat.clone().into());
             param_values.push(pat.into());

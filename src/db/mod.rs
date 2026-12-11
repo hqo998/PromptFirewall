@@ -16,6 +16,21 @@ const DEFAULT_READ_POOL_SIZE: usize = 4;
 pub(super) const MAX_EVENT_PAGE_LIMIT: usize = 500;
 pub(super) const P95_LATENCY_WINDOW: i64 = 1000;
 
+/// Escape SQL `LIKE` wildcard characters (`\`, `%`, `_`) for use with `ESCAPE '\'`.
+pub(super) fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub(super) const PROFILE_COLS: &str = "id, name, description, is_active, is_builtin,
     soft_char_limit, hard_char_limit, block_threshold,
     vector_block_threshold, vector_flag_threshold, benign_suppression_threshold,

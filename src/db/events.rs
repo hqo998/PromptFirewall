@@ -229,8 +229,8 @@ impl Database {
         if let Some(rule_id) = &filter.rule_id
             && !rule_id.trim().is_empty()
         {
-            conditions.push("matched_signals LIKE ?");
-            param_values.push(format!("%\"{}\"%", rule_id.trim()).into());
+            conditions.push(r"matched_signals LIKE ? ESCAPE '\'");
+            param_values.push(format!("%\"{}\"%", super::escape_like(rule_id.trim())).into());
         }
 
         if let Some(sev) = &filter.severity {
@@ -247,9 +247,9 @@ impl Database {
             && !search.trim().is_empty()
         {
             conditions.push(
-                "(raw_prompt LIKE ? OR id LIKE ? OR primary_category LIKE ? OR verdict LIKE ? OR review_status LIKE ? OR profile_name LIKE ? OR matched_signals LIKE ?)",
+                r"(raw_prompt LIKE ? ESCAPE '\' OR id LIKE ? ESCAPE '\' OR primary_category LIKE ? ESCAPE '\' OR verdict LIKE ? ESCAPE '\' OR review_status LIKE ? ESCAPE '\' OR profile_name LIKE ? ESCAPE '\' OR matched_signals LIKE ? ESCAPE '\')",
             );
-            let pattern = format!("%{}%", search.trim());
+            let pattern = format!("%{}%", super::escape_like(search.trim()));
             for _ in 0..7 {
                 param_values.push(pattern.clone().into());
             }

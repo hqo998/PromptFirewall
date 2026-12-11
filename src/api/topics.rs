@@ -33,7 +33,10 @@ pub(super) async fn ensure_topics_seeded(state: &AppState) -> ApiResult<()> {
         Ok::<_, String>(())
     })
     .await?
-    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))
+    .map_err(|e| {
+        tracing::error!("Failed seeding topics: {}", e);
+        api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal database error")
+    })
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -70,6 +73,10 @@ pub struct TopicPayload {
     pub refusal_message: Option<Option<String>>,
 }
 
+const MAX_TOPIC_LIST_ITEMS: usize = 100;
+const MAX_TOPIC_ITEM_CHARS: usize = 2_000;
+const MAX_TOTAL_TOPICS: usize = 500;
+
 fn clean_string_list(items: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
     for item in items {
@@ -79,10 +86,30 @@ fn clean_string_list(items: Vec<String>) -> Vec<String> {
                 .iter()
                 .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
         {
-            out.push(trimmed.to_string());
+            out.push(trimmed.chars().take(MAX_TOPIC_ITEM_CHARS).collect());
         }
     }
     out
+}
+
+fn validate_topic_list_limits(
+    examples: &[String],
+    counter_examples: &[String],
+    keywords: &[String],
+) -> ApiResult<()> {
+    if examples.len() > MAX_TOPIC_LIST_ITEMS
+        || counter_examples.len() > MAX_TOPIC_LIST_ITEMS
+        || keywords.len() > MAX_TOPIC_LIST_ITEMS
+    {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Topic lists exceed limit (max {} examples/counter_examples/keywords)",
+                MAX_TOPIC_LIST_ITEMS
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_topic_threshold(raw: f32) -> ApiResult<f32> {
@@ -214,13 +241,30 @@ pub(super) async fn create_topic_handler(
         created_at: now.clone(),
         updated_at: now,
     };
+    validate_topic_list_limits(&topic.examples, &topic.counter_examples, &topic.keywords)?;
     validate_topic_nonempty(&topic)?;
 
     let saved = run_blocking(move || {
+        let existing_count = db
+            .list_topics(None, None)
+            .map_err(|e| {
+                tracing::error!("Database error listing topics: {}", e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal database error")
+            })?
+            .len();
+        if existing_count >= MAX_TOTAL_TOPICS {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                format!("Maximum topic limit ({}) reached", MAX_TOTAL_TOPICS),
+            ));
+        }
         if explicit_id.is_some()
             && db
                 .get_topic(&topic.id)
-                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .map_err(|e| {
+                    tracing::error!("Database error getting topic: {}", e);
+                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal database error")
+                })?
                 .is_some()
         {
             return Err(api_err(
@@ -265,7 +309,10 @@ pub(super) async fn update_topic_handler(
     let updated = run_blocking(move || {
         let mut topic = db
             .get_topic(&id)
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| {
+                tracing::error!("Database error getting topic: {}", e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal database error")
+            })?
             .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("Topic '{}' not found", id)))?;
 
         if let Some(ref name) = payload.name {
@@ -312,6 +359,7 @@ pub(super) async fn update_topic_handler(
             topic.refusal_message = refusal_opt;
         }
 
+        validate_topic_list_limits(&topic.examples, &topic.counter_examples, &topic.keywords)?;
         validate_topic_nonempty(&topic)?;
         topic_index
             .compile_and_persist_topic(topic, &db, &vector_store)
@@ -363,9 +411,25 @@ pub(super) async fn clone_topic_handler(
     let topic_index = Arc::clone(state.pipeline.topic_index());
 
     let cloned = run_blocking(move || {
+        let existing_count = db
+            .list_topics(None, None)
+            .map_err(|e| {
+                tracing::error!("Database error listing topics: {}", e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal database error")
+            })?
+            .len();
+        if existing_count >= MAX_TOTAL_TOPICS {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                format!("Maximum topic limit ({}) reached", MAX_TOTAL_TOPICS),
+            ));
+        }
         let orig = db
             .get_topic(&id)
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| {
+                tracing::error!("Database error getting topic: {}", e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal database error")
+            })?
             .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("Topic '{}' not found", id)))?;
 
         let suffix: String = uuid::Uuid::new_v4().to_string().chars().take(6).collect();
@@ -404,7 +468,10 @@ pub(super) async fn clone_topic_handler(
 
         topic_index
             .compile_and_persist_topic(copy, &db, &vector_store)
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))
+            .map_err(|e| {
+                tracing::error!("Failed compiling cloned topic: {}", e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+            })
     })
     .await??;
 
@@ -436,7 +503,10 @@ pub(super) async fn test_topics_handler(
     let profile = run_blocking(move || match requested_prof {
         Some(ref name) if !name.trim().is_empty() => db
             .get_profile(name.trim())
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| {
+                tracing::error!("Database error getting profile: {}", e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal database error")
+            })?
             .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("Profile '{}' not found", name))),
         _ => Ok(db
             .get_active_profile()
@@ -450,7 +520,10 @@ pub(super) async fn test_topics_handler(
         .pipeline
         .evaluate_topics_for_test(&req.text, direction, &profile, use_judge)
         .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(|e| {
+            tracing::error!("Topic evaluation failed: {}", e);
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Topic evaluation failed")
+        })?;
 
     Ok(Json(result))
 }
@@ -554,6 +627,13 @@ pub(super) async fn import_topics_handler(
     let topic_index = Arc::clone(state.pipeline.topic_index());
 
     let (imported, updated, skipped, saved_topics) = run_blocking(move || {
+        let mut total_topics = db
+            .list_topics(None, None)
+            .map_err(|e| {
+                tracing::error!("Database error listing topics: {}", e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal database error")
+            })?
+            .len();
         let mut imported = 0usize;
         let mut updated = 0usize;
         let mut skipped = 0usize;
@@ -592,11 +672,20 @@ pub(super) async fn import_topics_handler(
 
             let existing = db
                 .get_topic(&id)
-                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| {
+                    tracing::error!("Database error getting topic: {}", e);
+                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal database error")
+                })?;
 
             if existing.is_some() && !overwrite {
                 skipped += 1;
                 continue;
+            }
+            if existing.is_none() && total_topics >= MAX_TOTAL_TOPICS {
+                return Err(api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("Maximum topic limit ({}) reached", MAX_TOTAL_TOPICS),
+                ));
             }
 
             let topic = Topic {
@@ -634,7 +723,8 @@ pub(super) async fn import_topics_handler(
                     .unwrap_or_else(|| now.clone()),
                 updated_at: now.clone(),
             };
-            validate_topic_nonempty(&topic)?;
+            validate_topic_list_limits(&topic.examples, &topic.counter_examples, &topic.keywords)?;
+        validate_topic_nonempty(&topic)?;
 
             let saved = topic_index
                 .compile_and_persist_topic(topic, &db, &vector_store)
@@ -643,6 +733,7 @@ pub(super) async fn import_topics_handler(
                 updated += 1;
             } else {
                 imported += 1;
+                total_topics += 1;
             }
             saved_topics.push(saved);
         }

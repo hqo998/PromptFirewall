@@ -143,6 +143,14 @@ pub(super) async fn review_event_handler(
 
     let notes = req.review_notes.or(req.notes);
     let add_anchor = req.add_vector_anchor.or(req.add_to_corpus).unwrap_or(false);
+    if let Some(ref adj) = req.adjust_category_weight
+        && (!adj.new_weight.is_finite() || !(0.0..=10.0).contains(&adj.new_weight))
+    {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "adjust_category_weight.new_weight must be a finite number between 0.0 and 10.0",
+        ));
+    }
     let db = state.db.clone();
     let vector_store = Arc::clone(&state.vector_store);
     let topic_index = Arc::clone(state.pipeline.topic_index());

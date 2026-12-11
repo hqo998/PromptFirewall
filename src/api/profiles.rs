@@ -149,7 +149,7 @@ pub(super) async fn create_profile_handler(
         .unwrap_or_else(|| format!("custom-{}", &uuid::Uuid::new_v4().to_string()[..8]));
     profile.name = profile.id.clone();
     profile.is_active = false;
-    profile.is_builtin = payload.is_builtin.unwrap_or(false);
+    profile.is_builtin = false;
     payload.apply_to(&mut profile).map_err(super::db_err)?;
 
     let db = state.db.clone();

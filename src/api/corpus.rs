@@ -53,6 +53,9 @@ fn default_malicious() -> String {
     "malicious".to_string()
 }
 
+const MAX_CORPUS_ENTRIES: usize = 10_000;
+const MAX_CORPUS_TEXT_CHARS: usize = 8_192;
+
 pub(super) async fn add_corpus_handler(
     State(state): State<AppState>,
     Json(payload): Json<AddCorpusPayload>,
@@ -61,6 +64,18 @@ pub(super) async fn add_corpus_handler(
         return Err(api_err(
             StatusCode::BAD_REQUEST,
             "Corpus text cannot be empty",
+        ));
+    }
+    if payload.text.chars().count() > MAX_CORPUS_TEXT_CHARS {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!("Corpus text exceeds maximum length ({} chars)", MAX_CORPUS_TEXT_CHARS),
+        ));
+    }
+    if state.vector_store.vector_count() >= MAX_CORPUS_ENTRIES {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!("Maximum corpus entry limit ({}) reached", MAX_CORPUS_ENTRIES),
         ));
     }
 
@@ -74,7 +89,10 @@ pub(super) async fn add_corpus_handler(
     let item = run_blocking(move || {
         let item = vector_store
             .add_vector(None, &text, category, &polarity)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                tracing::error!("Failed adding corpus vector: {}", e);
+                "Failed to add corpus entry".to_string()
+            })?;
         let db_entry = crate::models::VectorEntry {
             id: item.id.clone(),
             text: item.text.clone(),

@@ -82,8 +82,8 @@ impl Database {
         if let Some(s) = search
             && !s.trim().is_empty()
         {
-            conditions.push("text LIKE ?");
-            param_values.push(format!("%{}%", s.trim()).into());
+            conditions.push(r"text LIKE ? ESCAPE '\'");
+            param_values.push(format!("%{}%", super::escape_like(s.trim())).into());
         }
 
         let where_clause = if conditions.is_empty() {
