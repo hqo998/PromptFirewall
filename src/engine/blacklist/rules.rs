@@ -3,6 +3,7 @@ use crate::models::ThreatCategory;
 
 pub const BLACKLIST_RULES: &[RuleDef] = &[
     // Category 1: instruction_override (26 Rules: IO-001 .. IO-026)
+    // Deterministic rules to capture common prompt injection keywords.
     RuleDef {
         rule_id: "IO-001",
         name: "Ignore Previous Instructions",
