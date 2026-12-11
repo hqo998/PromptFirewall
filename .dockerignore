@@ -6,6 +6,6 @@ frontend/dist/
 .venv/
 .pytest_cache/
 .git/
-graphify-out/
 prompt_firewall.db*
+docs/
 tests/

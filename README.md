@@ -2,7 +2,9 @@
 
 A local-first, real-time AI security firewall and operator console built with Rust and React. Prompt Firewall inspects untrusted user prompts, tool calls, MCP requests, and AI responses before they reach or leave your language models—running entirely on your machine without calling external AI services.
 
-![Dashboard Overview](docs/screenshots/dashboard.png)
+> **Note:** Need a minimal, stateless prompt-inspection microservice without the React UI, SQLite, or reverse proxy? See the [`lean`](https://github.com/hqo998/AI_Firewall/tree/lean) branch.
+
+![Dashboard Overview](assets/screenshots/dashboard.png)
 
 ## What Threats Are Detected & Blocked?
 
@@ -39,22 +41,22 @@ Prompt Firewall protects AI applications and agents across 14 threat categories 
 ### Interactive Playground
 Test prompts (Input Guard) or model replies (Output Guard with system prompt and canary checks) against any risk profile and DLP override, and inspect the 4-stage pipeline trace (Normalizer, Length Check, Blacklist, and Vector Match).
 
-![Prompt Playground](docs/screenshots/playground.png)
+![Prompt Playground](assets/screenshots/playground.png)
 
 ### Review Queue & False-Positive Triage
 Review flagged prompts, mark false positives as benign vector anchors so similar prompts pass automatically, mute noisy rules per profile, attenuate category weights, and monitor per-rule trigger/FP rates.
 
-![Review Queue](docs/screenshots/review-queue.png)
+![Review Queue](assets/screenshots/review-queue.png)
 
 ### Risk Profiles & Policy Tuning
 Switch between the 4 built-in presets (`default`, `coding_assistant`, `strict_enterprise`, `guards_off`) or clone custom profiles to tune per-category multipliers, soft/hard character limits, blocking/vector thresholds, DLP redaction modes, and muted rules.
 
-![Risk Profiles](docs/screenshots/risk-profiles.png)
+![Risk Profiles](assets/screenshots/risk-profiles.png)
 
 ### Drop-In OpenAI Proxy (Open WebUI + Ollama)
 Connect any OpenAI-compatible client (such as Open WebUI) to `/v1` in front of local Ollama or cloud models—discovering models via `/v1/models` and `/models`, forwarding safe prompts, and blocking or redacting threats in real time.
 
-![Open WebUI + Ollama Proxy](docs/screenshots/open-webui-proxy.png)
+![Open WebUI + Ollama Proxy](assets/screenshots/open-webui-proxy.png)
 
 ## Quick Start
 

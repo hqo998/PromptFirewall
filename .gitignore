@@ -3,10 +3,10 @@
 .classifier_cache/
 .pytest_cache/
 .venv/
-frontend/node_modules/
-prompt_firewall.db*
-graphify-out/
 __pycache__/
-frontend/dist/*
-.ua/
-.impeccable/
+frontend/node_modules/
+frontend/dist/
+prompt_firewall.db*
+docs/
+.env
+.DS_Store
