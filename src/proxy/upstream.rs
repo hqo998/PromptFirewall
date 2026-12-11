@@ -113,8 +113,8 @@ pub(super) fn build_proxy_metadata(
 }
 
 pub(super) fn build_upstream_endpoint(base: &str, suffix: &str) -> String {
-    let trimmed = base
-        .trim()
+    let without_qf = base.trim().split(['?', '#']).next().unwrap_or("");
+    let trimmed = without_qf
         .trim_end_matches('/')
         .trim_end_matches("/chat/completions")
         .trim_end_matches("/v1");

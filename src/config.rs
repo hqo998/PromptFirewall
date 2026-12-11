@@ -64,6 +64,7 @@ pub struct Config {
     pub inspect_timeout_ms: u64,
     pub firewall_api_key: Option<String>,
     pub firewall_admin_key: Option<String>,
+    pub allow_data_plane_profile_override: bool,
     pub require_auth_on_non_loopback: bool,
     pub session_secret: Option<String>,
     pub admin_session_ttl_secs: u64,
@@ -115,6 +116,7 @@ impl Default for Config {
             inspect_timeout_ms: 500,
             firewall_api_key: None,
             firewall_admin_key: None,
+            allow_data_plane_profile_override: false,
             require_auth_on_non_loopback: false,
             session_secret: None,
             admin_session_ttl_secs: 28_800,
@@ -175,15 +177,22 @@ impl Config {
             .unwrap_or(default.inspect_timeout_ms);
         let firewall_api_key = env::var("FIREWALL_API_KEY")
             .ok()
-            .filter(|k| !k.trim().is_empty());
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
         let firewall_admin_key = env::var("FIREWALL_ADMIN_KEY")
             .ok()
-            .filter(|k| !k.trim().is_empty());
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        let allow_data_plane_profile_override = parse_bool_env(
+            "ALLOW_DATA_PLANE_PROFILE_OVERRIDE",
+            default.allow_data_plane_profile_override,
+        );
         let require_auth_on_non_loopback =
             parse_bool_env("REQUIRE_AUTH_ON_NON_LOOPBACK", default.require_auth_on_non_loopback);
         let session_secret = env::var("SESSION_SECRET")
             .ok()
-            .filter(|k| !k.trim().is_empty());
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
         let admin_session_ttl_secs = env::var("ADMIN_SESSION_TTL_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -192,7 +201,8 @@ impl Config {
         let cookie_secure = parse_bool_env("COOKIE_SECURE", default.cookie_secure);
         let settings_encryption_key = env::var("SETTINGS_ENCRYPTION_KEY")
             .ok()
-            .filter(|k| !k.trim().is_empty());
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
         let allow_plaintext_db_secrets =
             parse_bool_env("ALLOW_PLAINTEXT_DB_SECRETS", default.allow_plaintext_db_secrets);
         let upstream_allowed_hosts = parse_csv_env("UPSTREAM_ALLOWED_HOSTS");
@@ -286,7 +296,8 @@ impl Config {
             .filter(|s| !s.is_empty());
         let upstream_llm_api_key = env::var("UPSTREAM_LLM_API_KEY")
             .ok()
-            .filter(|k| !k.trim().is_empty());
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
         let upstream_timeout_ms = env::var("UPSTREAM_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -299,7 +310,8 @@ impl Config {
             .filter(|s| !s.is_empty());
         let topic_judge_api_key = env::var("TOPIC_JUDGE_API_KEY")
             .ok()
-            .filter(|k| !k.trim().is_empty());
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
         let topic_judge_model = env::var("TOPIC_JUDGE_MODEL")
             .ok()
             .map(|s| s.trim().to_string())
@@ -321,6 +333,7 @@ impl Config {
             inspect_timeout_ms,
             firewall_api_key,
             firewall_admin_key,
+            allow_data_plane_profile_override,
             require_auth_on_non_loopback,
             session_secret,
             admin_session_ttl_secs,
@@ -394,6 +407,8 @@ impl Config {
 
     /// Overlay persisted SQLite runtime settings overrides onto this `Config`.
     pub fn apply_overrides(&mut self, overrides: &std::collections::HashMap<String, String>) {
+        let env_upstream_url = self.upstream_llm_url.clone();
+        let env_judge_url = self.topic_judge_url.clone();
         if let Some(v) = overrides.get("inspect_timeout_ms")
             && let Ok(parsed) = v.parse::<u64>()
         {
@@ -429,6 +444,12 @@ impl Config {
         }
         if let Some(v) = overrides.get("upstream_llm_api_key") {
             self.upstream_llm_api_key = self.decrypt_setting_secret(v, "upstream_llm_api_key");
+        } else if overrides.contains_key("upstream_llm_url") {
+            let env_origin = env_upstream_url.as_deref().and_then(url_origin_key);
+            let new_origin = self.upstream_llm_url.as_deref().and_then(url_origin_key);
+            if new_origin.is_none() || new_origin != env_origin {
+                self.upstream_llm_api_key = None;
+            }
         }
         if let Some(v) = overrides.get("upstream_timeout_ms")
             && let Ok(parsed) = v.parse::<u64>()
@@ -442,6 +463,12 @@ impl Config {
         }
         if let Some(v) = overrides.get("topic_judge_api_key") {
             self.topic_judge_api_key = self.decrypt_setting_secret(v, "topic_judge_api_key");
+        } else if overrides.contains_key("topic_judge_url") {
+            let env_origin = env_judge_url.as_deref().and_then(url_origin_key);
+            let new_origin = self.topic_judge_url.as_deref().and_then(url_origin_key);
+            if new_origin.is_none() || new_origin != env_origin {
+                self.topic_judge_api_key = None;
+            }
         }
         if let Some(v) = overrides.get("topic_judge_model") {
             let trimmed = v.trim();
@@ -456,6 +483,16 @@ impl Config {
             self.topic_judge_timeout_ms = parsed.clamp(100, 30_000);
         }
     }
+}
+
+pub fn url_origin_key(raw: &str) -> Option<(String, String, Option<u16>)> {
+    let u = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    Some((
+        u.scheme().to_ascii_lowercase(),
+        host,
+        u.port_or_known_default(),
+    ))
 }
 
 pub fn mask_api_key(secret: &str) -> String {

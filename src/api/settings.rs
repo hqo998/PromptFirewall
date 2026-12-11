@@ -1,19 +1,9 @@
 use super::{ApiResult, AppState, api_err, run_db};
 use crate::config::{
-    ReadOnlySystemInfo, RuntimeSettingsPatch, RuntimeSettingsView, mask_api_key,
+    ReadOnlySystemInfo, RuntimeSettingsPatch, RuntimeSettingsView, mask_api_key, url_origin_key,
 };
 use axum::{Json, extract::State, http::StatusCode};
 use std::sync::Arc;
-
-fn url_origin_key(raw: &str) -> Option<(String, String, Option<u16>)> {
-    let u = reqwest::Url::parse(raw.trim()).ok()?;
-    let host = u.host_str()?.to_ascii_lowercase();
-    Some((
-        u.scheme().to_ascii_lowercase(),
-        host,
-        u.port_or_known_default(),
-    ))
-}
 
 fn build_settings_view(state: &AppState, has_overrides: bool) -> RuntimeSettingsView {
     let cfg = state.current_config();
@@ -67,19 +57,19 @@ async fn apply_endpoint_and_key_updates(
     clear_api_key: Option<bool>,
     updates: &mut Vec<(&'static str, String)>,
 ) -> ApiResult<()> {
-    let mut origin_changed = false;
+    let mut origin_changed_or_cleared = false;
 
     if let Some(raw_url) = new_url {
         let trimmed = raw_url.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
+        if trimmed.is_empty() {
+            origin_changed_or_cleared = true;
+        } else {
             crate::ssrf::validate_upstream_url(trimmed, &state.config.upstream_allowed_hosts)
                 .await
                 .map_err(|msg| api_err(StatusCode::BAD_REQUEST, msg))?;
 
-            if let Some(prev) = prev_url
-                && url_origin_key(prev) != url_origin_key(trimmed)
-            {
-                origin_changed = true;
+            if prev_url.and_then(url_origin_key) != url_origin_key(trimmed) {
+                origin_changed_or_cleared = true;
             }
         }
         updates.push((url_setting_key, trimmed.to_string()));
@@ -89,13 +79,14 @@ async fn apply_endpoint_and_key_updates(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if clear_api_key == Some(true) || (origin_changed && new_key_trimmed.is_none()) {
+    if clear_api_key == Some(true) || (origin_changed_or_cleared && new_key_trimmed.is_none()) {
         updates.push((key_setting_key, String::new()));
     } else if let Some(trimmed) = new_key_trimmed {
         if let Some(ref sb) = state.secret_box {
-            let encrypted = sb
-                .encrypt(trimmed)
-                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            let encrypted = sb.encrypt(trimmed).map_err(|e| {
+                tracing::error!("Failed encrypting {} setting: {}", key_setting_key, e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to encrypt API key")
+            })?;
             updates.push((key_setting_key, encrypted));
         } else if state.config.allow_plaintext_db_secrets {
             tracing::warn!(

@@ -10,6 +10,9 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
             if let Some(mapped_v4) = v6.to_ipv4_mapped() {
                 return is_forbidden_ipv4(mapped_v4);
             }
+            if let Some(compat_v4) = v6.to_ipv4() {
+                return is_forbidden_ipv4(compat_v4);
+            }
             is_forbidden_ipv6(v6)
         }
     }
@@ -40,10 +43,16 @@ fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
         || v6.is_multicast() // ff00::/8
         || (segs[0] & 0xfe00) == 0xfc00 // Unique local fc00::/7
         || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        || (segs[0] & 0xffc0) == 0xfec0 // Deprecated site-local fec0::/10
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // Documentation 2001:db8::/32
         || segs[0] == 0x2002 // 6to4 transition 2002::/16
         || (segs[0] == 0x2001 && segs[1] == 0x0000) // Teredo tunneling 2001::/32
+        || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0) // Benchmarking 2001:2::/48
+        || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0010) // ORCHID 2001:10::/28
+        || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020) // ORCHIDv2 2001:20::/28
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // Discard-Only 100::/64
         || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0) // NAT64 64:ff9b::/96
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001) // Local-use NAT64 64:ff9b:1::/48
 }
 
 /// Checks if `host` matches an explicit entry in `allowed_hosts` (exact host or `.suffix` match).
@@ -89,6 +98,9 @@ pub async fn validate_upstream_url(
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("upstream_llm_url must not contain embedded credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("upstream URL must not contain query parameters or fragments".to_string());
     }
 
     let raw_host = parsed
@@ -196,6 +208,7 @@ pub fn build_ssrf_safe_client(
     pool_max_idle_per_host: usize,
 ) -> reqwest::Client {
     reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
         .pool_idle_timeout(std::time::Duration::from_secs(60))
