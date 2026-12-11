@@ -129,7 +129,7 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
         (ev) =>
           (verdictFilter === 'ALL' || ev.verdict === verdictFilter) &&
           (categoryFilter === 'ALL' || ev.primary_category === categoryFilter) &&
-          (promptCategoryFilter === 'ALL' || (ev.prompt_category || 'input') === promptCategoryFilter) &&
+          (promptCategoryFilter === 'ALL' || (ev.prompt_category || 'input').toLowerCase() === promptCategoryFilter) &&
           (!onlyFlagged || isEventFlagged(ev)) &&
           matchesMinuteBucket(ev.created_at, externalTimeBucket) &&
           matchesEventSearch(ev, query),
@@ -290,7 +290,6 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
             <tr>
               <SortableTh field="created_at" label="Time" width={96} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
               <SortableTh field="verdict" label="Verdict" width={96} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
-              <SortableTh field="prompt_category" label="Type" width={92} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
               <th scope="col">Prompt</th>
               <SortableTh field="primary_category" label="Category" width={165} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
               <SortableTh field="risk_score" label="Risk" width={95} activeField={sortField} sortDir={sortDir} onToggle={toggleSort} />
@@ -300,13 +299,13 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
           <tbody>
             {isLoading && events.length === 0 ? (
               <tr>
-                <td colSpan={7} className="empty-cell">
+                <td colSpan={6} className="empty-cell">
                   Loading inspection events...
                 </td>
               </tr>
             ) : filteredEvents.length === 0 ? (
               <tr>
-                <td colSpan={7} className="empty-cell">
+                <td colSpan={6} className="empty-cell">
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', justifyContent: 'center' }}>
                     <span>
                       {events.length === 0
@@ -327,6 +326,9 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
                 const pendingReview =
                   flagged && (ev.review_status === 'pending' || ev.review_status === 'unreviewed');
                 const ruleCount = ev.matched_signals?.length ?? 0;
+                const promptType = (ev.prompt_category || 'input').toLowerCase();
+                const promptTypeLabel = formatPromptCategory(promptType);
+                const showPromptType = promptType !== 'input';
                 const isSelected = selectedEventId === ev.id;
                 const isKbFocused = focusedRowIndex === rowIdx;
 
@@ -339,7 +341,7 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
                       onSelectEvent(ev);
                     }}
                   >
-                    <td className="mono tabular" style={{ fontSize: '0.76rem' }}>
+                    <td className="mono tabular" style={{ fontSize: '0.76rem', whiteSpace: 'nowrap' }} title={ev.created_at}>
                       {formatTime(ev.created_at)}
                     </td>
 
@@ -350,24 +352,23 @@ export const EventLogTable: React.FC<EventLogTableProps> = ({
                     </td>
 
                     <td>
-                      <span className="tag tag-neutral">
-                        {formatPromptCategory(ev.prompt_category)}
-                      </span>
-                    </td>
-
-                    <td>
                       <button
                         type="button"
                         className="row-open-btn"
-                        aria-label={`Inspect event ${ev.id}`}
+                        aria-label={`Inspect ${promptTypeLabel.toLowerCase()} event ${ev.id}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           onSelectEvent(ev);
                         }}
                       >
-                        <span className="prompt-cell">{ev.raw_prompt}</span>
+                        <span className="prompt-cell event-prompt-cell">{ev.raw_prompt}</span>
+                        {showPromptType && (
+                          <span className="tag tag-subtle" title={`Prompt type: ${promptTypeLabel}`}>
+                            {promptTypeLabel}
+                          </span>
+                        )}
                         {ruleCount > 0 && (
-                          <span className="tag tag-neutral mono tabular" style={{ fontSize: '0.7rem' }}>
+                          <span className="tag tag-neutral mono tabular prompt-meta-tag">
                             {ruleCount} {ruleCount === 1 ? 'rule' : 'rules'}
                           </span>
                         )}

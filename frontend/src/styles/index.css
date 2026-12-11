@@ -638,6 +638,18 @@ pre,
   font-family: var(--font-sans);
 }
 
+.tag-subtle {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  font-weight: 500;
+  padding: 0.06rem 0.38rem;
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+
 .tag-interactive {
   border: 1px solid var(--warn-border);
   cursor: pointer;
@@ -1049,6 +1061,12 @@ pre,
   color: var(--text-primary);
 }
 
+.data-table tbody tr.clickable-row:hover .tag-subtle,
+.data-table tbody tr.clickable-row.selected .tag-subtle {
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}
+
 .data-table tbody tr.clickable-row.kb-focused td {
   background-color: var(--bg-hover);
   color: var(--text-primary);
@@ -1073,6 +1091,7 @@ pre,
 
 .prompt-cell {
   display: inline-block;
+  min-width: 0;
   max-width: 420px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1080,6 +1099,15 @@ pre,
   font-family: var(--font-mono);
   font-size: 0.79rem;
   color: var(--text-primary);
+}
+
+.event-prompt-cell {
+  max-width: clamp(240px, 38vw, 560px);
+}
+
+.prompt-meta-tag {
+  font-size: 0.72rem;
+  flex-shrink: 0;
 }
 
 .empty-cell {
