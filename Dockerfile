@@ -1,5 +1,5 @@
 # Stage 1: Build Frontend SPA
-FROM node:22-alpine AS frontend-builder
+FROM node:22-alpine3.21 AS frontend-builder
 WORKDIR /app/frontend
 COPY frontend/package*.json ./
 RUN npm ci
@@ -21,7 +21,6 @@ FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \
-    curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 firewall \
     && useradd --system --uid 10001 --gid firewall --home-dir /app --shell /usr/sbin/nologin firewall \
@@ -50,6 +49,6 @@ EXPOSE 3000
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=3 \
-    CMD curl -sf http://127.0.0.1:3000/readyz || exit 1
+    CMD ["/app/prompt_firewall", "--healthcheck"]
 
 CMD ["/app/prompt_firewall"]

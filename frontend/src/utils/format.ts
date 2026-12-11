@@ -175,8 +175,11 @@ function triggerFileDownload(blob: Blob, filename: string): void {
   URL.revokeObjectURL(url);
 }
 
-function escapeCsvCell(value: string | number | undefined | null): string {
-  const str = String(value ?? '');
+export function escapeCsvCell(value: string | number | undefined | null): string {
+  let str = String(value ?? '');
+  if (/^\s*[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   return `"${str.replace(/"/g, '""')}"`;
 }
 
