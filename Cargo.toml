@@ -2,6 +2,10 @@
 name = "prompt_firewall"
 version = "0.1.0"
 edition = "2024"
+description = "A lean, stateless Rust microservice for inspecting LLM inputs and outputs"
+license = "MIT"
+repository = "https://github.com/hqo998/AI_Firewall"
+readme = "README.md"
 
 [lib]
 name = "prompt_firewall"

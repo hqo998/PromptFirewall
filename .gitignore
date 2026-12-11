@@ -1,12 +1,6 @@
 /target
 .fastembed_cache/
 .classifier_cache/
-.pytest_cache/
-.venv/
-frontend/node_modules/
-prompt_firewall.db*
-graphify-out/
-__pycache__/
-frontend/dist/*
-.ua/
-.impeccable/
+docs/
+.env
+.DS_Store

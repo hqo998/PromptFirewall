@@ -1,11 +1,6 @@
 target/
-frontend/node_modules/
-frontend/dist/
 .fastembed_cache/
 .classifier_cache/
-.venv/
-.pytest_cache/
 .git/
-graphify-out/
-prompt_firewall.db*
+docs/
 tests/

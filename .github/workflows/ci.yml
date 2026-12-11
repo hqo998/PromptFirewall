@@ -2,7 +2,7 @@ name: Prompt Firewall CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [master, lean]
   pull_request:
   workflow_dispatch:
     inputs:

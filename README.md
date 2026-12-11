@@ -2,7 +2,7 @@
 
 A lean, stateless Rust microservice for inspecting LLM inputs and outputs—combining deterministic text normalization, regex rules, and DLP with local ONNX ML models (FastEmbed vector similarity and an optional DeBERTa prompt-injection classifier).
 
-> **Note:** The earlier full-platform prototype (React dashboard, SQLite, OpenAI reverse proxy, topic policies) is archived on the `vibe-full-platform` branch / `v0-vibe-full-platform` tag.
+> **Note:** This is the lean, stateless microservice branch for minimal deployments. For the full platform (React operator console, SQLite persistence, OpenAI reverse proxy, and topic policies), see the [`master`](https://github.com/hqo998/AI_Firewall/tree/master) branch (tagged `v0-full-platform`).
 
 ## Endpoints
 
@@ -18,11 +18,11 @@ When `API_KEY` is set, `/v1/*` routes require either `Authorization: Bearer <key
 
 - [src/main.rs](src/main.rs) — Service entrypoint, model warmup, and graceful shutdown
 - [src/config.rs](src/config.rs) — Environment-based configuration
-- [src/api/mod.rs](src/api/mod.rs) — Axum router, `/health`, `/v1/inspect/*`, and optional API key middleware
-- [src/models/](src/models/mod.rs) — Request/response schemas, threat categories, payload extraction, and risk profile presets (`default`, `coding_assistant`, `strict_enterprise`, `guards_off`)
-- [src/engine/pipeline/](src/engine/pipeline/mod.rs) — Stateless SLA-bounded input/output inspection orchestrator
+- [src/api.rs](src/api.rs) — Axum router, `/health`, `/v1/inspect/*`, and optional API key middleware
+- [src/models.rs](src/models.rs) — Request/response schemas, threat categories, payload extraction, and risk profile presets (`default`, `coding_assistant`, `strict_enterprise`, `guards_off`)
+- [src/engine/pipeline.rs](src/engine/pipeline.rs) — Stateless SLA-bounded input/output inspection orchestrator
 - [src/engine/normalizer.rs](src/engine/normalizer.rs) — Multi-pass Unicode/homoglyph/encoding deobfuscator
-- [src/engine/blacklist/](src/engine/blacklist/mod.rs) — Linear-time `RegexSet` rules + fuzzy typo detection
+- [src/engine/blacklist.rs](src/engine/blacklist.rs) — Linear-time `RegexSet` rules + fuzzy typo detection
 - [src/engine/dlp.rs](src/engine/dlp.rs) — Secret/PII detection, redaction, and output guardrails
 - [src/engine/vector_store.rs](src/engine/vector_store.rs) — Pooled FastEmbed `AllMiniLML6V2` semantic similarity store
 - [src/engine/classifier.rs](src/engine/classifier.rs) — Optional local ONNX DeBERTa sequence classifier for gray-zone prompts
