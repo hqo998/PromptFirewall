@@ -161,6 +161,23 @@ impl DlpMode {
             _ => None,
         }
     }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Flag => 1,
+            Self::Redact => 2,
+            Self::Block => 3,
+        }
+    }
+
+    pub fn max_strictness(self, other: Self) -> Self {
+        if self.rank() >= other.rank() {
+            self
+        } else {
+            other
+        }
+    }
 }
 
 impl std::fmt::Display for Verdict {

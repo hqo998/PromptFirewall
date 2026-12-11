@@ -17,7 +17,7 @@ use crate::rate_limit::{
 use crate::telemetry::Telemetry;
 use axum::{
     Json, Router,
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderName, Method, StatusCode, header},
     middleware::Next,
     response::Response,
@@ -58,7 +58,10 @@ pub(super) fn db_err(err: DbError) -> ApiError {
     match err {
         DbError::NotFound(msg) => api_err(StatusCode::NOT_FOUND, msg),
         DbError::Validation(msg) => api_err(StatusCode::BAD_REQUEST, msg),
-        other => api_err(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        other => {
+            tracing::error!("Database error: {}", other);
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal database error")
+        }
     }
 }
 
@@ -68,10 +71,8 @@ where
     T: Send + 'static,
 {
     tokio::task::spawn_blocking(f).await.map_err(|e| {
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Blocking task failed: {}", e),
-        )
+        tracing::error!("Blocking task panicked or failed: {}", e);
+        api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
     })
 }
 
@@ -135,7 +136,7 @@ impl AppState {
             f64::from(config.rate_limit_burst),
         ));
         // Tight brute-force protection for admin login: 5 req/min steady, burst 10
-        let login_rate_limiter = Arc::new(RateLimiter::new(5.0 / 60.0, 10.0));
+        let login_rate_limiter = Arc::new(RateLimiter::new_strict_lru(5.0 / 60.0, 10.0, 4096));
         let concurrency_limiter = Arc::new(tokio::sync::Semaphore::new(
             config.max_concurrent_requests.max(1),
         ));
@@ -174,7 +175,17 @@ impl AppState {
     }
 }
 
-async fn security_headers_middleware(req: axum::extract::Request, next: Next) -> Response {
+async fn security_headers_middleware(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<crate::rate_limit::PeerIp>()
+        .and_then(|p| p.0);
+    let is_https = state.config.cookie_secure
+        || crate::auth::request_is_https(peer_ip, req.headers(), &state.config.trusted_proxies);
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
@@ -199,6 +210,12 @@ async fn security_headers_middleware(req: axum::extract::Request, next: Next) ->
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         ),
     );
+    if is_https {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            header::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     resp
 }
 
@@ -349,7 +366,10 @@ pub fn create_router(state: AppState) -> Router {
     }
 
     let x_request_id = HeaderName::from_static("x-request-id");
-    app.layer(axum::middleware::from_fn(security_headers_middleware))
+    app.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        security_headers_middleware,
+    ))
         .layer(axum::middleware::from_fn(attach_peer_ip_middleware))
         .layer(PropagateRequestIdLayer::new(x_request_id.clone()))
         .layer(

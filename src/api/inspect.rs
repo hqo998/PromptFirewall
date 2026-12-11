@@ -1,9 +1,10 @@
 use super::{ApiResult, AppState, api_err, event_to_json};
+use crate::auth::{CallerAuth, enforce_data_plane_overrides};
 use crate::models::{
     InspectRequest, InspectResponse, OutputInspectRequest, OutputInspectResponse,
 };
 use axum::{
-    Json,
+    Extension, Json,
     extract::State,
     http::{HeaderMap, StatusCode, header},
     response::{
@@ -16,7 +17,8 @@ use serde_json::json;
 
 pub(super) async fn inspect_handler(
     State(state): State<AppState>,
-    Json(req): Json<InspectRequest>,
+    caller: Option<Extension<CallerAuth>>,
+    Json(mut req): Json<InspectRequest>,
 ) -> ApiResult<Json<InspectResponse>> {
     if req.prompt.is_none()
         && req.messages.is_none()
@@ -29,12 +31,23 @@ pub(super) async fn inspect_handler(
         ));
     }
 
+    let caller_auth = caller.map(|c| c.0).unwrap_or_default();
+    req.dlp_mode = enforce_data_plane_overrides(
+        &state,
+        caller_auth,
+        req.profile.as_deref(),
+        req.dlp_mode,
+        req.skip_judge,
+    )
+    .await?;
+
     Ok(Json(state.pipeline.inspect(req).await))
 }
 
 pub(super) async fn inspect_output_handler(
     State(state): State<AppState>,
-    Json(req): Json<OutputInspectRequest>,
+    caller: Option<Extension<CallerAuth>>,
+    Json(mut req): Json<OutputInspectRequest>,
 ) -> ApiResult<Json<OutputInspectResponse>> {
     if req.text.trim().is_empty() {
         return Err(api_err(
@@ -42,6 +55,16 @@ pub(super) async fn inspect_output_handler(
             "'text' must be provided and non-empty",
         ));
     }
+
+    let caller_auth = caller.map(|c| c.0).unwrap_or_default();
+    req.dlp_mode = enforce_data_plane_overrides(
+        &state,
+        caller_auth,
+        req.profile.as_deref(),
+        req.dlp_mode,
+        req.skip_judge,
+    )
+    .await?;
 
     Ok(Json(state.pipeline.inspect_output(req).await))
 }

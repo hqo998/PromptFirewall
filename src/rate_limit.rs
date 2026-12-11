@@ -126,6 +126,18 @@ pub fn resolve_client_ip(
     peer_ip
 }
 
+/// Normalize an IP address for rate-limit bucketing:
+/// maps IPv4-mapped IPv6 to IPv4 and collapses IPv6 addresses to their `/64` prefix.
+pub fn rate_limit_key_for_ip(ip: IpAddr) -> String {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Bucket {
     tokens: f64,
@@ -139,11 +151,22 @@ pub struct RateLimiter {
     burst: f64,
     buckets: Mutex<HashMap<String, Bucket>>,
     max_keys: usize,
+    deterministic_lru: bool,
 }
 
 impl RateLimiter {
     pub fn new(rps: f64, burst: f64) -> Self {
         Self::with_max_keys(rps, burst, MAX_RATE_LIMIT_KEYS)
+    }
+
+    pub fn new_strict_lru(rps: f64, burst: f64, max_keys: usize) -> Self {
+        Self {
+            rps,
+            burst,
+            buckets: Mutex::new(HashMap::new()),
+            max_keys: max_keys.max(1),
+            deterministic_lru: true,
+        }
     }
 
     fn with_max_keys(rps: f64, burst: f64, max_keys: usize) -> Self {
@@ -152,6 +175,7 @@ impl RateLimiter {
             burst,
             buckets: Mutex::new(HashMap::new()),
             max_keys: max_keys.max(1),
+            deterministic_lru: false,
         }
     }
 
@@ -174,23 +198,39 @@ impl RateLimiter {
         if !guard.contains_key(key) && guard.len() >= self.max_keys {
             let refill_window_secs = (self.burst / self.rps).ceil().max(60.0);
             let stale_cutoff = Duration::from_secs_f64((2.0 * refill_window_secs).max(60.0));
-            // Bounded O(1)-capped eviction: inspect up to 64 entries and remove stale or oldest
-            let sample_keys: Vec<(String, Instant)> = guard
-                .iter()
-                .take(64)
-                .map(|(k, b)| (k.clone(), b.last_seen))
-                .collect();
-            let mut removed = false;
-            for (k, last_seen) in &sample_keys {
-                if now.saturating_duration_since(*last_seen) > stale_cutoff {
-                    guard.remove(k);
-                    removed = true;
+            if self.deterministic_lru {
+                guard.retain(|_, b| now.saturating_duration_since(b.last_seen) <= stale_cutoff);
+                if guard.len() >= self.max_keys {
+                    // Prefer evicting non-throttled (or oldest) buckets so attackers cannot evict active lockouts
+                    let victim = guard
+                        .iter()
+                        .filter(|(_, b)| b.tokens >= 1.0)
+                        .min_by_key(|(_, b)| b.last_seen)
+                        .or_else(|| guard.iter().min_by_key(|(_, b)| b.last_seen))
+                        .map(|(k, _)| k.clone());
+                    if let Some(k) = victim {
+                        guard.remove(&k);
+                    }
                 }
-            }
-            if !removed
-                && let Some((oldest_key, _)) = sample_keys.iter().min_by_key(|(_, ts)| *ts)
-            {
-                guard.remove(oldest_key);
+            } else {
+                // Bounded O(1)-capped eviction: inspect up to 64 entries and remove stale or oldest
+                let sample_keys: Vec<(String, Instant)> = guard
+                    .iter()
+                    .take(64)
+                    .map(|(k, b)| (k.clone(), b.last_seen))
+                    .collect();
+                let mut removed = false;
+                for (k, last_seen) in &sample_keys {
+                    if now.saturating_duration_since(*last_seen) > stale_cutoff {
+                        guard.remove(k);
+                        removed = true;
+                    }
+                }
+                if !removed
+                    && let Some((oldest_key, _)) = sample_keys.iter().min_by_key(|(_, ts)| *ts)
+                {
+                    guard.remove(oldest_key);
+                }
             }
         }
 
@@ -221,7 +261,7 @@ impl RateLimiter {
 fn client_key_from_request(req: &Request, state: &AppState) -> String {
     let peer_ip = req.extensions().get::<PeerIp>().and_then(|p| p.0);
     resolve_client_ip(peer_ip, req.headers(), &state.config.trusted_proxies)
-        .map(|ip| ip.to_string())
+        .map(rate_limit_key_for_ip)
         .unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -275,7 +315,27 @@ pub async fn login_rate_limit_middleware(
     }
 }
 
+struct PermitStream<S> {
+    inner: S,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl<S, T, E> futures_util::Stream for PermitStream<S>
+where
+    S: futures_util::Stream<Item = Result<T, E>> + Unpin,
+{
+    type Item = Result<T, E>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
 /// In-flight concurrency shedding middleware (skips `/healthz` and `/readyz`).
+/// Retains the semaphore permit across the full lifetime of streaming responses.
 pub async fn concurrency_limit_middleware(
     State(state): State<AppState>,
     req: Request,
@@ -286,7 +346,7 @@ pub async fn concurrency_limit_middleware(
         return next.run(req).await;
     }
 
-    let Ok(_permit) = state.concurrency_limiter.clone().try_acquire_owned() else {
+    let Ok(permit) = state.concurrency_limiter.clone().try_acquire_owned() else {
         state.telemetry.inc_concurrency_rejected();
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -295,7 +355,16 @@ pub async fn concurrency_limit_middleware(
             .into_response();
     };
 
-    next.run(req).await
+    let resp = next.run(req).await;
+    if axum::body::HttpBody::size_hint(resp.body()).exact().is_none() {
+        let (parts, body) = resp.into_parts();
+        let stream = PermitStream {
+            inner: body.into_data_stream(),
+            _permit: permit,
+        };
+        return Response::from_parts(parts, axum::body::Body::from_stream(stream));
+    }
+    resp
 }
 
 #[cfg(test)]
