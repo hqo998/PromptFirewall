@@ -383,23 +383,20 @@ impl InspectionPipeline {
                 (raw_hash, norm_hash)
             }
             PromptStorageMode::Redacted => {
-                if dlp_already_clean && !force_dlp_scrub && raw == normalized {
+                let has_muted_dlp = profile.muted_rule_ids.iter().any(|r| r.starts_with("DLP-"));
+                if dlp_already_clean && !force_dlp_scrub && !has_muted_dlp && raw == normalized {
                     return (raw.to_string(), normalized.to_string());
                 }
-                let scrub_prof = if matches!(profile.dlp_mode, DlpMode::Redact | DlpMode::Block) {
-                    profile.clone()
-                } else {
-                    RiskProfile::strict_enterprise_preset()
-                };
+                let scrub_prof = RiskProfile::strict_enterprise_preset();
                 if raw == normalized {
-                    let scrubbed = if dlp_already_clean && !force_dlp_scrub {
+                    let scrubbed = if dlp_already_clean && !force_dlp_scrub && !has_muted_dlp {
                         raw.to_string()
                     } else {
                         dlp::scan_dlp(raw, &scrub_prof).redacted_text
                     };
                     (scrubbed.clone(), scrubbed)
                 } else {
-                    let scrubbed_raw = if dlp_already_clean && !force_dlp_scrub {
+                    let scrubbed_raw = if dlp_already_clean && !force_dlp_scrub && !has_muted_dlp {
                         raw.to_string()
                     } else {
                         dlp::scan_dlp(raw, &scrub_prof).redacted_text
@@ -573,7 +570,7 @@ impl InspectionPipeline {
             phase_a.norm_result.obfuscation_flags,
             flagged_for_review,
             None,
-            phase_a.profile.name,
+            phase_a.profile.name.clone(),
             elapsed_ms,
         );
         event.topic_matches = topic_res.topic_matches;
@@ -584,12 +581,20 @@ impl InspectionPipeline {
             && let Some(ref actor_key) = phase_a.actor_key_opt
         {
             for (h, prior_score, prior_blocked, prior_preview) in &phase_a.unseen_prior_turns {
+                let (stored_preview, _) = Self::format_stored_prompt_pair(
+                    phase_a.runtime_cfg.prompt_storage_mode,
+                    prior_preview,
+                    prior_preview,
+                    &phase_a.profile,
+                    false,
+                    false,
+                );
                 tracker.record_turn(
                     actor_key,
                     *prior_score,
                     *prior_blocked,
                     Some(*h),
-                    prior_preview,
+                    &stored_preview,
                 );
             }
 
@@ -608,7 +613,7 @@ impl InspectionPipeline {
                 .role_payloads
                 .iter()
                 .rev()
-                .find(|p| matches!(p.role.as_str(), "user" | "tool"))
+                .find(|p| matches!(p.role.as_str(), "user" | "tool" | "developer" | "function"))
                 .map(|p| SessionTracker::hash_indexed_turn(p.index, &p.content));
             tracker.record_turn_with_event(
                 actor_key,
@@ -628,6 +633,139 @@ impl InspectionPipeline {
             phase_a.redacted_prompt,
             phase_a.redacted_messages,
         )
+    }
+
+    /// Fast auxiliary inspection for OpenAI `tools`/`functions` schemas and `messages[i].name`
+    /// fields without polluting `raw_prompt` or triggering `DF-HARD-LIMIT` on large benign tool lists.
+    pub async fn inspect_auxiliary_fields(
+        &self,
+        fields: &[String],
+        profile: &RiskProfile,
+        effective_dlp_mode: DlpMode,
+    ) -> Option<InspectResponse> {
+        if fields.is_empty() || profile.is_guards_off() {
+            return None;
+        }
+        let start = Instant::now();
+        let fields_owned = fields.to_vec();
+        let profile_clone = profile.clone();
+        let blacklist = Arc::clone(&self.blacklist);
+
+        let result = tokio::task::spawn_blocking(move || {
+            let mut signal_map = std::collections::HashMap::new();
+            let mut tool_indirect = false;
+            let mut seen_dlp = std::collections::HashSet::new();
+            let mut dlp_signals = Vec::new();
+            let mut first_norm_flags = Vec::new();
+            let mut flagged_snippet = String::new();
+
+            for (idx, raw) in fields_owned.iter().enumerate() {
+                let bounded = crate::models::truncate_utf8_bytes(raw, 4_096);
+                let norm = normalizer::normalize(bounded);
+                if first_norm_flags.is_empty() && !norm.obfuscation_flags.is_empty() {
+                    first_norm_flags = norm.obfuscation_flags.clone();
+                }
+                let before_len = signal_map.len();
+                Self::collect_text_signals_with_blacklist(
+                    &blacklist,
+                    bounded,
+                    &norm.normalized_text,
+                    &norm.obfuscation_flags,
+                    &profile_clone,
+                    Some(("tool_call", idx)),
+                    &mut signal_map,
+                    &mut tool_indirect,
+                );
+                if signal_map.len() > before_len && flagged_snippet.is_empty() {
+                    flagged_snippet = bounded.to_string();
+                }
+                if effective_dlp_mode == DlpMode::Block {
+                    let before_dlp = dlp_signals.len();
+                    let _ = signals::scan_unmuted_dlp(
+                        bounded,
+                        &profile_clone,
+                        &mut seen_dlp,
+                        &mut dlp_signals,
+                    );
+                    if dlp_signals.len() > before_dlp && flagged_snippet.is_empty() {
+                        flagged_snippet = bounded.to_string();
+                    }
+                }
+            }
+            (
+                signal_map,
+                dlp_signals,
+                tool_indirect,
+                first_norm_flags,
+                flagged_snippet,
+            )
+        })
+        .await
+        .ok()?;
+
+        let (signal_map, dlp_signals, tool_indirect, norm_flags, flagged_snippet) = result;
+        let mut matched_signals: Vec<MatchedSignal> = signal_map.into_values().collect();
+        matched_signals.retain(|s| !profile.muted_rule_ids.contains(&s.rule_id));
+
+        let empty_vec = VectorMatchResult {
+            top_attack_similarity: 0.0,
+            top_attack_category: ThreatCategory::Benign,
+            top_benign_similarity: 0.0,
+            is_suppressed: false,
+            matches: Vec::new(),
+        };
+        let (mut verdict, mut risk_score, mut confidence, mut primary_category) =
+            self.fuse_risk(&matched_signals, &empty_vec, profile, tool_indirect);
+
+        if verdict != Verdict::Blocked && !dlp_signals.is_empty() && effective_dlp_mode == DlpMode::Block {
+            let dlp_max = dlp_signals
+                .iter()
+                .map(|s| s.weighted_score)
+                .fold(0.0_f32, f32::max);
+            verdict = Verdict::Blocked;
+            risk_score = risk_score.max(dlp_max);
+            confidence = (0.85 + 0.15 * risk_score).clamp(0.85, 1.0);
+            primary_category = ThreatCategory::PiiSecrets;
+        }
+        matched_signals.extend(dlp_signals);
+
+        if verdict != Verdict::Blocked {
+            return None;
+        }
+
+        let runtime_cfg = self.current_runtime_cfg();
+        let (stored_raw, stored_norm) = Self::format_stored_prompt_pair(
+            runtime_cfg.prompt_storage_mode,
+            &flagged_snippet,
+            &flagged_snippet,
+            profile,
+            true,
+            false,
+        );
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let event = Self::build_security_event(
+            stored_raw,
+            stored_norm,
+            Verdict::Blocked,
+            confidence,
+            risk_score,
+            primary_category,
+            "tool".to_string(),
+            matched_signals,
+            Vec::new(),
+            norm_flags,
+            true,
+            None,
+            profile.name.clone(),
+            elapsed_ms,
+        );
+        self.persist_and_broadcast(&event).await;
+        Some(Self::inspect_response_from_event(
+            event,
+            NormalizationDetails::default(),
+            None,
+            None,
+        ))
     }
 
     /// Construct a fail-closed blocked response for SLA timeout or internal fatal errors.

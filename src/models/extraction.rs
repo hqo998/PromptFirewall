@@ -18,8 +18,8 @@ pub fn derive_prompt_category(req: &InspectRequest) -> String {
         let mut has_assistant = false;
         for msg in messages {
             match msg.role.trim().to_ascii_lowercase().as_str() {
-                "user" => has_user = true,
-                "tool" => has_tool = true,
+                "user" | "developer" => has_user = true,
+                "tool" | "function" => has_tool = true,
                 "system" => has_system = true,
                 "assistant" => has_assistant = true,
                 _ => {}
@@ -59,7 +59,7 @@ fn serialize_json_value_for_scan(val: &serde_json::Value) -> String {
 
 /// Extracts inspection targets with role attribution from `prompt`, `messages`,
 /// structured `tool_calls`, and `mcp_request`.
-/// Only untrusted `user` and `tool` chat roles are extracted; `system` and `assistant` messages are excluded.
+/// Untrusted `user`, `tool`, `developer`, and `function` chat roles are extracted; `system` and `assistant` messages are excluded.
 pub fn extract_payloads_with_roles(req: &InspectRequest) -> Vec<ExtractedPayload> {
     let mut payloads = Vec::new();
 
@@ -76,7 +76,9 @@ pub fn extract_payloads_with_roles(req: &InspectRequest) -> Vec<ExtractedPayload
     if let Some(messages) = &req.messages {
         for (idx, msg) in messages.iter().enumerate() {
             let role = msg.role.trim().to_lowercase();
-            if (role == "user" || role == "tool") && !msg.content.is_empty() {
+            if matches!(role.as_str(), "user" | "tool" | "developer" | "function")
+                && !msg.content.is_empty()
+            {
                 payloads.push(ExtractedPayload {
                     role,
                     index: idx,

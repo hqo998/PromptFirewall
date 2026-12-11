@@ -1,6 +1,8 @@
 use crate::api::AppState;
+use crate::auth::{CallerAuth, enforce_data_plane_overrides};
 use crate::models::{
-    ChatMessage, DlpMode, InspectRequest, RefusalStyle, ThreatCategory, ToolCallPayload, Verdict,
+    ChatMessage, DlpMode, InspectRequest, RefusalStyle, ThreatCategory, ToolCallPayload,
+    ToolFunctionCall, Verdict,
 };
 use crate::rate_limit::PeerIp;
 use axum::{
@@ -27,9 +29,68 @@ use upstream::{
     upstream_unreachable_response,
 };
 
+fn extract_openai_aux_texts(payload: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = payload.get("messages").and_then(|v| v.as_array()) {
+        for m in arr.iter().take(64) {
+            if let Some(name) = m
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(format!("message_name: {}", name));
+            }
+        }
+    }
+
+    fn collect_schema_strings(val: &serde_json::Value, buf: &mut Vec<String>, depth: usize) {
+        if depth > 6 || buf.len() >= 128 {
+            return;
+        }
+        match val {
+            serde_json::Value::String(s) => {
+                let t = s.trim();
+                if !t.is_empty() {
+                    buf.push(t.to_string());
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items.iter().take(32) {
+                    collect_schema_strings(item, buf, depth + 1);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    if matches!(k.as_str(), "name" | "description" | "title" | "default")
+                        || matches!(v, serde_json::Value::Object(_) | serde_json::Value::Array(_))
+                    {
+                        collect_schema_strings(v, buf, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for key in ["tools", "functions"] {
+        if let Some(arr) = payload.get(key).and_then(|v| v.as_array()) {
+            for item in arr.iter().take(64) {
+                let mut parts = Vec::new();
+                collect_schema_strings(item, &mut parts, 0);
+                if !parts.is_empty() {
+                    out.push(parts.join(" "));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub async fn chat_completions_proxy_handler(
     State(state): State<AppState>,
     peer_ip: Option<Extension<PeerIp>>,
+    caller: Option<Extension<CallerAuth>>,
     headers: HeaderMap,
     Json(mut payload): Json<serde_json::Value>,
 ) -> Response {
@@ -67,6 +128,20 @@ pub async fn chat_completions_proxy_handler(
             .map(str::to_string)
             .collect::<Vec<_>>()
     });
+
+    let caller_auth = caller.map(|c| c.0).unwrap_or_default();
+    let dlp_mode_override = match enforce_data_plane_overrides(
+        &state,
+        caller_auth,
+        profile_header.as_deref(),
+        dlp_mode_override,
+        false,
+    )
+    .await
+    {
+        Ok(mode) => mode,
+        Err((status, body)) => return (status, body).into_response(),
+    };
 
     let is_stream = payload
         .get("stream")
@@ -120,9 +195,34 @@ pub async fn chat_completions_proxy_handler(
         (!combined.is_empty()).then_some(combined)
     });
 
-    let tool_calls = payload
+    let mut all_tool_calls: Vec<ToolCallPayload> = payload
         .get("tool_calls")
-        .and_then(|v| serde_json::from_value::<Vec<ToolCallPayload>>(v.clone()).ok());
+        .and_then(|v| serde_json::from_value::<Vec<ToolCallPayload>>(v.clone()).ok())
+        .unwrap_or_default();
+
+    if let Some(arr) = payload.get("messages").and_then(|v| v.as_array()) {
+        for m in arr {
+            if let Some(tcs) = m
+                .get("tool_calls")
+                .and_then(|v| serde_json::from_value::<Vec<ToolCallPayload>>(v.clone()).ok())
+            {
+                all_tool_calls.extend(tcs);
+            }
+            if let Some(fc) = m
+                .get("function_call")
+                .and_then(|v| serde_json::from_value::<ToolFunctionCall>(v.clone()).ok())
+            {
+                all_tool_calls.push(ToolCallPayload {
+                    id: None,
+                    call_type: Some("function".to_string()),
+                    name: None,
+                    arguments: None,
+                    function: Some(fc),
+                });
+            }
+        }
+    }
+    let tool_calls = (!all_tool_calls.is_empty()).then_some(all_tool_calls);
 
     let metadata = build_proxy_metadata(
         peer_ip.and_then(|e| e.0.0),
@@ -186,6 +286,31 @@ pub async fn chat_completions_proxy_handler(
     }
 
     let resolved_profile = resolve_request_profile(&state.db, &profile_header).await;
+
+    let aux_texts = extract_openai_aux_texts(&payload);
+    let aux_dlp_mode = dlp_mode_override.unwrap_or(resolved_profile.dlp_mode);
+    if let Some(aux_blocked) = state
+        .pipeline
+        .inspect_auxiliary_fields(&aux_texts, &resolved_profile, aux_dlp_mode)
+        .await
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": {
+                    "message": "Inbound request blocked by Prompt Firewall",
+                    "type": "firewall_blocked",
+                    "code": "prompt_blocked",
+                    "event_id": aux_blocked.event_id,
+                    "primary_category": aux_blocked.primary_category,
+                    "matched_signals": aux_blocked.matched_signals,
+                    "topic_matches": aux_blocked.topic_matches,
+                    "refusal_message": aux_blocked.refusal_message
+                }
+            })),
+        )
+            .into_response();
+    }
 
     if inbound.verdict == Verdict::Redacted
         && let Some(ref scrubbed_msgs) = inbound.redacted_messages
@@ -290,6 +415,29 @@ pub async fn chat_completions_proxy_handler(
                             }
                             Ok(None) => {}
                             Err(resp) => return *resp,
+                        }
+                    }
+
+                    for extra_key in ["reasoning_content", "refusal"] {
+                        if let Some(extra_text) = msg_obj
+                            .get(extra_key)
+                            .and_then(|c| c.as_str())
+                            .map(str::to_string)
+                            && let Err(resp) = inspect_and_redact_text_slot(
+                                &state.pipeline,
+                                extra_text,
+                                &profile_header,
+                                &resolved_profile,
+                                false,
+                                dlp_mode_override,
+                                &system_prompt,
+                                &canary_tokens,
+                                msg_obj,
+                                extra_key,
+                            )
+                            .await
+                        {
+                            return *resp;
                         }
                     }
 
@@ -435,6 +583,7 @@ pub async fn chat_completions_proxy_handler(
         upstream: Box::pin(upstream_resp.bytes_stream()),
         raw_line_buf: Vec::new(),
         pending_delta: String::new(),
+        pending_tool_args: std::collections::HashMap::new(),
         history_tail: String::new(),
         tool_call_tail: String::new(),
         last_template: None,

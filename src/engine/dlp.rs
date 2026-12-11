@@ -176,11 +176,11 @@ pub fn shannon_entropy(s: &str) -> f64 {
 
 fn mask_excerpt(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
-    if chars.len() <= 6 {
+    if chars.len() <= 12 {
         return "[REDACTED]".to_string();
     }
     let prefix: String = chars[..2].iter().collect();
-    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    let suffix: String = chars[chars.len() - 2..].iter().collect();
     format!("{}***{}", prefix, suffix)
 }
 

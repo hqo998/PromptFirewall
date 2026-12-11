@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_PASSES: usize = 5;
+pub const MAX_NORMALIZED_BYTES: usize = 65_536;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NormalizationResult {
@@ -60,13 +61,29 @@ pub fn normalize(text: &str) -> NormalizationResult {
 
     let mut passes_executed = 0;
     let mut passes_with_decoding = 0;
+    let mut max_expanded_chars = 0usize;
+    let mut any_nfkc_capped = false;
 
     for _ in 0..MAX_PASSES {
         let prev_text = current_text.clone();
         passes_executed += 1;
 
-        // Step A: Unicode NFKC Normalization
-        let nfkc_text: String = current_text.nfkc().collect();
+        // Step A: Bounded Unicode NFKC Normalization (prevents U+FDFA 3B -> 18-char expansion blowups)
+        let mut nfkc_text = String::with_capacity(current_text.len().min(MAX_NORMALIZED_BYTES));
+        let mut nfkc_total_chars = 0usize;
+        let mut nfkc_capped = false;
+        for c in current_text.nfkc() {
+            nfkc_total_chars += 1;
+            if !nfkc_capped {
+                if nfkc_text.len() + c.len_utf8() <= MAX_NORMALIZED_BYTES {
+                    nfkc_text.push(c);
+                } else {
+                    nfkc_capped = true;
+                }
+            }
+        }
+        max_expanded_chars = max_expanded_chars.max(nfkc_total_chars);
+        any_nfkc_capped |= nfkc_capped;
 
         // Step B: Zero-width, bidi, variation selectors, control char stripping, and unusual whitespace normalization
         let mut stripped_text = String::with_capacity(nfkc_text.len());
@@ -209,8 +226,15 @@ pub fn normalize(text: &str) -> NormalizationResult {
     if decoding_flags_count > 1 || passes_with_decoding > 1 {
         obfuscation_flags.push("multi_layer_encoding".to_string());
     }
+    if any_nfkc_capped {
+        obfuscation_flags.push("nfkc_expansion_capped".to_string());
+    }
 
-    let normalized_chars = current_text.chars().count();
+    let normalized_chars = if any_nfkc_capped {
+        current_text.chars().count().max(max_expanded_chars)
+    } else {
+        current_text.chars().count()
+    };
 
     NormalizationResult {
         raw_chars,

@@ -7,7 +7,7 @@ use crate::telemetry::Telemetry;
 use axum::body::Bytes;
 use futures_util::Stream;
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -92,6 +92,7 @@ pub(super) struct SseProxyState {
     pub(super) upstream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     pub(super) raw_line_buf: Vec<u8>,
     pub(super) pending_delta: String,
+    pub(super) pending_tool_args: HashMap<String, String>,
     pub(super) history_tail: String,
     pub(super) tool_call_tail: String,
     pub(super) last_template: Option<serde_json::Value>,
@@ -179,6 +180,7 @@ impl SseProxyState {
 
     fn inspect_tool_call_obj(
         &mut self,
+        tc_key: &str,
         fn_obj: &mut serde_json::Map<String, serde_json::Value>,
     ) -> bool {
         let name = fn_obj
@@ -207,6 +209,7 @@ impl SseProxyState {
         if should_block {
             let snapshot = self.tool_call_tail.clone();
             self.pending_delta.clear();
+            self.pending_tool_args.clear();
             self.queue_termination_and_audit(snapshot, None);
             return false;
         }
@@ -215,14 +218,26 @@ impl SseProxyState {
             && self.effective_dlp_mode == DlpMode::Redact
             && !args.is_empty()
         {
-            let dlp_res = dlp::scan_dlp(&args, &self.profile);
+            let mut buf = self.pending_tool_args.remove(tc_key).unwrap_or_default();
+            buf.push_str(&args);
+            let dlp_res = dlp::scan_dlp(&buf, &self.profile);
             if self.has_unmuted_dlp(&dlp_res) {
                 self.record_redacted_hit(&dlp_res);
-                fn_obj.insert(
-                    "arguments".to_string(),
-                    serde_json::Value::String(dlp_res.redacted_text),
-                );
+                buf = dlp_res.redacted_text;
             }
+            let cut = find_safe_redacted_cut(&buf, 160);
+            let emit_prefix: String = if cut > 0 {
+                buf.drain(..cut).collect()
+            } else {
+                String::new()
+            };
+            if !buf.is_empty() {
+                self.pending_tool_args.insert(tc_key.to_string(), buf);
+            }
+            fn_obj.insert(
+                "arguments".to_string(),
+                serde_json::Value::String(emit_prefix),
+            );
         }
 
         true
@@ -237,10 +252,50 @@ impl SseProxyState {
     }
 
     pub(super) fn flush_pending(&mut self) -> bool {
+        let guards_off = self.profile.is_guards_off();
+
+        if !self.pending_tool_args.is_empty() {
+            let pending_tools = std::mem::take(&mut self.pending_tool_args);
+            for (tc_key, buf) in pending_tools {
+                if buf.is_empty() {
+                    continue;
+                }
+                let (dlp_res, dlp_hit, should_block) = self.scan_unmuted_guards(&buf);
+                if should_block {
+                    self.pending_delta.clear();
+                    self.queue_termination_and_audit(buf, None);
+                    return false;
+                }
+                let to_emit = if !guards_off && self.effective_dlp_mode == DlpMode::Redact && dlp_hit
+                {
+                    self.record_redacted_hit(&dlp_res);
+                    dlp_res.redacted_text
+                } else {
+                    buf
+                };
+                if !to_emit.is_empty() {
+                    let delta = if tc_key == "fc" {
+                        json!({ "function_call": { "arguments": to_emit } })
+                    } else {
+                        let idx: usize = tc_key
+                            .strip_prefix("tc:")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        json!({ "tool_calls": [{ "index": idx, "function": { "arguments": to_emit } }] })
+                    };
+                    let template = self.last_template.clone();
+                    self.queued_frames.push_back(build_sse_choice_frame(
+                        template.as_ref(),
+                        delta,
+                        serde_json::Value::Null,
+                    ));
+                }
+            }
+        }
+
         if self.pending_delta.is_empty() {
             return true;
         }
-        let guards_off = self.profile.is_guards_off();
         let (dlp_res, dlp_hit, should_block) = self.scan_unmuted_guards(&self.pending_delta);
 
         if should_block {
@@ -360,46 +415,121 @@ impl SseProxyState {
         }
 
         let Ok(mut chunk_json) = serde_json::from_str::<serde_json::Value>(data) else {
-            self.queued_frames
-                .push_back(Bytes::from(format!("data: {}\n\n", data)));
+            if self.profile.is_guards_off() {
+                self.queued_frames
+                    .push_back(Bytes::from(format!("data: {}\n\n", data)));
+            } else {
+                let (_, _, should_block) = self.scan_unmuted_guards(data);
+                if should_block {
+                    self.pending_delta.clear();
+                    self.pending_tool_args.clear();
+                    self.queue_termination_and_audit(data.to_string(), None);
+                } else {
+                    tracing::warn!("Dropped unexpected non-JSON SSE data line while output guardrails active");
+                }
+            }
             return;
         };
 
         self.last_template = Some(chunk_json.clone());
 
-        // Inspect assistant `delta.tool_calls` and `delta.function_call` when present
+        // Inspect assistant `delta.tool_calls`, `delta.function_call`, `reasoning_content`, and `refusal` across ALL choices
         if let Some(choices) = chunk_json
             .get_mut("choices")
             .and_then(|c| c.as_array_mut())
-            && let Some(delta_obj) = choices
-                .first_mut()
-                .and_then(|c| c.get_mut("delta"))
-                .and_then(|d| d.as_object_mut())
         {
-            let mut tc_indices_ok = true;
-            if let Some(tool_calls) = delta_obj
-                .get_mut("tool_calls")
-                .and_then(|t| t.as_array_mut())
-            {
-                for tc in tool_calls.iter_mut() {
-                    if let Some(fn_obj) =
-                        tc.get_mut("function").and_then(|f| f.as_object_mut())
-                        && !self.inspect_tool_call_obj(fn_obj)
-                    {
-                        tc_indices_ok = false;
-                        break;
+            for (choice_idx, choice) in choices.iter_mut().enumerate() {
+                let Some(delta_obj) = choice.get_mut("delta").and_then(|d| d.as_object_mut())
+                else {
+                    continue;
+                };
+                if let Some(tool_calls) = delta_obj
+                    .get_mut("tool_calls")
+                    .and_then(|t| t.as_array_mut())
+                {
+                    for (tc_pos, tc) in tool_calls.iter_mut().enumerate() {
+                        let tc_idx = tc
+                            .get("index")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as usize)
+                            .unwrap_or(tc_pos);
+                        let tc_key = format!("tc:{}", tc_idx);
+                        if let Some(fn_obj) =
+                            tc.get_mut("function").and_then(|f| f.as_object_mut())
+                            && !self.inspect_tool_call_obj(&tc_key, fn_obj)
+                        {
+                            return;
+                        }
                     }
                 }
-            }
-            if !tc_indices_ok {
-                return;
-            }
-            if let Some(fn_obj) = delta_obj
-                .get_mut("function_call")
-                .and_then(|f| f.as_object_mut())
-                && !self.inspect_tool_call_obj(fn_obj)
-            {
-                return;
+                if let Some(fn_obj) = delta_obj
+                    .get_mut("function_call")
+                    .and_then(|f| f.as_object_mut())
+                    && !self.inspect_tool_call_obj("fc", fn_obj)
+                {
+                    return;
+                }
+                for extra_key in ["reasoning_content", "refusal"] {
+                    if let Some(extra_text) = delta_obj
+                        .get(extra_key)
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        && !extra_text.is_empty()
+                    {
+                        append_bounded_tail(&mut self.history_tail, &extra_text, 2048);
+                        let (dlp_res, dlp_hit, should_block) =
+                            self.scan_unmuted_guards(&self.history_tail);
+                        if should_block {
+                            self.pending_delta.clear();
+                            self.pending_tool_args.clear();
+                            let snapshot = self.history_tail.clone();
+                            self.queue_termination_and_audit(snapshot, None);
+                            return;
+                        }
+                        if !self.profile.is_guards_off()
+                            && self.effective_dlp_mode == DlpMode::Redact
+                            && dlp_hit
+                        {
+                            let single_res = dlp::scan_dlp(&extra_text, &self.profile);
+                            if self.has_unmuted_dlp(&single_res) {
+                                self.record_redacted_hit(&single_res);
+                                delta_obj.insert(
+                                    extra_key.to_string(),
+                                    serde_json::Value::String(single_res.redacted_text),
+                                );
+                            }
+                        } else {
+                            let _ = dlp_res;
+                        }
+                    }
+                }
+                if choice_idx > 0
+                    && let Some(extra_content) = delta_obj
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                    && !extra_content.is_empty()
+                {
+                    append_bounded_tail(&mut self.history_tail, &extra_content, 2048);
+                    let (_, _, should_block) = self.scan_unmuted_guards(&self.history_tail);
+                    if should_block {
+                        self.pending_delta.clear();
+                        self.pending_tool_args.clear();
+                        let snapshot = self.history_tail.clone();
+                        self.queue_termination_and_audit(snapshot, None);
+                        return;
+                    }
+                    if !self.profile.is_guards_off() && self.effective_dlp_mode == DlpMode::Redact {
+                        let single_res = dlp::scan_dlp(&extra_content, &self.profile);
+                        if self.has_unmuted_dlp(&single_res) {
+                            self.record_redacted_hit(&single_res);
+                            delta_obj.insert(
+                                "content".to_string(),
+                                serde_json::Value::String(single_res.redacted_text),
+                            );
+                        }
+                    }
+                }
             }
         }
 

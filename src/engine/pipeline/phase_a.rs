@@ -79,7 +79,8 @@ impl InspectionPipeline {
                 role_payloads
                     .iter()
                     .filter(|p| {
-                        !matches!(p.role.as_str(), "user" | "tool") || p.index >= active_msg_start
+                        !matches!(p.role.as_str(), "user" | "tool" | "developer" | "function")
+                            || p.index >= active_msg_start
                     })
                     .map(|p| p.content.as_str())
                     .collect::<Vec<_>>()
@@ -102,7 +103,7 @@ impl InspectionPipeline {
         } else {
             for (slice_idx, p) in role_payloads.iter().enumerate() {
                 let is_prior_chat_turn = slice_idx + 1 < role_payloads.len()
-                    && matches!(p.role.as_str(), "user" | "tool")
+                    && matches!(p.role.as_str(), "user" | "tool" | "developer" | "function")
                     && tracker_opt.as_ref().zip(actor_key_opt.as_ref()).is_some_and(
                         |(tracker, actor_key)| {
                             tracker.has_turn_hash(
@@ -140,6 +141,7 @@ impl InspectionPipeline {
         let raw_for_scan = raw_prompt.clone();
         let active_for_scan = active_slice_raw;
         let payloads_for_scan = scan_payloads_owned.clone();
+        let all_payloads_for_window = role_payloads.clone();
 
         let cpu_out = tokio::task::spawn_blocking(move || {
             let profile_for_scan =
@@ -147,14 +149,31 @@ impl InspectionPipeline {
             let guards_off = profile_for_scan.is_guards_off();
 
             // Pre-normalization O(1) byte-length flood guard: skips multi-pass CPU normalization
-            // when the target slice is mathematically guaranteed to exceed 4,200 chars & `hard_char_limit`.
+            // when the active slice OR total raw message payload exceeds the hard limit caps.
             let pre_guard_target = active_for_scan.as_deref().unwrap_or(&raw_for_scan);
             let pre_norm_byte_cap = profile_for_scan
                 .hard_char_limit
                 .saturating_mul(4)
                 .max(32_768);
-            if !guards_off && pre_guard_target.len() > pre_norm_byte_cap {
-                let raw_char_count = pre_guard_target.chars().count();
+            let total_history_char_limit = profile_for_scan
+                .hard_char_limit
+                .saturating_mul(4)
+                .max(8_192);
+            let total_raw_byte_cap = total_history_char_limit.saturating_mul(4).max(32_768);
+            let active_exceeded = pre_guard_target.len() > pre_norm_byte_cap;
+            let total_exceeded = raw_for_scan.len() > total_raw_byte_cap;
+            if !guards_off && (active_exceeded || total_exceeded) {
+                let measured = if active_exceeded {
+                    pre_guard_target
+                } else {
+                    &raw_for_scan
+                };
+                let raw_char_count = measured.chars().count();
+                let limit_used = if active_exceeded {
+                    profile_for_scan.hard_char_limit
+                } else {
+                    total_history_char_limit
+                };
                 let signal = MatchedSignal {
                     source: "length_check".to_string(),
                     rule_id: "DF-HARD-LIMIT".to_string(),
@@ -164,8 +183,8 @@ impl InspectionPipeline {
                     matched_excerpt: format!(
                         "Length {} chars ({} bytes) exceeds hard limit {} chars",
                         raw_char_count,
-                        pre_guard_target.len(),
-                        profile_for_scan.hard_char_limit
+                        measured.len(),
+                        limit_used
                     ),
                     description: "Hard character flood limit exceeded (pre-normalization guard)"
                         .to_string(),
@@ -232,7 +251,16 @@ impl InspectionPipeline {
                     .iter()
                     .any(|f| f.contains("zero_width") || f == "whitespace_collapsed");
 
-            if !is_stripped_padding_stress && effective_length > profile_for_scan.hard_char_limit {
+            let total_effective_length = norm_result.raw_chars.max(norm_result.normalized_chars);
+            let active_hard_exceeded = effective_length > profile_for_scan.hard_char_limit;
+            let total_hard_exceeded = total_effective_length > total_history_char_limit;
+
+            if !is_stripped_padding_stress && (active_hard_exceeded || total_hard_exceeded) {
+                let (reported_len, reported_limit) = if active_hard_exceeded {
+                    (effective_length, profile_for_scan.hard_char_limit)
+                } else {
+                    (total_effective_length, total_history_char_limit)
+                };
                 let signal = MatchedSignal {
                     source: "length_check".to_string(),
                     rule_id: "DF-HARD-LIMIT".to_string(),
@@ -241,7 +269,7 @@ impl InspectionPipeline {
                     weighted_score: 1.0,
                     matched_excerpt: format!(
                         "Length {} chars exceeds hard limit {} chars",
-                        effective_length, profile_for_scan.hard_char_limit
+                        reported_len, reported_limit
                     ),
                     description: "Hard character flood limit exceeded".to_string(),
                 };
@@ -359,7 +387,7 @@ impl InspectionPipeline {
                     );
 
                     let is_historical_chat_turn = active_msg_start > 0
-                        && matches!(p.role.as_str(), "user" | "tool")
+                        && matches!(p.role.as_str(), "user" | "tool" | "developer" | "function")
                         && p.index < active_msg_start;
                     if is_historical_chat_turn {
                         let msg_max_score = msg_signal_map
@@ -421,6 +449,74 @@ impl InspectionPipeline {
                         &mut signal_map,
                         &mut tool_indirect_injection,
                     );
+                }
+            }
+
+            // Bounded sliding-window combined check when prior turns were skipped from embedding
+            // so split-payload evasion across turns cannot bypass blacklist/normalizer detection,
+            // while signals already contained within a previously tracked turn are not re-attributed.
+            if skipped_prior_turns && all_payloads_for_window.len() > 1 {
+                let start_idx = all_payloads_for_window.len().saturating_sub(4);
+                let window_slice = &all_payloads_for_window[start_idx..];
+                let joined_window = window_slice
+                    .iter()
+                    .map(|p| p.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let bounded_window = crate::models::truncate_utf8_bytes(&joined_window, 4_096);
+                if !bounded_window.is_empty() {
+                    let win_norm = normalizer::normalize(bounded_window);
+                    let mut win_signals: HashMap<String, MatchedSignal> = HashMap::new();
+                    let mut win_tool_indirect = false;
+                    Self::collect_text_signals_with_blacklist(
+                        &blacklist_for_scan,
+                        bounded_window,
+                        &win_norm.normalized_text,
+                        &win_norm.obfuscation_flags,
+                        &profile_for_scan,
+                        None,
+                        &mut win_signals,
+                        &mut win_tool_indirect,
+                    );
+                    if !win_signals.is_empty() {
+                        // Exclude signals that already fire on an individual skipped prior turn alone
+                        let mut prior_only_signals: HashMap<String, MatchedSignal> = HashMap::new();
+                        let mut dummy_indirect = false;
+                        for p in window_slice {
+                            let is_skipped = !payloads_for_scan
+                                .iter()
+                                .any(|sp| sp.index == p.index && sp.role == p.role);
+                            if is_skipped {
+                                let p_bounded = crate::models::truncate_utf8_bytes(&p.content, 4_096);
+                                let p_norm = normalizer::normalize(p_bounded);
+                                Self::collect_text_signals_with_blacklist(
+                                    &blacklist_for_scan,
+                                    p_bounded,
+                                    &p_norm.normalized_text,
+                                    &p_norm.obfuscation_flags,
+                                    &profile_for_scan,
+                                    None,
+                                    &mut prior_only_signals,
+                                    &mut dummy_indirect,
+                                );
+                            }
+                        }
+                        for (k, v) in win_signals {
+                            if !prior_only_signals.contains_key(&k) {
+                                signal_map
+                                    .entry(k)
+                                    .and_modify(|existing| {
+                                        if v.weighted_score > existing.weighted_score {
+                                            *existing = v.clone();
+                                        }
+                                    })
+                                    .or_insert(v);
+                            }
+                        }
+                        if win_tool_indirect && !dummy_indirect {
+                            tool_indirect_injection = true;
+                        }
+                    }
                 }
             }
 
