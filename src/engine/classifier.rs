@@ -10,12 +10,13 @@ use ort::{
     value::Value,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 
 const DEFAULT_MAX_SEQ_LEN: usize = 512;
+use crate::engine::lru::BoundedLruCache;
+
 const SCORE_CACHE_CAPACITY: usize = 2048;
 const MAX_CACHE_KEY_BYTES: usize = 4096;
 const INFERENCE_BATCH_SIZE: usize = 8;
@@ -59,48 +60,6 @@ pub trait PromptClassifier: Send + Sync {
             return Err("Classifier inference cancelled after timeout".to_string());
         }
         self.classify_chunks(chunks)
-    }
-}
-
-/// Bounded LRU-by-tick cache mapping normalized text chunks to injection probabilities.
-struct ScoreCache {
-    capacity: usize,
-    tick: u64,
-    entries: HashMap<String, (f32, u64)>,
-}
-
-impl ScoreCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            tick: 0,
-            entries: HashMap::with_capacity(capacity.min(256)),
-        }
-    }
-
-    fn get(&mut self, key: &str) -> Option<f32> {
-        let entry = self.entries.get_mut(key)?;
-        self.tick = self.tick.wrapping_add(1);
-        entry.1 = self.tick;
-        Some(entry.0)
-    }
-
-    fn insert(&mut self, key: String, score: f32) {
-        if self.capacity == 0 || key.len() > MAX_CACHE_KEY_BYTES {
-            return;
-        }
-        self.tick = self.tick.wrapping_add(1);
-        if !self.entries.contains_key(&key)
-            && self.entries.len() >= self.capacity
-            && let Some(evict_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, last_used))| *last_used)
-                .map(|(k, _)| k.clone())
-        {
-            self.entries.remove(&evict_key);
-        }
-        self.entries.insert(key, (score, self.tick));
     }
 }
 
@@ -210,7 +169,7 @@ pub struct OnnxPromptClassifier {
     need_token_type_ids: bool,
     output_name: Option<String>,
     injection_indices: Vec<usize>,
-    cache: Mutex<ScoreCache>,
+    cache: Mutex<BoundedLruCache<String, f32>>,
     is_warmed: bool,
 }
 
@@ -280,7 +239,7 @@ impl OnnxPromptClassifier {
             need_token_type_ids,
             output_name,
             injection_indices,
-            cache: Mutex::new(ScoreCache::new(SCORE_CACHE_CAPACITY)),
+            cache: Mutex::new(BoundedLruCache::new(SCORE_CACHE_CAPACITY)),
             is_warmed: false,
         };
 
@@ -437,7 +396,7 @@ impl PromptClassifier for OnnxPromptClassifier {
                 .map_err(|e| format!("Classifier score cache poisoned: {}", e))?;
             for (&text, score) in batch.iter().zip(scores) {
                 max_score = max_score.max(score);
-                cache.insert(text.to_string(), score);
+                cache.insert_within_bytes(text.to_string(), score, MAX_CACHE_KEY_BYTES);
             }
         }
 
@@ -631,7 +590,7 @@ mod tests {
 
     #[test]
     fn test_score_cache_lru_eviction() {
-        let mut cache = ScoreCache::new(2);
+        let mut cache = BoundedLruCache::new(2);
         cache.insert("a".to_string(), 0.1);
         cache.insert("b".to_string(), 0.9);
         assert_eq!(cache.get("a"), Some(0.1));

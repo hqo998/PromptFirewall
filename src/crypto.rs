@@ -1,6 +1,12 @@
 use base64::prelude::*;
 use ring::aead::{Aad, AES_256_GCM, LessSafeKey, Nonce, NONCE_LEN, UnboundKey};
+use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
+
+pub fn sha256_hex(text: &str) -> String {
+    let d = digest(&SHA256, text.as_bytes());
+    hex::encode(d.as_ref())
+}
 
 const PREFIX_V1: &str = "enc:v1:";
 

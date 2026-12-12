@@ -177,6 +177,28 @@ pub struct TopicPolicy {
     pub per_topic_overrides: HashMap<String, TopicOverride>,
 }
 
+impl TopicPolicy {
+    /// Resolves the user-facing refusal message for a topic block, preferring a
+    /// non-empty topic-specific override and otherwise falling back to the policy
+    /// message for `OffTopic` vs `RestrictedTopic`.
+    pub fn resolve_refusal_message(
+        &self,
+        category: crate::models::ThreatCategory,
+        custom_refusal: Option<&str>,
+    ) -> String {
+        if let Some(msg) = custom_refusal
+            && !msg.trim().is_empty()
+        {
+            return msg.to_string();
+        }
+        if category == crate::models::ThreatCategory::OffTopic {
+            self.off_topic_message.clone()
+        } else {
+            self.restricted_message.clone()
+        }
+    }
+}
+
 impl Default for TopicPolicy {
     fn default() -> Self {
         Self {

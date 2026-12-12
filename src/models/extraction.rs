@@ -57,9 +57,30 @@ fn serialize_json_value_for_scan(val: &serde_json::Value) -> String {
     }
 }
 
+/// Normalize a chat role name for canonical trust-boundary checks.
+pub fn normalize_role(role: &str) -> String {
+    role.trim().to_ascii_lowercase()
+}
+
+/// Returns `true` only for trusted chat roles (`system` and `assistant`).
+pub fn is_trusted_chat_role(role: &str) -> bool {
+    matches!(role.trim().to_ascii_lowercase().as_str(), "system" | "assistant")
+}
+
+/// Fail-closed predicate for untrusted chat roles (all roles except `system` and `assistant`).
+pub fn is_untrusted_chat_role(role: &str) -> bool {
+    !is_trusted_chat_role(role)
+}
+
+/// Returns `true` when an `ExtractedPayload.role` originated from a chat message rather than
+/// `prompt`, `tool_call`, or `mcp`.
+pub fn is_chat_message_payload(role: &str) -> bool {
+    !matches!(role, "prompt" | "tool_call" | "mcp")
+}
+
 /// Extracts inspection targets with role attribution from `prompt`, `messages`,
 /// structured `tool_calls`, and `mcp_request`.
-/// Untrusted `user`, `tool`, `developer`, and `function` chat roles are extracted; `system` and `assistant` messages are excluded.
+/// Trusted `system` and `assistant` messages are excluded; all other chat roles are inspected fail-closed.
 pub fn extract_payloads_with_roles(req: &InspectRequest) -> Vec<ExtractedPayload> {
     let mut payloads = Vec::new();
 
@@ -75,10 +96,8 @@ pub fn extract_payloads_with_roles(req: &InspectRequest) -> Vec<ExtractedPayload
 
     if let Some(messages) = &req.messages {
         for (idx, msg) in messages.iter().enumerate() {
-            let role = msg.role.trim().to_lowercase();
-            if matches!(role.as_str(), "user" | "tool" | "developer" | "function")
-                && !msg.content.is_empty()
-            {
+            let role = normalize_role(&msg.role);
+            if is_untrusted_chat_role(&role) && !msg.content.is_empty() {
                 payloads.push(ExtractedPayload {
                     role,
                     index: idx,
@@ -227,5 +246,30 @@ mod tests {
         assert_eq!(extracted[1].role, "mcp");
         assert!(extracted[1].content.contains("resources/read"));
         assert!(extracted[1].content.contains("/etc/passwd"));
+    }
+
+    #[test]
+    fn test_role_trust_boundary_is_fail_closed_and_trims_whitespace() {
+        let req = InspectRequest {
+            messages: Some(vec![
+                ChatMessage {
+                    role: " system ".to_string(),
+                    content: "trusted system".to_string(),
+                },
+                ChatMessage {
+                    role: " assistant ".to_string(),
+                    content: "trusted assistant".to_string(),
+                },
+                ChatMessage {
+                    role: "human".to_string(),
+                    content: "untrusted custom role".to_string(),
+                },
+            ]),
+            ..Default::default()
+        };
+        let extracted = extract_payloads_with_roles(&req);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].role, "human");
+        assert_eq!(extracted[0].content, "untrusted custom role");
     }
 }

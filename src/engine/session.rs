@@ -126,9 +126,7 @@ impl SessionTracker {
     /// background task prompts (`### Task:...`).
     pub fn derive_chat_actor_key(messages: &[ChatMessage]) -> Option<String> {
         let first_idx = messages.iter().position(|m| {
-            let role = m.role.trim();
-            (role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("tool"))
-                && !m.content.trim().is_empty()
+            crate::models::is_untrusted_chat_role(&m.role) && !m.content.trim().is_empty()
         })?;
 
         let first_msg = &messages[first_idx];
