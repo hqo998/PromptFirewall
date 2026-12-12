@@ -3,6 +3,7 @@ use super::{
     TOPIC_CHUNK_MAX_CHARS, TOPIC_CHUNK_OVERLAP_CHARS, TOPIC_MAX_CHUNKS, TopicEvalResult,
     TopicIndex, is_small_talk_fallback, restricted_rule_id,
 };
+use std::collections::HashMap;
 use crate::engine::normalizer;
 use crate::engine::vector_store::{VectorStore, chunk_text, dot_product_normalized};
 use crate::models::{
@@ -194,165 +195,162 @@ impl TopicIndex {
         let combined_raw = raw_targets.join("\n");
         let combined_norm = norm_targets.join("\n");
 
-        // Compute restricted chunk embeddings BEFORE acquiring `self.topics.read()`
-        // so ONNX inference never blocks concurrent topic CRUD writes.
-        let chunk_embs = if !policy.restricted_topic_ids.is_empty() {
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Ok(TopicEvalResult::default());
-            }
-            Self::embed_chunks(norm_targets, vector_store)?
-        } else {
-            Vec::new()
+        let (chunk_embs, has_allowed) = {
+            let chunk_embs = if !policy.restricted_topic_ids.is_empty() {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                    return Ok(TopicEvalResult::default());
+                }
+                Self::embed_chunks(norm_targets, vector_store)?
+            } else {
+                Vec::new()
+            };
+
+            let guard = self
+                .topics
+                .read()
+                .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
+
+            let borderline_target = if combined_norm.trim().is_empty() {
+                combined_raw.as_str()
+            } else {
+                combined_norm.as_str()
+            };
+            Self::evaluate_restricted_topics(
+                &guard,
+                profile,
+                raw_targets,
+                norm_targets,
+                &chunk_embs,
+                false,
+                judge_active,
+                borderline_target,
+                &mut result,
+            );
+
+            let has_allowed = !policy.allowed_topic_ids.is_empty()
+                && !profile.muted_rule_ids.iter().any(|r| r == "TOP-OFF-SCOPE")
+                && policy.allowed_topic_ids.iter().any(|id| {
+                    guard.get(id).is_some_and(|c| {
+                        c.topic.kind == TopicKind::Allowed && c.topic.scope.applies_to_input()
+                    })
+                });
+            drop(guard);
+            (chunk_embs, has_allowed)
         };
+        let _ = chunk_embs;
 
-        let guard = self
-            .topics
-            .read()
-            .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
+        // 2. Evaluate Allowed (Allowlist) Topics (never hold `self.topics.read()` across ONNX!)
+        if has_allowed {
+            let primary_raw = latest_user_or_prompt_text(req, &combined_raw);
+            let primary_norm = if raw_targets.len() == 1 && raw_targets[0] == primary_raw {
+                norm_targets[0].to_string()
+            } else {
+                normalizer::normalize(&primary_raw).normalized_text
+            };
+            let primary_embs = Self::embed_chunks(&[&primary_norm], vector_store)?;
 
-        // 1. Evaluate Restricted (Blocklist) Topics
-        if !policy.restricted_topic_ids.is_empty() {
-            for topic_id in &policy.restricted_topic_ids {
-                let Some(compiled) = guard.get(topic_id) else {
-                    continue;
-                };
-                if compiled.topic.kind != TopicKind::Restricted
-                    || !compiled.topic.scope.applies_to_input()
-                {
-                    continue;
-                }
-                let rule_id = restricted_rule_id(&compiled.topic.slug);
-                if profile.muted_rule_ids.contains(&rule_id) {
-                    continue;
-                }
-
-                let (eff_threshold, eff_action) =
-                    Self::effective_topic_settings(&compiled.topic, policy);
-                let (mut detail, kw_hit, suppressed) = Self::score_compiled_topic(
-                    compiled,
-                    raw_targets,
-                    norm_targets,
-                    &chunk_embs,
-                    eff_threshold,
-                    eff_action,
-                );
-                if suppressed {
-                    continue;
-                }
-
-                let band = Self::classify_restricted_band(
-                    detail.similarity,
-                    eff_threshold,
-                    kw_hit,
-                    detail.counter_similarity,
-                    judge_active,
-                );
-                detail.band = band;
-
-                match band {
-                    TopicBand::Clear => {
-                        result.matches.push(detail.clone());
-                        result.triggered_restricted.push(detail);
-                    }
-                    TopicBand::Borderline => {
-                        result.matches.push(detail.clone());
-                        result.borderline_candidates.push(BorderlineTopicCandidate {
-                            topic: compiled.topic.clone(),
-                            detail,
-                            target_text: if combined_norm.trim().is_empty() {
-                                combined_raw.clone()
-                            } else {
-                                combined_norm.clone()
-                            },
-                            is_allowlist_scope: false,
-                            allowed_topic_names: Vec::new(),
-                        });
-                    }
-                    TopicBand::None => {}
-                }
-            }
-        }
-
-        // 2. Evaluate Allowed (Allowlist) Topics
-        if !policy.allowed_topic_ids.is_empty()
-            && !profile.muted_rule_ids.iter().any(|r| r == "TOP-OFF-SCOPE")
-        {
-            let allowed_compiled: Vec<&CompiledTopic> = policy
-                .allowed_topic_ids
-                .iter()
-                .filter_map(|id| guard.get(id))
-                .filter(|c| {
-                    c.topic.kind == TopicKind::Allowed && c.topic.scope.applies_to_input()
-                })
-                .collect();
-
-            if !allowed_compiled.is_empty() {
+            let (mut best_detail, mut best_topic, mut in_scope, mut allowed_names) = {
+                let guard = self
+                    .topics
+                    .read()
+                    .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
+                let allowed_compiled: Vec<&CompiledTopic> = policy
+                    .allowed_topic_ids
+                    .iter()
+                    .filter_map(|id| guard.get(id))
+                    .filter(|c| {
+                        c.topic.kind == TopicKind::Allowed && c.topic.scope.applies_to_input()
+                    })
+                    .collect();
                 let small_talk_topic = policy
                     .allow_small_talk
                     .then(|| guard.get("topic-small-talk"))
                     .flatten();
+                let (detail, topic, ok) = Self::score_allowlist_with_embs(
+                    &primary_raw,
+                    &primary_norm,
+                    &primary_embs,
+                    &allowed_compiled,
+                    small_talk_topic,
+                    policy,
+                );
+                let names: Vec<String> = if !ok {
+                    allowed_compiled
+                        .iter()
+                        .map(|c| format!("{}: {}", c.topic.name, c.topic.description))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                drop(guard);
+                (detail, topic, ok, names)
+            };
 
-                let primary_raw = latest_user_or_prompt_text(req, &combined_raw);
-                let primary_norm = normalizer::normalize(&primary_raw).normalized_text;
-
-                let (mut best_detail, mut best_topic, mut in_scope) =
-                    self.score_allowlist_target(
-                        &primary_raw,
-                        &primary_norm,
-                        &allowed_compiled,
-                        small_talk_topic,
-                        policy,
-                        vector_store,
-                    )?;
-
-                // Multi-turn context retry: [previous user msg, last assistant msg (<=500 chars), latest user msg]
-                if !in_scope
-                    && let Some(ref msgs) = req.messages
-                    && let Some(ctx_window) = build_multiturn_allowlist_context(msgs)
-                {
-                    let ctx_norm = normalizer::normalize(&ctx_window).normalized_text;
-                    let (retry_detail, retry_topic, retry_in_scope) =
-                        self.score_allowlist_target(
-                            &ctx_window,
-                            &ctx_norm,
-                            &allowed_compiled,
-                            small_talk_topic,
-                            policy,
-                            vector_store,
-                        )?;
-                    if retry_in_scope || retry_detail.similarity > best_detail.similarity {
-                        best_detail = retry_detail;
-                        best_topic = retry_topic;
-                        in_scope = retry_in_scope;
+            // Multi-turn context retry: [previous user msg, last assistant msg (<=500 chars), latest user msg]
+            if !in_scope
+                && let Some(ref msgs) = req.messages
+                && let Some(ctx_window) = build_multiturn_allowlist_context(msgs)
+            {
+                let ctx_norm = normalizer::normalize(&ctx_window).normalized_text;
+                let ctx_embs = Self::embed_chunks(&[&ctx_norm], vector_store)?;
+                let guard = self
+                    .topics
+                    .read()
+                    .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
+                let allowed_compiled: Vec<&CompiledTopic> = policy
+                    .allowed_topic_ids
+                    .iter()
+                    .filter_map(|id| guard.get(id))
+                    .filter(|c| {
+                        c.topic.kind == TopicKind::Allowed && c.topic.scope.applies_to_input()
+                    })
+                    .collect();
+                let small_talk_topic = policy
+                    .allow_small_talk
+                    .then(|| guard.get("topic-small-talk"))
+                    .flatten();
+                let (retry_detail, retry_topic, retry_in_scope) = Self::score_allowlist_with_embs(
+                    &ctx_window,
+                    &ctx_norm,
+                    &ctx_embs,
+                    &allowed_compiled,
+                    small_talk_topic,
+                    policy,
+                );
+                if retry_in_scope || retry_detail.similarity > best_detail.similarity {
+                    best_detail = retry_detail;
+                    best_topic = retry_topic;
+                    in_scope = retry_in_scope;
+                    if !in_scope {
+                        allowed_names = allowed_compiled
+                            .iter()
+                            .map(|c| format!("{}: {}", c.topic.name, c.topic.description))
+                            .collect();
                     }
                 }
+            }
 
-                if !in_scope {
-                    let threshold = best_detail.threshold;
-                    if judge_active && best_detail.similarity >= threshold - 0.12 {
-                        best_detail.band = TopicBand::Borderline;
-                        best_detail.action = policy.off_topic_action;
-                        result.matches.push(best_detail.clone());
-                        if let Some(topic) = best_topic {
-                            let names: Vec<String> = allowed_compiled
-                                .iter()
-                                .map(|c| format!("{}: {}", c.topic.name, c.topic.description))
-                                .collect();
-                            result.borderline_candidates.push(BorderlineTopicCandidate {
-                                topic,
-                                detail: best_detail,
-                                target_text: primary_norm,
-                                is_allowlist_scope: true,
-                                allowed_topic_names: names,
-                            });
-                        }
-                    } else {
-                        best_detail.band = TopicBand::Clear;
-                        best_detail.matched_by = "allowlist_miss".to_string();
-                        best_detail.action = policy.off_topic_action;
-                        result.matches.push(best_detail.clone());
-                        result.off_topic_detail = Some(best_detail);
+            if !in_scope {
+                let threshold = best_detail.threshold;
+                if judge_active && best_detail.similarity >= threshold - 0.12 {
+                    best_detail.band = TopicBand::Borderline;
+                    best_detail.action = policy.off_topic_action;
+                    result.matches.push(best_detail.clone());
+                    if let Some(topic) = best_topic {
+                        result.borderline_candidates.push(BorderlineTopicCandidate {
+                            topic,
+                            detail: best_detail,
+                            target_text: primary_norm,
+                            is_allowlist_scope: true,
+                            allowed_topic_names: allowed_names,
+                        });
                     }
+                } else {
+                    best_detail.band = TopicBand::Clear;
+                    best_detail.matched_by = "allowlist_miss".to_string();
+                    best_detail.action = policy.off_topic_action;
+                    result.matches.push(best_detail.clone());
+                    result.off_topic_detail = Some(best_detail);
                 }
             }
         }
@@ -360,17 +358,90 @@ impl TopicIndex {
         Ok(result)
     }
 
-    fn score_allowlist_target(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_restricted_topics(
+        guard: &HashMap<String, CompiledTopic>,
+        profile: &RiskProfile,
+        raw_targets: &[&str],
+        norm_targets: &[&str],
+        chunk_embs: &[Vec<f32>],
+        is_output: bool,
+        judge_active: bool,
+        borderline_target: &str,
+        result: &mut TopicEvalResult,
+    ) {
+        let policy = &profile.topic_policy;
+        if policy.restricted_topic_ids.is_empty() {
+            return;
+        }
+        for topic_id in &policy.restricted_topic_ids {
+            let Some(compiled) = guard.get(topic_id) else {
+                continue;
+            };
+            let scope_ok = if is_output {
+                compiled.topic.scope.applies_to_output()
+            } else {
+                compiled.topic.scope.applies_to_input()
+            };
+            if compiled.topic.kind != TopicKind::Restricted || !scope_ok {
+                continue;
+            }
+            let rule_id = restricted_rule_id(&compiled.topic.slug);
+            if profile.muted_rule_ids.contains(&rule_id) {
+                continue;
+            }
+
+            let (eff_threshold, eff_action) =
+                Self::effective_topic_settings(&compiled.topic, policy);
+            let (mut detail, kw_hit, suppressed) = Self::score_compiled_topic(
+                compiled,
+                raw_targets,
+                norm_targets,
+                chunk_embs,
+                eff_threshold,
+                eff_action,
+            );
+            if suppressed {
+                continue;
+            }
+
+            let band = Self::classify_restricted_band(
+                detail.similarity,
+                eff_threshold,
+                kw_hit,
+                detail.counter_similarity,
+                judge_active,
+            );
+            detail.band = band;
+
+            match band {
+                TopicBand::Clear => {
+                    result.matches.push(detail.clone());
+                    result.triggered_restricted.push(detail);
+                }
+                TopicBand::Borderline => {
+                    result.matches.push(detail.clone());
+                    result.borderline_candidates.push(BorderlineTopicCandidate {
+                        topic: compiled.topic.clone(),
+                        detail,
+                        target_text: borderline_target.to_string(),
+                        is_allowlist_scope: false,
+                        allowed_topic_names: Vec::new(),
+                    });
+                }
+                TopicBand::None => {}
+            }
+        }
+    }
+
+    fn score_allowlist_with_embs(
         raw_target: &str,
         norm_target: &str,
+        chunks_embs: &[Vec<f32>],
         allowed_compiled: &[&CompiledTopic],
         small_talk_topic: Option<&CompiledTopic>,
         policy: &TopicPolicy,
-        vector_store: &VectorStore,
-    ) -> Result<(TopicMatchDetail, Option<Topic>, bool), String> {
-        let chunks_embs = Self::embed_chunks(&[norm_target], vector_store)?;
-
+    ) -> (TopicMatchDetail, Option<Topic>, bool) {
         if policy.allow_small_talk {
             if let Some(st) = small_talk_topic {
                 let (eff_th, eff_act) = Self::effective_topic_settings(&st.topic, policy);
@@ -378,12 +449,12 @@ impl TopicIndex {
                     st,
                     &[raw_target],
                     &[norm_target],
-                    &chunks_embs,
+                    chunks_embs,
                     eff_th,
                     eff_act,
                 );
                 if !suppressed && (kw_hit || st_detail.similarity >= eff_th) {
-                    return Ok((st_detail, Some(st.topic.clone()), true));
+                    return (st_detail, Some(st.topic.clone()), true);
                 }
             } else if is_small_talk_fallback(raw_target) || is_small_talk_fallback(norm_target) {
                 let detail = TopicMatchDetail {
@@ -401,7 +472,7 @@ impl TopicIndex {
                     judge_verdict: None,
                     judge_reason: None,
                 };
-                return Ok((detail, None, true));
+                return (detail, None, true);
             }
         }
 
@@ -415,7 +486,7 @@ impl TopicIndex {
                 compiled,
                 &[raw_target],
                 &[norm_target],
-                &chunks_embs,
+                chunks_embs,
                 eff_th,
                 policy.off_topic_action,
             );
@@ -449,7 +520,7 @@ impl TopicIndex {
             judge_reason: None,
         });
 
-        Ok((final_detail, best_topic, any_in_scope))
+        (final_detail, best_topic, any_in_scope)
     }
 
     pub fn evaluate_output(
@@ -483,63 +554,17 @@ impl TopicIndex {
             .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
         let judge_active = policy.judge_enabled && !skip_judge;
         let mut result = TopicEvalResult::default();
-
-        for topic_id in &policy.restricted_topic_ids {
-            let Some(compiled) = guard.get(topic_id) else {
-                continue;
-            };
-            if compiled.topic.kind != TopicKind::Restricted
-                || !compiled.topic.scope.applies_to_output()
-            {
-                continue;
-            }
-            let rule_id = restricted_rule_id(&compiled.topic.slug);
-            if profile.muted_rule_ids.contains(&rule_id) {
-                continue;
-            }
-
-            let (eff_threshold, eff_action) =
-                Self::effective_topic_settings(&compiled.topic, policy);
-            let (mut detail, kw_hit, suppressed) = Self::score_compiled_topic(
-                compiled,
-                &[raw_text],
-                &[norm_text],
-                &chunk_embs,
-                eff_threshold,
-                eff_action,
-            );
-            if suppressed {
-                continue;
-            }
-
-            let band = Self::classify_restricted_band(
-                detail.similarity,
-                eff_threshold,
-                kw_hit,
-                detail.counter_similarity,
-                judge_active,
-            );
-            detail.band = band;
-
-            match band {
-                TopicBand::Clear => {
-                    result.matches.push(detail.clone());
-                    result.triggered_restricted.push(detail);
-                }
-                TopicBand::Borderline => {
-                    result.matches.push(detail.clone());
-                    result.borderline_candidates.push(BorderlineTopicCandidate {
-                        topic: compiled.topic.clone(),
-                        detail,
-                        target_text: norm_text.to_string(),
-                        is_allowlist_scope: false,
-                        allowed_topic_names: Vec::new(),
-                    });
-                }
-                TopicBand::None => {}
-            }
-        }
-
+        Self::evaluate_restricted_topics(
+            &guard,
+            profile,
+            &[raw_text],
+            &[norm_text],
+            &chunk_embs,
+            true,
+            judge_active,
+            norm_text,
+            &mut result,
+        );
         Ok(result)
     }
 
@@ -580,12 +605,10 @@ impl TopicIndex {
                 .as_ref()
                 .is_some_and(|set| set.is_match(tail_text))
             {
-                let refusal = compiled
-                    .topic
-                    .refusal_message
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| policy.restricted_message.clone());
+                let refusal = policy.resolve_refusal_message(
+                    crate::models::ThreatCategory::RestrictedTopic,
+                    compiled.topic.refusal_message.as_deref(),
+                );
                 let detail = TopicMatchDetail {
                     topic_id: compiled.topic.id.clone(),
                     slug: compiled.topic.slug.clone(),
@@ -635,11 +658,13 @@ impl TopicIndex {
             .into_iter()
             .find(|d| d.action == TopicAction::Block)
         {
-            let refusal = self
+            let custom_refusal = self
                 .get_topic(&hit.topic_id)
-                .and_then(|t| t.refusal_message)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| profile.topic_policy.restricted_message.clone());
+                .and_then(|t| t.refusal_message);
+            let refusal = profile.topic_policy.resolve_refusal_message(
+                crate::models::ThreatCategory::RestrictedTopic,
+                custom_refusal.as_deref(),
+            );
             return StreamingTopicHit {
                 blocked: true,
                 borderline: false,
@@ -670,11 +695,11 @@ impl TopicIndex {
         use_judge: bool,
         vector_store: &VectorStore,
     ) -> Result<Vec<TopicMatchDetail>, String> {
+        let chunk_embs = Self::embed_chunks(&[norm_text], vector_store)?;
         let guard = self
             .topics
             .read()
             .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
-        let chunk_embs = Self::embed_chunks(&[norm_text], vector_store)?;
         let mut details = Vec::with_capacity(guard.len());
 
         for compiled in guard.values() {
@@ -768,4 +793,162 @@ fn build_multiturn_allowlist_context(msgs: &[ChatMessage]) -> Option<String> {
     }
     parts.push(msgs[latest_user_idx].content.clone());
     Some(parts.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::compile_topic;
+    use super::*;
+    use crate::engine::vector_store::TextEmbedder;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct BlockingOnQueryEmbedder {
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl TextEmbedder for BlockingOnQueryEmbedder {
+        fn model_id(&self) -> &str {
+            "blocking-test"
+        }
+        fn dimension(&self) -> usize {
+            384
+        }
+        fn embed_batch(&self, texts: &[&str]) -> crate::engine::vector_store::Result<Vec<Vec<f32>>> {
+            if texts.iter().any(|t| t.contains("trigger-block")) {
+                {
+                    let (lock, cvar) = &*self.entered;
+                    let mut flag = lock.lock().unwrap();
+                    *flag = true;
+                    cvar.notify_all();
+                }
+                {
+                    let (lock, cvar) = &*self.release;
+                    let mut ready = lock.lock().unwrap();
+                    while !*ready {
+                        ready = cvar.wait(ready).unwrap();
+                    }
+                }
+            }
+            Ok(texts.iter().map(|_| vec![0.1_f32; 384]).collect())
+        }
+    }
+
+    #[test]
+    fn test_topic_eval_and_inspect_do_not_hold_read_lock_across_embedder() {
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let embedder = Arc::new(BlockingOnQueryEmbedder {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let vs = Arc::new(VectorStore::with_embedder(embedder));
+        let idx = Arc::new(TopicIndex::new());
+
+        {
+            let mut topics = idx.topics.write().unwrap();
+            let allowed = Topic {
+                id: "topic-billing".to_string(),
+                slug: "BILLING".to_string(),
+                name: "Billing".to_string(),
+                kind: TopicKind::Allowed,
+                description: "Billing and invoices".to_string(),
+                examples: vec!["Where is my invoice?".to_string()],
+                counter_examples: Vec::new(),
+                keywords: Vec::new(),
+                threshold: 0.55,
+                action: TopicAction::Block,
+                scope: TopicScope::Both,
+                refusal_message: None,
+                is_builtin: false,
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            topics.insert(
+                allowed.id.clone(),
+                compile_topic(allowed, vec![vec![0.1_f32; 384]], Vec::new()),
+            );
+        }
+
+        let mut profile = RiskProfile::default_preset();
+        profile.topic_policy.enabled = true;
+        profile.topic_policy.allowed_topic_ids = vec!["topic-billing".to_string()];
+
+        let idx_eval = Arc::clone(&idx);
+        let vs_eval = Arc::clone(&vs);
+        let prof_eval = profile.clone();
+        let handle = std::thread::spawn(move || {
+            let req = InspectRequest {
+                prompt: Some("trigger-block billing".to_string()),
+                ..Default::default()
+            };
+            idx_eval
+                .evaluate_input_cancellable(
+                    &req,
+                    &["trigger-block billing"],
+                    &["trigger-block billing"],
+                    &prof_eval,
+                    &vs_eval,
+                    None,
+                )
+                .unwrap();
+        });
+
+        // Wait until embed_batch is active inside evaluate_input_cancellable's allowlist path.
+        {
+            let (lock, cvar) = &*entered;
+            let mut flag = lock.lock().unwrap();
+            while !*flag {
+                flag = cvar.wait(flag).unwrap();
+            }
+        }
+
+        // Acquiring write lock MUST succeed immediately without deadlocking!
+        {
+            let _w = idx.topics.write().expect("write lock must not deadlock during ONNX");
+        }
+
+        {
+            let (lock, cvar) = &*release;
+            let mut ready = lock.lock().unwrap();
+            *ready = true;
+            cvar.notify_all();
+        }
+        handle.join().unwrap();
+
+        // Also test inspect_all_topics does not hold read lock across embed_batch.
+        *entered.0.lock().unwrap() = false;
+        *release.0.lock().unwrap() = false;
+        let idx_insp = Arc::clone(&idx);
+        let vs_insp = Arc::clone(&vs);
+        let handle2 = std::thread::spawn(move || {
+            idx_insp
+                .inspect_all_topics(
+                    "trigger-block inspect",
+                    "trigger-block inspect",
+                    TopicScope::Input,
+                    &profile,
+                    false,
+                    &vs_insp,
+                )
+                .unwrap();
+        });
+        {
+            let (lock, cvar) = &*entered;
+            let mut flag = lock.lock().unwrap();
+            while !*flag {
+                flag = cvar.wait(flag).unwrap();
+            }
+        }
+        {
+            let _w = idx.topics.write().expect("write lock must not deadlock in inspect_all_topics");
+        }
+        {
+            let (lock, cvar) = &*release;
+            let mut ready = lock.lock().unwrap();
+            *ready = true;
+            cvar.notify_all();
+        }
+        handle2.join().unwrap();
+    }
 }

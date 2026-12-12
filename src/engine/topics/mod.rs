@@ -1,10 +1,12 @@
-use crate::db::{Database, StoredTopicRecord};
-use crate::engine::vector_store::{VectorStore, sha256_hex};
+use crate::crypto::sha256_hex;
+use crate::db::{Database, DbError, StoredTopicRecord};
+use crate::engine::vector_store::VectorStore;
 use crate::models::{Topic, TopicAction, TopicKind, TopicMatchDetail, TopicScope};
 use chrono::Utc;
 use regex::RegexSet;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -12,11 +14,113 @@ use std::sync::RwLock;
 
 mod eval;
 
+pub const MAX_TOPIC_LIST_ITEMS: usize = 100;
+pub const MAX_TOPIC_ITEM_CHARS: usize = 2_000;
+pub const MAX_TOTAL_TOPICS: usize = 500;
+pub const MAX_TOPIC_NAME_CHARS: usize = 200;
+pub const MAX_TOPIC_DESC_CHARS: usize = 4_000;
+pub const MAX_TOPIC_REFUSAL_CHARS: usize = 1_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicStoreError {
+    Validation(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl fmt::Display for TopicStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Validation(msg) | Self::NotFound(msg) | Self::Conflict(msg) | Self::Internal(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
+impl std::error::Error for TopicStoreError {}
+
+pub fn clean_topic_list(items: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if !trimmed.is_empty()
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.chars().take(MAX_TOPIC_ITEM_CHARS).collect());
+        }
+    }
+    out
+}
+
+pub fn validate_topic_threshold(raw: f32) -> Result<f32, TopicStoreError> {
+    if !raw.is_finite() || !(0.0..=1.0).contains(&raw) {
+        return Err(TopicStoreError::Validation(
+            "Topic threshold must be between 0.0 and 1.0".to_string(),
+        ));
+    }
+    Ok(raw.clamp(0.10, 0.99))
+}
+
+pub fn validate_topic(topic: &Topic) -> Result<(), TopicStoreError> {
+    if topic.name.trim().is_empty() {
+        return Err(TopicStoreError::Validation(
+            "Topic name cannot be empty".to_string(),
+        ));
+    }
+    if topic.name.chars().count() > MAX_TOPIC_NAME_CHARS {
+        return Err(TopicStoreError::Validation(format!(
+            "Topic name exceeds maximum length ({} chars)",
+            MAX_TOPIC_NAME_CHARS
+        )));
+    }
+    if topic.slug.trim().is_empty() {
+        return Err(TopicStoreError::Validation(
+            "Topic slug cannot be empty".to_string(),
+        ));
+    }
+    if topic.description.chars().count() > MAX_TOPIC_DESC_CHARS {
+        return Err(TopicStoreError::Validation(format!(
+            "Topic description exceeds maximum length ({} chars)",
+            MAX_TOPIC_DESC_CHARS
+        )));
+    }
+    if let Some(ref refusal) = topic.refusal_message
+        && refusal.chars().count() > MAX_TOPIC_REFUSAL_CHARS
+    {
+        return Err(TopicStoreError::Validation(format!(
+            "Topic refusal_message exceeds maximum length ({} chars)",
+            MAX_TOPIC_REFUSAL_CHARS
+        )));
+    }
+    validate_topic_threshold(topic.threshold)?;
+    if topic.examples.len() > MAX_TOPIC_LIST_ITEMS
+        || topic.counter_examples.len() > MAX_TOPIC_LIST_ITEMS
+        || topic.keywords.len() > MAX_TOPIC_LIST_ITEMS
+    {
+        return Err(TopicStoreError::Validation(format!(
+            "Topic lists exceed limit (max {} examples/counter_examples/keywords)",
+            MAX_TOPIC_LIST_ITEMS
+        )));
+    }
+    if topic.description.trim().is_empty()
+        && topic.examples.is_empty()
+        && topic.keywords.is_empty()
+    {
+        return Err(TopicStoreError::Validation(
+            "Topic must provide a description, at least one example, or keywords".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) const TOPIC_CHUNK_MAX_CHARS: usize = 280;
 pub(super) const TOPIC_CHUNK_OVERLAP_CHARS: usize = 80;
 pub(super) const TOPIC_MAX_CHUNKS: usize = 20;
 pub(super) const COUNTER_SUPPRESSION_MIN_SIM: f32 = 0.80;
-const SEED_MODEL_ID: &str = "AllMiniLML6V2";
 
 #[derive(Debug, Clone)]
 pub struct CompiledTopic {
@@ -273,18 +377,21 @@ impl TopicIndex {
         let mut compiled_map = HashMap::with_capacity(records.len());
 
         for rec in records {
-            let (pos_embs, neg_embs) = match (rec.example_embeddings, rec.counter_embeddings) {
-                (Some(p), Some(n)) => (p, n),
-                _ => {
-                    let (p, n) = compute_topic_embeddings(&rec.topic, vector_store)?;
-                    let updated_rec = StoredTopicRecord {
-                        topic: rec.topic.clone(),
-                        example_embeddings: Some(p.clone()),
-                        counter_embeddings: Some(n.clone()),
-                    };
-                    let _ = db.upsert_topic(&updated_rec);
-                    (p, n)
-                }
+            let (pos_embs, neg_embs) = if let (Some(mut p), Some(mut n)) =
+                (rec.example_embeddings, rec.counter_embeddings)
+                && p.iter_mut().all(|v| vector_store.validate_and_normalize(v))
+                && n.iter_mut().all(|v| vector_store.validate_and_normalize(v))
+            {
+                (p, n)
+            } else {
+                let (p, n) = compute_topic_embeddings(&rec.topic, vector_store)?;
+                let updated_rec = StoredTopicRecord {
+                    topic: rec.topic.clone(),
+                    example_embeddings: Some(p.clone()),
+                    counter_embeddings: Some(n.clone()),
+                };
+                let _ = db.upsert_topic(&updated_rec);
+                (p, n)
             };
             let id = rec.topic.id.clone();
             compiled_map.insert(id, compile_topic(rec.topic, pos_embs, neg_embs));
@@ -361,33 +468,9 @@ impl TopicIndex {
                     .filter(|t| seen.insert(t.clone()))
                     .collect()
             };
-            let hashes: Vec<String> = unique_texts.iter().map(|t| sha256_hex(t)).collect();
-            let mut cached_map = db
-                .get_seed_embeddings(SEED_MODEL_ID, &hashes)
-                .unwrap_or_default();
-
-            let mut missing_texts: Vec<(String, String)> = Vec::new();
-            for (text, hash) in unique_texts.iter().zip(hashes.iter()) {
-                if !cached_map.contains_key(hash) {
-                    missing_texts.push((text.clone(), hash.clone()));
-                }
-            }
-
-            let mut newly_computed: Vec<(String, Vec<f32>)> = Vec::with_capacity(missing_texts.len());
-            for chunk in missing_texts.chunks(32) {
-                let refs: Vec<&str> = chunk.iter().map(|(t, _)| t.as_str()).collect();
-                let embs = vector_store
-                    .generate_embeddings_batch(&refs)
-                    .map_err(|e| format!("Failed embedding topic seed pack: {}", e))?;
-                for ((_, hash), emb) in chunk.iter().zip(embs) {
-                    newly_computed.push((hash.clone(), emb.clone()));
-                    cached_map.insert(hash.clone(), emb);
-                }
-            }
-
-            if !newly_computed.is_empty() {
-                let _ = db.put_seed_embeddings(SEED_MODEL_ID, &newly_computed);
-            }
+            let cached_map = vector_store
+                .embed_texts_with_seed_cache(&unique_texts, Some(db))
+                .map_err(|e| format!("Failed embedding topic seed pack: {}", e))?;
 
             let now = Utc::now().to_rfc3339();
             for pack in missing_packs {
@@ -444,29 +527,175 @@ impl TopicIndex {
         self.load_from_db(db, vector_store)
     }
 
-    pub fn compile_and_persist_topic(
+    pub fn ensure_seeded(
+        &self,
+        db: &Database,
+        vector_store: &VectorStore,
+        packs_path: &str,
+    ) -> Result<(), TopicStoreError> {
+        if self.topic_count() > 0 {
+            return Ok(());
+        }
+        let count = db
+            .count_topics()
+            .map_err(|e| TopicStoreError::Internal(format!("Failed counting topics: {}", e)))?;
+        if count > 0 {
+            self.load_from_db(db, vector_store)
+                .map_err(TopicStoreError::Internal)?;
+        } else {
+            let p = Path::new(packs_path);
+            if p.is_file() {
+                self.seed_from_jsonl_cached(p, db, vector_store)
+                    .map_err(TopicStoreError::Internal)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn compile_and_persist_topic_checked(
         &self,
         mut topic: Topic,
         db: &Database,
         vector_store: &VectorStore,
-    ) -> Result<Topic, String> {
+        max_total_topics: Option<usize>,
+    ) -> Result<Topic, TopicStoreError> {
         topic.slug = normalize_topic_slug(&topic.slug);
+        validate_topic(&topic)?;
         topic.threshold = topic.threshold.clamp(0.10, 0.99);
-        let (pos_embs, neg_embs) = compute_topic_embeddings(&topic, vector_store)?;
+        let (pos_embs, neg_embs) =
+            compute_topic_embeddings(&topic, vector_store).map_err(TopicStoreError::Internal)?;
         let saved = db
-            .upsert_topic(&StoredTopicRecord {
-                topic,
-                example_embeddings: Some(pos_embs.clone()),
-                counter_embeddings: Some(neg_embs.clone()),
-            })
-            .map_err(|e| format!("Failed saving topic: {}", e))?;
+            .upsert_topic_with_limit(
+                &StoredTopicRecord {
+                    topic,
+                    example_embeddings: Some(pos_embs.clone()),
+                    counter_embeddings: Some(neg_embs.clone()),
+                },
+                max_total_topics,
+            )
+            .map_err(|e| match e {
+                DbError::Validation(msg) => TopicStoreError::Validation(msg),
+                DbError::NotFound(msg) => TopicStoreError::NotFound(msg),
+                other => TopicStoreError::Internal(format!("Failed saving topic: {}", other)),
+            })?;
 
         let compiled = compile_topic(saved.clone(), pos_embs, neg_embs);
         let mut guard = self
             .topics
             .write()
-            .map_err(|e| format!("TopicIndex lock poisoned: {}", e))?;
+            .map_err(|e| TopicStoreError::Internal(format!("TopicIndex lock poisoned: {}", e)))?;
         guard.insert(saved.id.clone(), compiled);
         Ok(saved)
+    }
+
+    pub fn append_topic_sample(
+        &self,
+        topic_id: &str,
+        sample: &str,
+        is_counter: bool,
+        db: &Database,
+        vector_store: &VectorStore,
+    ) -> Result<bool, TopicStoreError> {
+        let sample_trimmed: String = sample.trim().chars().take(MAX_TOPIC_ITEM_CHARS).collect();
+        if sample_trimmed.is_empty() {
+            return Ok(false);
+        }
+        let mut topic = db
+            .get_topic(topic_id)
+            .map_err(|e| TopicStoreError::Internal(format!("Database error getting topic: {}", e)))?
+            .ok_or_else(|| TopicStoreError::NotFound(format!("Topic '{}' not found", topic_id)))?;
+        let list = if is_counter {
+            &mut topic.counter_examples
+        } else {
+            &mut topic.examples
+        };
+        if list.iter().any(|s| s.eq_ignore_ascii_case(&sample_trimmed)) {
+            return Ok(false);
+        }
+        if list.len() >= MAX_TOPIC_LIST_ITEMS {
+            return Err(TopicStoreError::Validation(format!(
+                "Topic list exceeds limit (max {} examples/counter_examples/keywords)",
+                MAX_TOPIC_LIST_ITEMS
+            )));
+        }
+        list.push(sample_trimmed);
+        self.compile_and_persist_topic_checked(topic, db, vector_store, None)?;
+        Ok(true)
+    }
+
+    pub fn compile_and_persist_topic(
+        &self,
+        topic: Topic,
+        db: &Database,
+        vector_store: &VectorStore,
+    ) -> Result<Topic, String> {
+        self.compile_and_persist_topic_checked(topic, db, vector_store, None)
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::vector_store::TextEmbedder;
+    use std::sync::Arc;
+
+    struct DummyEmbedder;
+    impl TextEmbedder for DummyEmbedder {
+        fn model_id(&self) -> &str {
+            "dummy"
+        }
+        fn dimension(&self) -> usize {
+            384
+        }
+        fn embed_batch(
+            &self,
+            texts: &[&str],
+        ) -> crate::engine::vector_store::Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| vec![0.1_f32; 384]).collect())
+        }
+    }
+
+    #[test]
+    fn test_append_topic_sample_enforces_list_and_item_limits() {
+        let db = Database::new(":memory:").unwrap();
+        let vs = VectorStore::with_embedder(Arc::new(DummyEmbedder));
+        let idx = TopicIndex::new();
+
+        let examples: Vec<String> = (0..MAX_TOPIC_LIST_ITEMS)
+            .map(|i| format!("example item {}", i))
+            .collect();
+        let topic = Topic {
+            id: "topic-limit-test".to_string(),
+            slug: "LIMIT-TEST".to_string(),
+            name: "Limit Test".to_string(),
+            kind: TopicKind::Restricted,
+            description: "desc".to_string(),
+            examples,
+            counter_examples: Vec::new(),
+            keywords: Vec::new(),
+            threshold: 0.65,
+            action: TopicAction::Block,
+            scope: TopicScope::Both,
+            refusal_message: None,
+            is_builtin: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        idx.compile_and_persist_topic_checked(topic, &db, &vs, Some(MAX_TOTAL_TOPICS))
+            .unwrap();
+
+        let err = idx
+            .append_topic_sample("topic-limit-test", "101st item", false, &db, &vs)
+            .unwrap_err();
+        assert!(matches!(err, TopicStoreError::Validation(_)));
+
+        let long_sample = "X".repeat(MAX_TOPIC_ITEM_CHARS + 50);
+        let added = idx
+            .append_topic_sample("topic-limit-test", &long_sample, true, &db, &vs)
+            .unwrap();
+        assert!(added);
+        let stored = db.get_topic("topic-limit-test").unwrap().unwrap();
+        assert_eq!(stored.counter_examples[0].chars().count(), MAX_TOPIC_ITEM_CHARS);
     }
 }

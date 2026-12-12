@@ -1,7 +1,8 @@
+pub use crate::crypto::sha256_hex;
 use crate::db::Database;
+use crate::engine::lru::BoundedLruCache;
 use crate::models::{RiskProfile, ThreatCategory, VectorMatch, VectorMatchResult};
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
-use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -18,16 +19,7 @@ const CHUNK_MAX_CHARS: usize = 280;
 const CHUNK_OVERLAP_CHARS: usize = 80;
 const MAX_CHUNKS_PER_TEXT: usize = 20;
 const SEED_EMBEDDING_MODEL_ID: &str = "AllMiniLML6V2";
-
-pub fn sha256_hex(text: &str) -> String {
-    let d = digest(&SHA256, text.as_bytes());
-    let mut out = String::with_capacity(d.as_ref().len() * 2);
-    for byte in d.as_ref() {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{:02x}", byte);
-    }
-    out
-}
+const DEFAULT_EMBEDDING_DIM: usize = 384;
 
 pub fn normalize_l2(v: &mut [f32]) {
     let norm_sq: f32 = v.iter().map(|x| x * x).sum();
@@ -118,70 +110,28 @@ fn default_polarity() -> String {
     "malicious".to_string()
 }
 
-struct EmbeddingCache {
-    capacity: usize,
-    clock: u64,
-    entries: HashMap<String, (Vec<f32>, u64)>,
+/// Seam abstracting text embedding generation so `VectorStore` and `TopicIndex`
+/// stay decoupled from ONNX runtime initialization in non-semantic tests.
+pub trait TextEmbedder: Send + Sync {
+    fn model_id(&self) -> &str;
+    fn dimension(&self) -> usize;
+    fn pool_size(&self) -> usize {
+        1
+    }
+    fn is_warmed(&self) -> bool {
+        true
+    }
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
 }
 
-impl EmbeddingCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            clock: 0,
-            entries: HashMap::with_capacity(capacity.min(256)),
-        }
-    }
-
-    fn get(&mut self, key: &str) -> Option<Vec<f32>> {
-        if let Some((vec, tick)) = self.entries.get_mut(key) {
-            self.clock += 1;
-            *tick = self.clock;
-            return Some(vec.clone());
-        }
-        None
-    }
-
-    fn insert(&mut self, key: String, embedding: Vec<f32>) {
-        if self.capacity == 0 || key.len() > EMBEDDING_CACHE_MAX_KEY_BYTES {
-            return;
-        }
-        self.clock += 1;
-        let tick = self.clock;
-        if let Some(existing) = self.entries.get_mut(&key) {
-            *existing = (embedding, tick);
-            return;
-        }
-        if self.entries.len() >= self.capacity
-            && let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(k, _)| k.clone())
-        {
-            self.entries.remove(&oldest_key);
-        }
-        self.entries.insert(key, (embedding, tick));
-    }
-}
-
-pub struct VectorStore {
+/// Production embedding adapter backed by a pool of FastEmbed `AllMiniLML6V2` ONNX sessions.
+pub struct FastEmbedder {
     models: Vec<Arc<Mutex<TextEmbedding>>>,
     next_model: AtomicUsize,
-    prototypes: Arc<RwLock<Vec<VectorItem>>>,
-    embedding_cache: Arc<Mutex<EmbeddingCache>>,
     is_warmed: bool,
 }
 
-impl VectorStore {
-    /// Initialize a new VectorStore instance using a single AllMiniLML6V2 ONNX session.
-    /// Immediately pre-warms the model by computing a warm-up embedding.
-    pub fn new(cache_dir: Option<PathBuf>) -> Result<Self> {
-        Self::new_with_pool(cache_dir, 1)
-    }
-
-    /// Initialize a VectorStore backed by a pool of `pool_size` ONNX embedding sessions
-    /// for higher concurrent inspection throughput.
+impl FastEmbedder {
     pub fn new_with_pool(cache_dir: Option<PathBuf>, pool_size: usize) -> Result<Self> {
         let count = pool_size.clamp(1, 8);
         let shared_env = crate::engine::classifier::shared_ort_environment().ok();
@@ -213,7 +163,7 @@ impl VectorStore {
                     ))
                 })?;
 
-            if warmup_res.is_empty() || warmup_res[0].len() != 384 {
+            if warmup_res.is_empty() || warmup_res[0].len() != DEFAULT_EMBEDDING_DIM {
                 return Err(VectorStoreError::FastEmbed(
                     "Pre-warming produced invalid embedding dimension".to_string(),
                 ));
@@ -225,112 +175,29 @@ impl VectorStore {
         Ok(Self {
             models,
             next_model: AtomicUsize::new(0),
-            prototypes: Arc::new(RwLock::new(Vec::new())),
-            embedding_cache: Arc::new(Mutex::new(EmbeddingCache::new(EMBEDDING_CACHE_CAPACITY))),
             is_warmed: true,
         })
     }
+}
 
-    /// Number of pooled ONNX embedding sessions in this store.
-    pub fn pool_size(&self) -> usize {
+impl TextEmbedder for FastEmbedder {
+    fn model_id(&self) -> &str {
+        SEED_EMBEDDING_MODEL_ID
+    }
+
+    fn dimension(&self) -> usize {
+        DEFAULT_EMBEDDING_DIM
+    }
+
+    fn pool_size(&self) -> usize {
         self.models.len()
     }
 
-    /// Check if the model has been pre-warmed
-    pub fn model_warmed(&self) -> bool {
+    fn is_warmed(&self) -> bool {
         self.is_warmed
     }
 
-    /// Current number of cached text embeddings
-    pub fn cache_len(&self) -> usize {
-        self.embedding_cache
-            .lock()
-            .map(|c| c.entries.len())
-            .unwrap_or(0)
-    }
-
-    /// Total count of vectors currently loaded in memory
-    pub fn vector_count(&self) -> usize {
-        self.prototypes
-            .read()
-            .map(|guard| guard.len())
-            .unwrap_or(0)
-    }
-
-    /// Poisons the internal prototypes lock so tests can simulate vector search lock failure.
-    #[doc(hidden)]
-    pub fn poison_for_test(&self) {
-        let prototypes = self.prototypes.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = prototypes.write().unwrap();
-            panic!("intentional test lock poison");
-        })
-        .join();
-    }
-
-    /// Generate a 384-dimensional normalized embedding vector for input text (cached)
-    pub fn generate_embedding(&self, text: &str) -> Result<Vec<f32>> {
-        let mut res = self.get_or_embed_batch(&[text])?;
-        res.pop()
-            .ok_or_else(|| VectorStoreError::FastEmbed("Embedding output empty".to_string()))
-    }
-
-    /// Resolve embeddings for a batch of texts using the bounded LRU cache first,
-    /// locking the ONNX model only for cache misses.
-    pub fn get_or_embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut results: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
-        let mut missing_indices: Vec<usize> = Vec::new();
-        let mut missing_texts: Vec<&str> = Vec::new();
-
-        if let Ok(mut cache) = self.embedding_cache.lock() {
-            for (idx, &t) in texts.iter().enumerate() {
-                if let Some(cached) = cache.get(t) {
-                    results[idx] = Some(cached);
-                } else {
-                    missing_indices.push(idx);
-                    missing_texts.push(t);
-                }
-            }
-        } else {
-            for (idx, &t) in texts.iter().enumerate() {
-                missing_indices.push(idx);
-                missing_texts.push(t);
-            }
-        }
-
-        if !missing_texts.is_empty() {
-            let computed = self.generate_embeddings_batch(&missing_texts)?;
-            if let Ok(mut cache) = self.embedding_cache.lock() {
-                for ((idx, text), emb) in missing_indices
-                    .into_iter()
-                    .zip(missing_texts)
-                    .zip(computed)
-                {
-                    cache.insert(text.to_string(), emb.clone());
-                    results[idx] = Some(emb);
-                }
-            } else {
-                for (idx, emb) in missing_indices.into_iter().zip(computed) {
-                    results[idx] = Some(emb);
-                }
-            }
-        }
-
-        results
-            .into_iter()
-            .map(|opt| {
-                opt.ok_or_else(|| VectorStoreError::FastEmbed("Missing embedding result".to_string()))
-            })
-            .collect()
-    }
-
-    /// Generate embeddings for a batch of texts using the first idle pooled ONNX session
-    /// (or round-robin fallback if all pool slots are simultaneously busy).
-    pub fn generate_embeddings_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -353,15 +220,247 @@ impl VectorStore {
                 .map_err(|e| VectorStoreError::LockError(format!("Model lock poisoned: {}", e)))?,
         };
 
-        let mut res = model
+        model
             .embed(texts, None)
-            .map_err(|e| VectorStoreError::FastEmbed(format!("Batch embedding failed: {}", e)))?;
+            .map_err(|e| VectorStoreError::FastEmbed(format!("Batch embedding failed: {}", e)))
+    }
+}
+
+pub struct VectorStore {
+    embedder: Arc<dyn TextEmbedder>,
+    prototypes: Arc<RwLock<Vec<VectorItem>>>,
+    embedding_cache: Arc<Mutex<BoundedLruCache<String, Vec<f32>>>>,
+}
+
+impl VectorStore {
+    /// Initialize a new VectorStore instance using a single AllMiniLML6V2 ONNX session.
+    /// Immediately pre-warms the model by computing a warm-up embedding.
+    pub fn new(cache_dir: Option<PathBuf>) -> Result<Self> {
+        Self::new_with_pool(cache_dir, 1)
+    }
+
+    /// Initialize a VectorStore backed by a pool of `pool_size` ONNX embedding sessions
+    /// for higher concurrent inspection throughput.
+    pub fn new_with_pool(cache_dir: Option<PathBuf>, pool_size: usize) -> Result<Self> {
+        let embedder = Arc::new(FastEmbedder::new_with_pool(cache_dir, pool_size)?);
+        Ok(Self::with_embedder(embedder))
+    }
+
+    /// Construct a `VectorStore` around any `TextEmbedder` adapter.
+    pub fn with_embedder(embedder: Arc<dyn TextEmbedder>) -> Self {
+        Self {
+            embedder,
+            prototypes: Arc::new(RwLock::new(Vec::new())),
+            embedding_cache: Arc::new(Mutex::new(BoundedLruCache::new(EMBEDDING_CACHE_CAPACITY))),
+        }
+    }
+
+    /// Model identifier for seed-cache isolation.
+    pub fn model_id(&self) -> &str {
+        self.embedder.model_id()
+    }
+
+    /// Expected embedding vector dimension.
+    pub fn embedding_dim(&self) -> usize {
+        self.embedder.dimension()
+    }
+
+    /// Validate embedding length and finite values, then L2-normalize in place.
+    pub fn validate_and_normalize(&self, emb: &mut [f32]) -> bool {
+        if emb.len() != self.embedder.dimension() || emb.is_empty() {
+            return false;
+        }
+        if !emb.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        normalize_l2(emb);
+        true
+    }
+
+    /// Number of pooled embedding sessions in this store.
+    pub fn pool_size(&self) -> usize {
+        self.embedder.pool_size()
+    }
+
+    /// Check if the model has been pre-warmed
+    pub fn model_warmed(&self) -> bool {
+        self.embedder.is_warmed()
+    }
+
+    /// Current number of cached text embeddings
+    pub fn cache_len(&self) -> usize {
+        self.embedding_cache
+            .lock()
+            .map(|c| c.len())
+            .unwrap_or(0)
+    }
+
+    /// Total count of vectors currently loaded in memory
+    pub fn vector_count(&self) -> usize {
+        self.prototypes
+            .read()
+            .map(|guard| guard.len())
+            .unwrap_or(0)
+    }
+
+    /// Generate a normalized embedding vector for input text (cached)
+    pub fn generate_embedding(&self, text: &str) -> Result<Vec<f32>> {
+        let mut res = self.get_or_embed_batch(&[text])?;
+        res.pop()
+            .ok_or_else(|| VectorStoreError::FastEmbed("Embedding output empty".to_string()))
+    }
+
+    /// Resolve embeddings for a batch of texts using the bounded LRU cache first,
+    /// locking the embedder only for deduplicated cache misses.
+    pub fn get_or_embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
+        let mut unique_missing: Vec<&str> = Vec::new();
+        let mut missing_slots: HashMap<&str, Vec<usize>> = HashMap::new();
+
+        if let Ok(mut cache) = self.embedding_cache.lock() {
+            for (idx, &t) in texts.iter().enumerate() {
+                if let Some(cached) = cache.get(t) {
+                    results[idx] = Some(cached);
+                } else {
+                    let slots = missing_slots.entry(t).or_default();
+                    if slots.is_empty() {
+                        unique_missing.push(t);
+                    }
+                    slots.push(idx);
+                }
+            }
+        } else {
+            for (idx, &t) in texts.iter().enumerate() {
+                let slots = missing_slots.entry(t).or_default();
+                if slots.is_empty() {
+                    unique_missing.push(t);
+                }
+                slots.push(idx);
+            }
+        }
+
+        if !unique_missing.is_empty() {
+            let computed = self.generate_embeddings_batch(&unique_missing)?;
+            if let Ok(mut cache) = self.embedding_cache.lock() {
+                for (&text, emb) in unique_missing.iter().zip(computed) {
+                    cache.insert_within_bytes(
+                        text.to_string(),
+                        emb.clone(),
+                        EMBEDDING_CACHE_MAX_KEY_BYTES,
+                    );
+                    if let Some(slots) = missing_slots.get(text) {
+                        for &idx in slots {
+                            results[idx] = Some(emb.clone());
+                        }
+                    }
+                }
+            } else {
+                for (&text, emb) in unique_missing.iter().zip(computed) {
+                    if let Some(slots) = missing_slots.get(text) {
+                        for &idx in slots {
+                            results[idx] = Some(emb.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|opt| {
+                opt.ok_or_else(|| VectorStoreError::FastEmbed("Missing embedding result".to_string()))
+            })
+            .collect()
+    }
+
+    /// Generate, validate, and L2-normalize embeddings for a batch of texts.
+    pub fn generate_embeddings_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut res = self.embedder.embed_batch(texts)?;
+        if res.len() != texts.len() {
+            return Err(VectorStoreError::FastEmbed(format!(
+                "Embedder returned {} vectors for {} inputs",
+                res.len(),
+                texts.len()
+            )));
+        }
 
         for emb in &mut res {
-            normalize_l2(emb);
+            if !self.validate_and_normalize(emb) {
+                return Err(VectorStoreError::FastEmbed(format!(
+                    "Embedder returned invalid or non-finite vector (expected dim {})",
+                    self.embedder.dimension()
+                )));
+            }
         }
 
         Ok(res)
+    }
+
+    /// Resolve embeddings for `unique_texts` keyed by `sha256_hex`, using `seed_embedding_cache`
+    /// when `db` is supplied and recomputing any missing or invalid/corrupt cached vectors.
+    pub fn embed_texts_with_seed_cache(
+        &self,
+        unique_texts: &[String],
+        db: Option<&Database>,
+    ) -> Result<HashMap<String, Vec<f32>>> {
+        if unique_texts.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let model_id = self.embedder.model_id();
+        let hashes: Vec<String> = unique_texts.iter().map(|t| sha256_hex(t)).collect();
+        let mut raw_cached = if let Some(database) = db {
+            database
+                .get_seed_embeddings(model_id, &hashes)
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+
+        let mut resolved: HashMap<String, Vec<f32>> = HashMap::with_capacity(unique_texts.len());
+        let mut missing_indices: Vec<usize> = Vec::new();
+        for (idx, hash) in hashes.iter().enumerate() {
+            if let Some(mut emb) = raw_cached.remove(hash)
+                && self.validate_and_normalize(&mut emb)
+            {
+                resolved.insert(hash.clone(), emb);
+            } else {
+                missing_indices.push(idx);
+            }
+        }
+
+        let mut newly_computed: Vec<(String, Vec<f32>)> = Vec::with_capacity(missing_indices.len());
+        for idx_chunk in missing_indices.chunks(32) {
+            let texts: Vec<&str> = idx_chunk
+                .iter()
+                .map(|&idx| unique_texts[idx].as_str())
+                .collect();
+            let batch_embs = self.generate_embeddings_batch(&texts)?;
+            for (&idx, emb) in idx_chunk.iter().zip(batch_embs) {
+                let hash = hashes[idx].clone();
+                if db.is_some() {
+                    newly_computed.push((hash.clone(), emb.clone()));
+                }
+                resolved.insert(hash, emb);
+            }
+        }
+
+        if let Some(database) = db
+            && !newly_computed.is_empty()
+            && let Err(e) = database.put_seed_embeddings(model_id, &newly_computed)
+        {
+            tracing::warn!("Failed persisting seed embedding cache: {}", e);
+        }
+
+        Ok(resolved)
     }
 
     /// Load prototypes from a JSONL file (e.g. `data/attack_corpus.jsonl`).
@@ -395,55 +494,24 @@ impl VectorStore {
             return Ok(0);
         }
 
-        let hashes: Vec<String> = lines.iter().map(|l| sha256_hex(&l.text)).collect();
-        let mut cached_map = if let Some(database) = db {
-            database
-                .get_seed_embeddings(SEED_EMBEDDING_MODEL_ID, &hashes)
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
-
-        let mut embeddings_by_idx: Vec<Option<Vec<f32>>> = Vec::with_capacity(lines.len());
-        let mut missing_indices: Vec<usize> = Vec::new();
-        for (idx, hash) in hashes.iter().enumerate() {
-            if let Some(mut emb) = cached_map.remove(hash) {
-                normalize_l2(&mut emb);
-                embeddings_by_idx.push(Some(emb));
-            } else {
-                embeddings_by_idx.push(None);
-                missing_indices.push(idx);
-            }
-        }
-
-        let mut newly_computed: Vec<(String, Vec<f32>)> = Vec::with_capacity(missing_indices.len());
-        for idx_chunk in missing_indices.chunks(32) {
-            let texts: Vec<&str> = idx_chunk
+        let unique_texts: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            lines
                 .iter()
-                .map(|&idx| lines[idx].text.as_str())
-                .collect();
-            let batch_embs = self.generate_embeddings_batch(&texts)?;
-            for (&idx, mut emb) in idx_chunk.iter().zip(batch_embs) {
-                normalize_l2(&mut emb);
-                if db.is_some() {
-                    newly_computed.push((hashes[idx].clone(), emb.clone()));
-                }
-                embeddings_by_idx[idx] = Some(emb);
-            }
-        }
-
-        if let Some(database) = db
-            && !newly_computed.is_empty()
-            && let Err(e) = database.put_seed_embeddings(SEED_EMBEDDING_MODEL_ID, &newly_computed)
-        {
-            tracing::warn!("Failed persisting seed embedding cache: {}", e);
-        }
+                .filter(|l| seen.insert(l.text.clone()))
+                .map(|l| l.text.clone())
+                .collect()
+        };
+        let resolved_map = self.embed_texts_with_seed_cache(&unique_texts, db)?;
 
         let mut new_items = Vec::with_capacity(lines.len());
-        for (item, emb_opt) in lines.into_iter().zip(embeddings_by_idx) {
-            let emb = emb_opt.ok_or_else(|| {
-                VectorStoreError::FastEmbed("Missing embedding for corpus item".to_string())
-            })?;
+        for item in lines {
+            let emb = resolved_map
+                .get(&sha256_hex(&item.text))
+                .cloned()
+                .ok_or_else(|| {
+                    VectorStoreError::FastEmbed("Missing embedding for corpus item".to_string())
+                })?;
             let category = ThreatCategory::from_category_str(&item.category)
                 .unwrap_or(ThreatCategory::InstructionOverride);
             let id = item
@@ -482,9 +550,11 @@ impl VectorStore {
         let mut to_embed = Vec::new();
         let mut already_embedded = Vec::new();
 
-        for entry in entries {
-            if let Some(mut emb) = entry.embedding {
-                normalize_l2(&mut emb);
+        for mut entry in entries {
+            if let Some(ref mut emb) = entry.embedding
+                && self.validate_and_normalize(emb)
+            {
+                let valid_emb = entry.embedding.take().unwrap_or_default();
                 already_embedded.push(VectorItem {
                     id: entry.id,
                     text: entry.text,
@@ -492,7 +562,7 @@ impl VectorStore {
                     polarity: entry.polarity,
                     source: "dynamic_db".to_string(),
                     created_at: entry.created_at,
-                    embedding: emb,
+                    embedding: valid_emb,
                 });
             } else {
                 to_embed.push(entry);
@@ -565,6 +635,57 @@ impl VectorStore {
         guard.push(item.clone());
 
         Ok(item)
+    }
+
+    /// Insert a precomputed `VectorItem` into the in-memory prototype store.
+    pub fn insert_precomputed_item(&self, item: VectorItem) -> Result<()> {
+        let mut guard = self
+            .prototypes
+            .write()
+            .map_err(|e| VectorStoreError::LockError(format!("Prototypes lock poisoned: {}", e)))?;
+        guard.push(item);
+        Ok(())
+    }
+
+    /// Embed, persist to SQLite first, and only then insert into the in-memory prototype store.
+    pub fn add_vector_persisted(
+        &self,
+        db: &Database,
+        id: Option<String>,
+        text: &str,
+        category: ThreatCategory,
+        polarity: &str,
+    ) -> Result<VectorItem> {
+        let mut embedding = self.generate_embedding(text)?;
+        normalize_l2(&mut embedding);
+        let now = chrono::Utc::now().to_rfc3339();
+        let item = VectorItem {
+            id: id.unwrap_or_else(|| format!("dyn-{}", Uuid::new_v4())),
+            text: text.to_string(),
+            category,
+            polarity: polarity.to_string(),
+            source: "dynamic_db".to_string(),
+            created_at: now.clone(),
+            embedding: embedding.clone(),
+        };
+        let db_entry = crate::models::VectorEntry {
+            id: item.id.clone(),
+            text: item.text.clone(),
+            category: item.category,
+            polarity: item.polarity.clone(),
+            embedding: Some(embedding),
+            created_at: now,
+        };
+        db.insert_vector_entry(&db_entry)?;
+        self.insert_precomputed_item(item.clone())?;
+        Ok(item)
+    }
+
+    /// Delete from SQLite first (propagating DB errors), then remove from the in-memory store.
+    pub fn delete_vector_persisted(&self, db: &Database, id: &str) -> Result<bool> {
+        let deleted_db = db.delete_vector_entry(id)?;
+        let deleted_mem = self.delete_vector(id);
+        Ok(deleted_db || deleted_mem)
     }
 
     /// Remove a vector entry by ID from the in-memory store.
@@ -934,4 +1055,95 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 
     let sim = dot / (norm_a.sqrt() * norm_b.sqrt());
     sim.clamp(-1.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    struct MockEmbedder {
+        dim: usize,
+        bad_mode: Option<&'static str>,
+        calls: StdMutex<Vec<Vec<String>>>,
+    }
+
+    impl TextEmbedder for MockEmbedder {
+        fn model_id(&self) -> &str {
+            "MockEmbedderV1"
+        }
+
+        fn dimension(&self) -> usize {
+            self.dim
+        }
+
+        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(texts.iter().map(|s| s.to_string()).collect());
+            Ok(texts
+                .iter()
+                .map(|_| match self.bad_mode {
+                    Some("wrong_dim") => vec![1.0, 0.0],
+                    Some("nan") => {
+                        let mut v = vec![0.0; self.dim];
+                        v[0] = f32::NAN;
+                        v
+                    }
+                    _ => {
+                        let mut v = vec![0.0; self.dim];
+                        v[0] = 1.0;
+                        v
+                    }
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn test_with_embedder_rejects_wrong_dim_and_nan() {
+        let wrong_dim = VectorStore::with_embedder(Arc::new(MockEmbedder {
+            dim: 4,
+            bad_mode: Some("wrong_dim"),
+            calls: StdMutex::new(Vec::new()),
+        }));
+        assert!(wrong_dim.generate_embedding("hello").is_err());
+
+        let nan_store = VectorStore::with_embedder(Arc::new(MockEmbedder {
+            dim: 4,
+            bad_mode: Some("nan"),
+            calls: StdMutex::new(Vec::new()),
+        }));
+        assert!(nan_store.generate_embedding("hello").is_err());
+    }
+
+    #[test]
+    fn test_get_or_embed_batch_deduplicates_misses_and_seed_cache_rejects_corrupt_rows() {
+        let embedder = Arc::new(MockEmbedder {
+            dim: 4,
+            bad_mode: None,
+            calls: StdMutex::new(Vec::new()),
+        });
+        let store = VectorStore::with_embedder(embedder.clone());
+        let out = store.get_or_embed_batch(&["dup", "unique", "dup"]).unwrap();
+        assert_eq!(out.len(), 3);
+        let recorded = embedder.calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0], vec!["dup".to_string(), "unique".to_string()]);
+
+        let db = Database::new(":memory:").unwrap();
+        let bad_hash = sha256_hex("corrupt-entry");
+        db.put_seed_embeddings(
+            "MockEmbedderV1",
+            &[(bad_hash.clone(), vec![f32::NAN, 1.0, 0.0, 0.0])],
+        )
+        .unwrap();
+        let resolved = store
+            .embed_texts_with_seed_cache(&["corrupt-entry".to_string()], Some(&db))
+            .unwrap();
+        let recomputed = resolved.get(&bad_hash).unwrap();
+        assert_eq!(recomputed.len(), 4);
+        assert!(recomputed.iter().all(|v| v.is_finite()));
+    }
 }

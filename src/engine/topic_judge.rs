@@ -1,41 +1,20 @@
-use crate::config::{Config, url_origin_key};
+use crate::config::Config;
+use crate::crypto::sha256_hex;
 use crate::engine::dlp;
-use crate::engine::vector_store::sha256_hex;
+use crate::engine::lru::BoundedLruCache;
 use crate::models::{RiskProfile, Topic, TopicKind};
-use futures_util::StreamExt;
+use crate::outbound::{
+    LlmTransport, OutboundError, OutboundJsonRequest, SsrfSafeHttpTransport, build_endpoint,
+    resolve_judge_auth,
+};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const JUDGE_CACHE_CAPACITY: usize = 2048;
 const MAX_JUDGE_TEXT_CHARS: usize = 3000;
 const MAX_JUDGE_RESPONSE_BYTES: usize = 64 * 1024;
-
-static JUDGE_HTTP_CLIENTS: OnceLock<Mutex<HashMap<Vec<String>, reqwest::Client>>> = OnceLock::new();
-
-fn judge_http_client(allowed_hosts: &[String]) -> reqwest::Client {
-    let mut key: Vec<String> = allowed_hosts
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    key.sort();
-    key.dedup();
-
-    let cache = JUDGE_HTTP_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(client) = guard.get(&key) {
-        return client.clone();
-    }
-    if guard.len() >= 16 {
-        guard.clear();
-    }
-    let client = crate::ssrf::build_ssrf_safe_client(&key, Duration::from_secs(3), 8);
-    guard.insert(key, client.clone());
-    client
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JudgeDecision {
@@ -51,93 +30,11 @@ pub enum JudgeOutcome {
 
 type CacheKey = (String, String, &'static str, String);
 
-struct JudgeLruCache {
-    capacity: usize,
-    clock: u64,
-    entries: HashMap<CacheKey, (JudgeDecision, u64)>,
-}
-
-impl JudgeLruCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            clock: 0,
-            entries: HashMap::with_capacity(capacity.min(256)),
-        }
-    }
-
-    fn get(&mut self, key: &CacheKey) -> Option<JudgeDecision> {
-        if let Some((decision, tick)) = self.entries.get_mut(key) {
-            self.clock += 1;
-            *tick = self.clock;
-            return Some(decision.clone());
-        }
-        None
-    }
-
-    fn insert(&mut self, key: CacheKey, decision: JudgeDecision) {
-        if self.capacity == 0 {
-            return;
-        }
-        self.clock += 1;
-        let tick = self.clock;
-        if let Some(existing) = self.entries.get_mut(&key) {
-            *existing = (decision, tick);
-            return;
-        }
-        if self.entries.len() >= self.capacity
-            && let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(k, _)| k.clone())
-        {
-            self.entries.remove(&oldest_key);
-        }
-        self.entries.insert(key, (decision, tick));
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct JudgeJsonResponse {
     matches_topic: bool,
     #[serde(default)]
     reason: Option<String>,
-}
-
-fn build_judge_endpoint(base: &str) -> String {
-    let without_qf = base.trim().split(['?', '#']).next().unwrap_or("");
-    let trimmed = without_qf
-        .trim_end_matches('/')
-        .trim_end_matches("/chat/completions")
-        .trim_end_matches("/v1");
-    format!("{}/v1/chat/completions", trimmed)
-}
-
-fn resolve_judge_api_key<'a>(cfg: &'a Config, target_raw_url: &str) -> Option<&'a str> {
-    if let Some(explicit) = cfg
-        .topic_judge_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(explicit);
-    }
-    let has_distinct_judge_url = cfg
-        .topic_judge_url
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    if !has_distinct_judge_url
-        || cfg.upstream_llm_url.as_deref().and_then(url_origin_key) == url_origin_key(target_raw_url)
-    {
-        cfg.upstream_llm_api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    }
 }
 
 fn parse_judge_json(content: &str) -> Result<JudgeDecision, String> {
@@ -160,29 +57,9 @@ fn parse_judge_json(content: &str) -> Result<JudgeDecision, String> {
     })
 }
 
-async fn read_bounded_json(
-    resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<serde_json::Value, String> {
-    if let Some(len) = resp.content_length()
-        && (len as usize) > max_bytes
-    {
-        return Err("Judge response exceeded configured byte limit".to_string());
-    }
-    let mut buf = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("Failed reading judge response body: {}", e))?;
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err("Judge response exceeded configured byte limit".to_string());
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&buf).map_err(|e| format!("Invalid judge HTTP JSON: {}", e))
-}
-
 pub struct TopicJudge {
-    cache: Mutex<JudgeLruCache>,
+    cache: Mutex<BoundedLruCache<CacheKey, JudgeDecision>>,
+    transport: RwLock<Arc<dyn LlmTransport>>,
 }
 
 impl Default for TopicJudge {
@@ -193,9 +70,25 @@ impl Default for TopicJudge {
 
 impl TopicJudge {
     pub fn new() -> Self {
+        Self::with_transport(Arc::new(SsrfSafeHttpTransport::dynamic()))
+    }
+
+    pub fn with_transport(transport: Arc<dyn LlmTransport>) -> Self {
         Self {
-            cache: Mutex::new(JudgeLruCache::new(JUDGE_CACHE_CAPACITY)),
+            cache: Mutex::new(BoundedLruCache::new(JUDGE_CACHE_CAPACITY)),
+            transport: RwLock::new(transport),
         }
+    }
+
+    pub fn attach_transport(&self, transport: Arc<dyn LlmTransport>) {
+        *self.transport.write().unwrap_or_else(|e| e.into_inner()) = transport;
+    }
+
+    fn current_transport(&self) -> Arc<dyn LlmTransport> {
+        self.transport
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub async fn evaluate(
@@ -216,13 +109,6 @@ impl TopicJudge {
                 "No topic judge or upstream LLM URL configured".to_string(),
             );
         };
-
-        if let Err(ssrf_err) =
-            crate::ssrf::validate_upstream_url(raw_url, &cfg.upstream_allowed_hosts).await
-        {
-            tracing::warn!(topic_id = %topic.id, "TopicJudge SSRF check blocked URL: {}", ssrf_err);
-            return JudgeOutcome::FallbackFlag(ssrf_err);
-        }
 
         // Strict DLP redaction before sending untrusted text to external/local judge LLM.
         let strict_prof = RiskProfile::strict_enterprise_preset();
@@ -298,7 +184,6 @@ impl TopicJudge {
         );
 
         let user_prompt = format!("<{tag}>\n{body}\n</{tag}>", tag = boundary_tag, body = safe_scrubbed);
-        let endpoint = build_judge_endpoint(raw_url);
         let timeout = Duration::from_millis(cfg.topic_judge_timeout_ms.clamp(100, 30_000));
 
         let payload = json!({
@@ -312,26 +197,33 @@ impl TopicJudge {
             ]
         });
 
-        let mut req_builder = judge_http_client(&cfg.upstream_allowed_hosts)
-            .post(&endpoint)
-            .timeout(timeout)
-            .json(&payload);
-        if let Some(api_key) = resolve_judge_api_key(cfg, raw_url) {
-            let auth_val = if api_key.to_ascii_lowercase().starts_with("bearer ") {
-                api_key.to_string()
-            } else {
-                format!("Bearer {}", api_key)
-            };
-            req_builder = req_builder.header(reqwest::header::AUTHORIZATION, auth_val);
-        }
-
-        let resp = match tokio::time::timeout(timeout, req_builder.send()).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                tracing::warn!(topic_id = %topic.id, "TopicJudge request error: {}", e);
-                return JudgeOutcome::FallbackFlag(format!("Judge request failed: {}", e));
+        let url_label = if cfg.topic_judge_url.is_some() {
+            "topic_judge_url"
+        } else {
+            "upstream_llm_url"
+        };
+        let transport = self.current_transport();
+        let resp = match transport
+            .post_json(OutboundJsonRequest {
+                base_url: raw_url,
+                endpoint_suffix: "chat/completions",
+                url_label,
+                allowed_hosts: &cfg.upstream_allowed_hosts,
+                auth_header: resolve_judge_auth(cfg, raw_url),
+                body: &payload,
+                timeout,
+                max_response_bytes: MAX_JUDGE_RESPONSE_BYTES,
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(OutboundError::SsrfBlocked { admin_detail }) => {
+                tracing::warn!(topic_id = %topic.id, "TopicJudge SSRF check blocked URL: {}", admin_detail);
+                return JudgeOutcome::FallbackFlag(
+                    "Topic judge blocked by egress policy".to_string(),
+                );
             }
-            Err(_) => {
+            Err(OutboundError::Timeout) => {
                 tracing::warn!(
                     topic_id = %topic.id,
                     timeout_ms = cfg.topic_judge_timeout_ms,
@@ -339,19 +231,28 @@ impl TopicJudge {
                 );
                 return JudgeOutcome::FallbackFlag("Topic judge timeout exceeded".to_string());
             }
+            Err(OutboundError::ResponseTooLarge) => {
+                tracing::warn!(topic_id = %topic.id, "TopicJudge response exceeded byte limit");
+                return JudgeOutcome::FallbackFlag(
+                    "Judge response exceeded configured byte limit".to_string(),
+                );
+            }
+            Err(OutboundError::Transport { admin_detail }) => {
+                tracing::warn!(topic_id = %topic.id, "TopicJudge request error: {}", admin_detail);
+                return JudgeOutcome::FallbackFlag("Topic judge request failed".to_string());
+            }
         };
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            tracing::warn!(topic_id = %topic.id, status = %status, "TopicJudge HTTP error");
-            return JudgeOutcome::FallbackFlag(format!("Judge HTTP {}", status));
+        if !resp.status.is_success() {
+            tracing::warn!(topic_id = %topic.id, status = %resp.status, "TopicJudge HTTP error");
+            return JudgeOutcome::FallbackFlag(format!("Judge HTTP {}", resp.status));
         }
 
-        let json_val = match read_bounded_json(resp, MAX_JUDGE_RESPONSE_BYTES).await {
+        let json_val: serde_json::Value = match serde_json::from_slice(&resp.body) {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!(topic_id = %topic.id, "TopicJudge response error: {}", e);
-                return JudgeOutcome::FallbackFlag(e);
+                tracing::warn!(topic_id = %topic.id, "TopicJudge invalid HTTP JSON: {}", e);
+                return JudgeOutcome::FallbackFlag("Invalid judge HTTP JSON".to_string());
             }
         };
 
@@ -392,16 +293,7 @@ impl TopicJudge {
             });
         };
 
-        if let Err(ssrf_msg) =
-            crate::ssrf::validate_upstream_url(raw_url, &cfg.upstream_allowed_hosts).await
-        {
-            return json!({
-                "ok": false,
-                "message": ssrf_msg
-            });
-        }
-
-        let endpoint = build_judge_endpoint(raw_url);
+        let endpoint = build_endpoint(raw_url, "chat/completions");
         let timeout = Duration::from_millis(cfg.topic_judge_timeout_ms.clamp(100, 30_000));
         let start = Instant::now();
 
@@ -422,24 +314,29 @@ impl TopicJudge {
             ]
         });
 
-        let mut req_builder = judge_http_client(&cfg.upstream_allowed_hosts)
-            .post(&endpoint)
-            .timeout(timeout)
-            .json(&payload);
-        if let Some(api_key) = resolve_judge_api_key(cfg, raw_url) {
-            let auth_val = if api_key.to_ascii_lowercase().starts_with("bearer ") {
-                api_key.to_string()
-            } else {
-                format!("Bearer {}", api_key)
-            };
-            req_builder = req_builder.header(reqwest::header::AUTHORIZATION, auth_val);
-        }
-
-        match tokio::time::timeout(timeout, req_builder.send()).await {
-            Ok(Ok(resp)) => {
-                let status = resp.status().as_u16();
+        let url_label = if cfg.topic_judge_url.is_some() {
+            "topic_judge_url"
+        } else {
+            "upstream_llm_url"
+        };
+        let transport = self.current_transport();
+        match transport
+            .post_json(OutboundJsonRequest {
+                base_url: raw_url,
+                endpoint_suffix: "chat/completions",
+                url_label,
+                allowed_hosts: &cfg.upstream_allowed_hosts,
+                auth_header: resolve_judge_auth(cfg, raw_url),
+                body: &payload,
+                timeout,
+                max_response_bytes: MAX_JUDGE_RESPONSE_BYTES,
+            })
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status.as_u16();
                 let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-                if !resp.status().is_success() {
+                if !resp.status.is_success() {
                     return json!({
                         "ok": false,
                         "status_code": status,
@@ -448,7 +345,7 @@ impl TopicJudge {
                         "message": format!("Judge LLM responded with HTTP {}", status)
                     });
                 }
-                match read_bounded_json(resp, MAX_JUDGE_RESPONSE_BYTES).await {
+                match serde_json::from_slice::<serde_json::Value>(&resp.body) {
                     Ok(v) => {
                         let content = v
                             .get("choices")
@@ -480,21 +377,15 @@ impl TopicJudge {
                         "status_code": status,
                         "target_url": endpoint,
                         "latency_ms": latency_ms,
-                        "message": e
+                        "message": format!("Invalid judge HTTP JSON: {}", e)
                     }),
                 }
             }
-            Ok(Err(e)) => {
-                tracing::warn!("TopicJudge connectivity probe failed: {}", e);
-                let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-                json!({
-                    "ok": false,
-                    "target_url": endpoint,
-                    "latency_ms": latency_ms,
-                    "message": "Connection to judge LLM failed"
-                })
-            }
-            Err(_) => {
+            Err(OutboundError::SsrfBlocked { admin_detail }) => json!({
+                "ok": false,
+                "message": admin_detail
+            }),
+            Err(OutboundError::Timeout) => {
                 let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
                 json!({
                     "ok": false,
@@ -503,6 +394,134 @@ impl TopicJudge {
                     "message": format!("Judge LLM request timed out after {}ms", cfg.topic_judge_timeout_ms)
                 })
             }
+            Err(OutboundError::ResponseTooLarge) => {
+                let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+                json!({
+                    "ok": false,
+                    "target_url": endpoint,
+                    "latency_ms": latency_ms,
+                    "message": "Judge response exceeded configured byte limit"
+                })
+            }
+            Err(OutboundError::Transport { admin_detail }) => {
+                tracing::warn!("TopicJudge connectivity probe failed: {}", admin_detail);
+                let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+                json!({
+                    "ok": false,
+                    "target_url": endpoint,
+                    "latency_ms": latency_ms,
+                    "message": "Connection to judge LLM failed"
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{TopicAction, TopicScope};
+    use crate::outbound::{OutboundGetRequest, OutboundResponse, OutboundStreamResponse};
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct MockJudgeTransport {
+        result: Result<OutboundResponse, OutboundError>,
+    }
+
+    impl LlmTransport for MockJudgeTransport {
+        fn post_json<'a>(
+            &'a self,
+            _req: OutboundJsonRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<OutboundResponse, OutboundError>> + Send + 'a>>
+        {
+            let res = match &self.result {
+                Ok(r) => Ok(OutboundResponse {
+                    status: r.status,
+                    content_type: r.content_type.clone(),
+                    body: r.body.clone(),
+                }),
+                Err(e) => Err(e.clone()),
+            };
+            Box::pin(async move { res })
+        }
+
+        fn post_stream<'a>(
+            &'a self,
+            _req: OutboundJsonRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<OutboundStreamResponse, OutboundError>> + Send + 'a>>
+        {
+            Box::pin(async { Err(OutboundError::Timeout) })
+        }
+
+        fn get_bytes<'a>(
+            &'a self,
+            _req: OutboundGetRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<OutboundResponse, OutboundError>> + Send + 'a>>
+        {
+            Box::pin(async { Err(OutboundError::Timeout) })
+        }
+    }
+
+    fn sample_topic() -> Topic {
+        Topic {
+            id: "t-mock".to_string(),
+            slug: "mock".to_string(),
+            name: "Mock".to_string(),
+            kind: TopicKind::Restricted,
+            description: "Mock topic".to_string(),
+            examples: vec![],
+            counter_examples: vec![],
+            keywords: vec![],
+            threshold: 0.7,
+            action: TopicAction::Block,
+            scope: TopicScope::Input,
+            refusal_message: None,
+            is_builtin: false,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_topic_judge_in_memory_transport_and_sanitized_errors() {
+        let cfg = Config {
+            topic_judge_url: Some("https://10.9.8.7:8080".to_string()),
+            ..Config::default()
+        };
+        let topic = sample_topic();
+
+        let ok_judge = TopicJudge::with_transport(Arc::new(MockJudgeTransport {
+            result: Ok(OutboundResponse {
+                status: axum::http::StatusCode::OK,
+                content_type: Some("application/json".to_string()),
+                body: serde_json::to_vec(&json!({
+                    "choices": [{"message": {"content": r#"{"matches_topic": true, "reason": "matched"}"#}}]
+                }))
+                .unwrap(),
+            }),
+        }));
+        let out = ok_judge.evaluate("test", &topic, &[], &cfg).await;
+        assert_eq!(
+            out,
+            JudgeOutcome::Decided(JudgeDecision {
+                matches_topic: true,
+                reason: "matched".to_string(),
+            })
+        );
+
+        let ssrf_judge = TopicJudge::with_transport(Arc::new(MockJudgeTransport {
+            result: Err(OutboundError::SsrfBlocked {
+                admin_detail: "Upstream host '10.9.8.7' targets a restricted IP".to_string(),
+            }),
+        }));
+        let err_out = ssrf_judge.evaluate("test", &topic, &[], &cfg).await;
+        match err_out {
+            JudgeOutcome::FallbackFlag(msg) => {
+                assert!(!msg.contains("10.9.8.7"));
+                assert_eq!(msg, "Topic judge blocked by egress policy");
+            }
+            other => panic!("Expected FallbackFlag, got {:?}", other),
         }
     }
 }
