@@ -65,6 +65,10 @@ pub fn host_is_allowlisted(host: &str, allowed_hosts: &[String]) -> bool {
     if normalized_host.is_empty() {
         return false;
     }
+    let parsed_host_ip = normalized_host
+        .parse::<IpAddr>()
+        .ok()
+        .map(crate::ingress::normalize_ip);
 
     allowed_hosts.iter().any(|entry| {
         let pat = entry
@@ -77,6 +81,8 @@ pub fn host_is_allowlisted(host: &str, allowed_hosts: &[String]) -> bool {
         }
         if let Some(suffix) = pat.strip_prefix('.') {
             normalized_host == suffix || normalized_host.ends_with(&format!(".{}", suffix))
+        } else if let (Some(h_ip), Ok(p_ip)) = (parsed_host_ip, pat.parse::<IpAddr>()) {
+            h_ip == crate::ingress::normalize_ip(p_ip)
         } else {
             normalized_host == pat
         }
@@ -89,23 +95,32 @@ pub async fn validate_upstream_url(
     raw_url: &str,
     allowed_hosts: &[String],
 ) -> Result<reqwest::Url, String> {
+    validate_egress_url(raw_url, allowed_hosts, "upstream_llm_url").await
+}
+
+/// Validates an outbound egress URL with a caller-supplied label for diagnostics.
+pub async fn validate_egress_url(
+    raw_url: &str,
+    allowed_hosts: &[String],
+    label: &str,
+) -> Result<reqwest::Url, String> {
     let trimmed = raw_url.trim();
     let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| format!("Invalid upstream URL: {}", e))?;
+        .map_err(|e| format!("Invalid {} URL: {}", label, e))?;
 
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("upstream_llm_url must use http:// or https://".to_string());
+        return Err(format!("{} must use http:// or https://", label));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("upstream_llm_url must not contain embedded credentials".to_string());
+        return Err(format!("{} must not contain embedded credentials", label));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("upstream URL must not contain query parameters or fragments".to_string());
+        return Err(format!("{} must not contain query parameters or fragments", label));
     }
 
     let raw_host = parsed
         .host_str()
-        .ok_or_else(|| "upstream_llm_url must include a valid host".to_string())?;
+        .ok_or_else(|| format!("{} must include a valid host", label))?;
 
     if host_is_allowlisted(raw_host, allowed_hosts) {
         return Ok(parsed);
@@ -124,7 +139,7 @@ pub async fn validate_upstream_url(
 
     let port = parsed
         .port_or_known_default()
-        .ok_or_else(|| "upstream_llm_url missing valid port".to_string())?;
+        .ok_or_else(|| format!("{} missing valid port", label))?;
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_no_brackets, port))
         .await
         .map_err(|e| format!("Failed resolving upstream host '{}': {}", raw_host, e))?
@@ -257,5 +272,13 @@ mod tests {
         assert!(validate_upstream_url("http://host.docker.internal:11434", &allow).await.is_ok());
         assert!(validate_upstream_url("https://llm.corp.internal/v1", &allow).await.is_ok());
         assert!(validate_upstream_url("https://93.184.216.34/v1", &[]).await.is_ok());
+        assert!(host_is_allowlisted(
+            "0:0:0:0:0:0:0:1",
+            &["::1".to_string()]
+        ));
+        assert!(host_is_allowlisted(
+            "::ffff:127.0.0.1",
+            &["127.0.0.1".to_string()]
+        ));
     }
 }
