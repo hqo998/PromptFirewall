@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::models::Topic;
-
 use super::{DlpMode, ThreatCategory, TopicPolicy};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
