@@ -941,6 +941,7 @@ export const TopicManager: React.FC<TopicManagerProps> = ({
                       key={topic.id}
                       type="button"
                       className={`profile-card ${isSelected ? 'active' : ''}`}
+                      aria-current={isSelected ? 'true' : undefined}
                       onClick={() => selectTopic(topic)}
                       style={{ textAlign: 'left', width: '100%' }}
                     >
