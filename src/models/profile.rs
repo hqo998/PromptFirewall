@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::models::Topic;
+
 use super::{DlpMode, ThreatCategory, TopicPolicy};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -103,7 +105,7 @@ impl RiskProfile {
             dlp_mode: DlpMode::Off,
             category_weights,
             muted_rule_ids: Vec::new(),
-            topic_policy: TopicPolicy::default(),
+            topic_policy: TopicPolicy::disabled(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         }
@@ -161,7 +163,10 @@ impl RiskProfile {
         preset.block_threshold = 1.01;
         preset.vector_block_threshold = 1.01;
         preset.dlp_mode = DlpMode::Flag;
+        preset.topic_policy = TopicPolicy::disabled();
         preset
+
+        
     }
 }
 

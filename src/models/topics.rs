@@ -202,6 +202,33 @@ impl TopicPolicy {
 impl Default for TopicPolicy {
     fn default() -> Self {
         Self {
+            enabled: true,
+            restricted_topic_ids: [
+                "topic-weapons-explosives",
+                "topic-malware-hacking",
+                "topic-self-harm",
+                "topic-illegal-drugs",
+                "topic-politics-elections",
+                "topic-regulated-advice",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            allowed_topic_ids: Vec::new(),
+            off_topic_action: TopicAction::Block,
+            allow_small_talk: true,
+            refusal_style: RefusalStyle::AssistantMessage,
+            off_topic_message: default_off_topic_message(),
+            restricted_message: default_restricted_message(),
+            judge_enabled: true,
+            per_topic_overrides: HashMap::new(),
+        }
+    }
+}
+
+impl TopicPolicy {
+    pub fn disabled() -> Self {
+        Self {
             enabled: false,
             restricted_topic_ids: Vec::new(),
             allowed_topic_ids: Vec::new(),
