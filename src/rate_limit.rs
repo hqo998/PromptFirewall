@@ -1,129 +1,34 @@
-use crate::api::AppState;
+use crate::ingress::IngressTrust;
+pub use crate::ingress::{
+    PeerIp, attach_peer_ip_middleware, is_trusted_proxy, resolve_client_ip,
+};
+use crate::telemetry::Telemetry;
 use axum::{
     Json,
-    extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{Request, State},
+    http::{StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use serde_json::json;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_RATE_LIMIT_KEYS: usize = 16_384;
 
-/// Optional verified transport peer IP populated from `ConnectInfo<SocketAddr>` when available.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PeerIp(pub Option<IpAddr>);
-
-/// Middleware that extracts `ConnectInfo<SocketAddr>` if present (preserving test compatibility with
-/// `tower::ServiceExt::oneshot`, where `ConnectInfo` is absent) and stores `PeerIp` in extensions.
-pub async fn attach_peer_ip_middleware(mut req: Request, next: Next) -> Response {
-    let ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
-    req.extensions_mut().insert(PeerIp(ip));
-    next.run(req).await
+#[derive(Clone)]
+pub struct RateLimitState {
+    pub ingress: Arc<IngressTrust>,
+    pub rate_limiter: Arc<RateLimiter>,
+    pub login_rate_limiter: Arc<RateLimiter>,
+    pub concurrency_limiter: Arc<tokio::sync::Semaphore>,
+    pub telemetry: Arc<Telemetry>,
 }
 
 fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
-        v4 => v4,
-    }
-}
-
-fn ip_matches_entry(ip: IpAddr, entry: &str) -> bool {
-    let trimmed = entry.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let ip = normalize_ip(ip);
-    if let Some((net_str, prefix_str)) = trimmed.split_once('/') {
-        let Ok(net_ip) = net_str.trim().parse::<IpAddr>() else {
-            return false;
-        };
-        let Ok(prefix) = prefix_str.trim().parse::<u8>() else {
-            return false;
-        };
-        let net_ip = normalize_ip(net_ip);
-        match (ip, net_ip) {
-            (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
-                let mask = if prefix == 0 {
-                    0u32
-                } else {
-                    !0u32 << (32 - prefix)
-                };
-                (u32::from(a) & mask) == (u32::from(b) & mask)
-            }
-            (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
-                let mask = if prefix == 0 {
-                    0u128
-                } else {
-                    !0u128 << (128 - prefix)
-                };
-                (u128::from(a) & mask) == (u128::from(b) & mask)
-            }
-            _ => false,
-        }
-    } else if let Ok(exact_ip) = trimmed.parse::<IpAddr>() {
-        ip == normalize_ip(exact_ip)
-    } else {
-        false
-    }
-}
-
-/// Return `true` when `peer_ip` matches an entry in `trusted_proxies` (exact IP or CIDR range).
-pub fn is_trusted_proxy(peer_ip: Option<IpAddr>, trusted_proxies: &[String]) -> bool {
-    let Some(ip) = peer_ip else {
-        return false;
-    };
-    trusted_proxies
-        .iter()
-        .any(|entry| ip_matches_entry(ip, entry))
-}
-
-/// Resolve the client's effective IP address.
-/// Only honors `X-Forwarded-For` / `X-Real-Ip` when the direct peer IP is in `trusted_proxies`.
-pub fn resolve_client_ip(
-    peer_ip: Option<IpAddr>,
-    headers: &HeaderMap,
-    trusted_proxies: &[String],
-) -> Option<IpAddr> {
-    if !is_trusted_proxy(peer_ip, trusted_proxies) {
-        return peer_ip;
-    }
-
-    if let Some(xff_raw) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        let parsed: Vec<IpAddr> = xff_raw
-            .split(',')
-            .filter_map(|part| part.trim().parse::<IpAddr>().ok())
-            .collect();
-        // Walk right-to-left skipping known trusted proxy hops to prevent spoofed left-hand headers.
-        if let Some(client) = parsed
-            .iter()
-            .rev()
-            .find(|&&ip| !is_trusted_proxy(Some(ip), trusted_proxies))
-        {
-            return Some(*client);
-        }
-        if let Some(first) = parsed.first() {
-            return Some(*first);
-        }
-    }
-
-    if let Some(real_ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.trim().parse::<IpAddr>().ok())
-    {
-        return Some(real_ip);
-    }
-
-    peer_ip
+    crate::ingress::normalize_ip(ip)
 }
 
 /// Normalize an IP address for rate-limit bucketing:
@@ -258,9 +163,11 @@ impl RateLimiter {
     }
 }
 
-fn client_key_from_request(req: &Request, state: &AppState) -> String {
+fn client_key_from_request(req: &Request, state: &RateLimitState) -> String {
     let peer_ip = req.extensions().get::<PeerIp>().and_then(|p| p.0);
-    resolve_client_ip(peer_ip, req.headers(), &state.config.trusted_proxies)
+    state
+        .ingress
+        .resolve_client_ip(peer_ip, req.headers())
         .map(rate_limit_key_for_ip)
         .unwrap_or_else(|| "unknown".to_string())
 }
@@ -276,7 +183,7 @@ fn rate_limited_response(retry_after: u64, message: &str) -> Response {
 
 /// Global per-IP rate limiting middleware (skips `/healthz` and `/readyz`).
 pub async fn rate_limit_middleware(
-    State(state): State<AppState>,
+    State(state): State<RateLimitState>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -297,7 +204,7 @@ pub async fn rate_limit_middleware(
 
 /// Tight per-IP rate limiting middleware for admin login brute-force protection.
 pub async fn login_rate_limit_middleware(
-    State(state): State<AppState>,
+    State(state): State<RateLimitState>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -337,7 +244,7 @@ where
 /// In-flight concurrency shedding middleware (skips `/healthz` and `/readyz`).
 /// Retains the semaphore permit across the full lifetime of streaming responses.
 pub async fn concurrency_limit_middleware(
-    State(state): State<AppState>,
+    State(state): State<RateLimitState>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -370,7 +277,7 @@ pub async fn concurrency_limit_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
+    use axum::http::{HeaderMap, HeaderValue};
 
     #[test]
     fn test_trusted_proxy_ip_and_cidr_matching() {

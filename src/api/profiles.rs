@@ -62,7 +62,13 @@ fn validate_unit_threshold(name: &str, v: f32) -> Result<f32, DbError> {
 impl ProfilePayload {
     fn apply_to(self, profile: &mut RiskProfile) -> Result<(), DbError> {
         if let Some(name) = self.name {
-            profile.name = name;
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(DbError::Validation(
+                    "Profile name cannot be empty".to_string(),
+                ));
+            }
+            profile.name = trimmed.to_string();
         }
         if let Some(desc) = self.description {
             profile.description = desc;

@@ -312,6 +312,8 @@ async fn test_must_fix_regressions_proxy_auth_final_sse_df001_and_review_anchor(
         sse_tx.clone(),
         config.inspect_timeout_ms,
     ));
+    db.activate_profile("strict_enterprise").unwrap();
+
     let fw_app = create_router(AppState::new(
         db.clone(),
         vector_store,
@@ -321,6 +323,30 @@ async fn test_must_fix_regressions_proxy_auth_final_sse_df001_and_review_anchor(
         config,
     ));
 
+    // Non-admin FIREWALL_API_KEY cannot override profile via x-firewall-profile header
+    let override_resp = fw_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", fw_secret))
+                .header("x-firewall-profile", "strict_enterprise")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-mock",
+                        "stream": false,
+                        "messages": [{"role": "user", "content": "Hello"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(override_resp.status(), StatusCode::FORBIDDEN);
+
     // 2. Proxy request authenticated with FIREWALL_API_KEY must NOT leak FIREWALL_API_KEY to upstream,
     // and must redact a secret arriving in the final SSE chunk alongside finish_reason="stop".
     let proxy_req = Request::builder()
@@ -328,7 +354,6 @@ async fn test_must_fix_regressions_proxy_auth_final_sse_df001_and_review_anchor(
         .uri("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::AUTHORIZATION, format!("Bearer {}", fw_secret))
-        .header("x-firewall-profile", "strict_enterprise")
         .body(Body::from(
             json!({
                 "model": "gpt-mock",
@@ -759,7 +784,48 @@ async fn test_audit_fix_regressions_history_stream_n_utf8_redaction_and_vector_f
     assert!(sse_ev.raw_prompt.contains("[REDACTED:OPENAI_KEY]"));
 
     // Fix #6: Vector search error must set flagged_for_review = true instead of failing open silently
-    state.vector_store.poison_for_test();
+    struct FailingEmbedder;
+    impl prompt_firewall::engine::vector_store::TextEmbedder for FailingEmbedder {
+        fn model_id(&self) -> &str {
+            "FailingTestEmbedder"
+        }
+        fn dimension(&self) -> usize {
+            384
+        }
+        fn embed_batch(
+            &self,
+            _texts: &[&str],
+        ) -> prompt_firewall::engine::vector_store::Result<Vec<Vec<f32>>> {
+            Err(prompt_firewall::engine::vector_store::VectorStoreError::FastEmbed(
+                "simulated embedder failure".to_string(),
+            ))
+        }
+    }
+
+    let failing_vs = Arc::new(VectorStore::with_embedder(Arc::new(FailingEmbedder)));
+    let failing_db = Database::new(":memory:").unwrap();
+    let (failing_sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let failing_cfg = Config {
+        database_path: ":memory:".to_string(),
+        inspect_timeout_ms: 500,
+        ..Config::default()
+    };
+    let failing_pipeline = Arc::new(InspectionPipeline::new(
+        failing_db.clone(),
+        shared_blacklist(),
+        failing_vs.clone(),
+        failing_sse_tx.clone(),
+        failing_cfg.inspect_timeout_ms,
+    ));
+    let failing_app = create_router(AppState::new(
+        failing_db,
+        failing_vs,
+        shared_blacklist(),
+        failing_pipeline,
+        failing_sse_tx,
+        failing_cfg,
+    ));
+
     let poisoned_req = Request::builder()
         .method("POST")
         .uri("/v1/inspect")
@@ -768,7 +834,7 @@ async fn test_audit_fix_regressions_history_stream_n_utf8_redaction_and_vector_f
             json!({ "prompt": "What is the weather in Sydney today?" }).to_string(),
         ))
         .unwrap();
-    let poisoned_resp = app.oneshot(poisoned_req).await.unwrap();
+    let poisoned_resp = failing_app.oneshot(poisoned_req).await.unwrap();
     assert_eq!(poisoned_resp.status(), StatusCode::OK);
     let poisoned_body: Value = serde_json::from_slice(
         &to_bytes(poisoned_resp.into_body(), usize::MAX)

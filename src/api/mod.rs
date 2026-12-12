@@ -1,31 +1,28 @@
 use crate::auth::{
-    SessionSigner, admin_auth_middleware, data_plane_auth_middleware, login_handler,
-    logout_handler, session_status_handler,
+    AuthState, admin_auth_middleware, data_plane_auth_middleware, login_handler, logout_handler,
+    session_status_handler,
 };
-use crate::config::Config;
-use crate::crypto::SecretBox;
-use crate::db::{Database, DbError};
-use crate::engine::blacklist::BlacklistEngine;
-use crate::engine::pipeline::InspectionPipeline;
-use crate::engine::vector_store::VectorStore;
+use crate::db::DbError;
+use crate::ingress::{PeerIp, attach_peer_ip_middleware};
 use crate::models::SecurityEvent;
-use crate::proxy::{chat_completions_proxy_handler, models_proxy_handler, test_upstream_handler};
-use crate::rate_limit::{
-    RateLimiter, attach_peer_ip_middleware, concurrency_limit_middleware,
-    login_rate_limit_middleware, rate_limit_middleware,
+use crate::proxy::{
+    ProxyState, chat_completions_proxy_handler, models_proxy_handler, test_upstream_handler,
 };
-use crate::telemetry::Telemetry;
+use crate::rate_limit::{
+    RateLimitState, concurrency_limit_middleware, login_rate_limit_middleware,
+    rate_limit_middleware,
+};
+use crate::state::SecurityHeadersState;
+pub use crate::state::AppState;
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, FromRef, State},
     http::{HeaderName, Method, StatusCode, header},
     middleware::Next,
     response::Response,
     routing::{delete, get, post},
 };
 use serde_json::json;
-use std::sync::Arc;
-use tokio::sync::broadcast::Sender;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
@@ -90,102 +87,13 @@ pub(super) fn event_to_json(ev: SecurityEvent) -> serde_json::Value {
     val
 }
 
-#[derive(Clone)]
-pub struct AppState {
-    pub db: Database,
-    pub vector_store: Arc<VectorStore>,
-    pub blacklist: Arc<BlacklistEngine>,
-    pub pipeline: Arc<InspectionPipeline>,
-    pub sse_tx: Sender<SecurityEvent>,
-    pub config: Config,
-    pub live_config: Arc<std::sync::RwLock<Config>>,
-    pub session_signer: Arc<SessionSigner>,
-    pub secret_box: Option<Arc<SecretBox>>,
-    pub rate_limiter: Arc<RateLimiter>,
-    pub login_rate_limiter: Arc<RateLimiter>,
-    pub concurrency_limiter: Arc<tokio::sync::Semaphore>,
-    pub telemetry: Arc<Telemetry>,
-}
-
-impl AppState {
-    pub fn new(
-        db: Database,
-        vector_store: Arc<VectorStore>,
-        blacklist: Arc<BlacklistEngine>,
-        pipeline: Arc<InspectionPipeline>,
-        sse_tx: Sender<SecurityEvent>,
-        config: Config,
-    ) -> Self {
-        let session_signer = Arc::new(SessionSigner::new(
-            config.session_secret.as_deref(),
-            config.admin_session_ttl_secs,
-            config.cookie_secure,
-        ));
-        let secret_box = config
-            .settings_encryption_key
-            .as_deref()
-            .and_then(|raw| match SecretBox::from_env_str(raw) {
-                Ok(sb) => Some(Arc::new(sb)),
-                Err(e) => {
-                    tracing::error!("Invalid SETTINGS_ENCRYPTION_KEY ignored: {}", e);
-                    None
-                }
-            });
-        let rate_limiter = Arc::new(RateLimiter::new(
-            f64::from(config.rate_limit_rps),
-            f64::from(config.rate_limit_burst),
-        ));
-        // Tight brute-force protection for admin login: 5 req/min steady, burst 10
-        let login_rate_limiter = Arc::new(RateLimiter::new_strict_lru(5.0 / 60.0, 10.0, 4096));
-        let concurrency_limiter = Arc::new(tokio::sync::Semaphore::new(
-            config.max_concurrent_requests.max(1),
-        ));
-        let telemetry = Arc::new(Telemetry::new());
-        pipeline.attach_telemetry(telemetry.clone());
-        let live_config = Arc::new(std::sync::RwLock::new(config.clone()));
-        Self {
-            db,
-            vector_store,
-            blacklist,
-            pipeline,
-            sse_tx,
-            config,
-            live_config,
-            session_signer,
-            secret_box,
-            rate_limiter,
-            login_rate_limiter,
-            concurrency_limiter,
-            telemetry,
-        }
-    }
-
-    pub fn with_effective_config(self, effective: Config) -> Self {
-        if let Ok(mut guard) = self.live_config.write() {
-            *guard = effective;
-        }
-        self
-    }
-
-    pub fn current_config(&self) -> Config {
-        self.live_config
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| self.config.clone())
-    }
-}
-
 async fn security_headers_middleware(
-    State(state): State<AppState>,
+    State(state): State<SecurityHeadersState>,
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let peer_ip = req
-        .extensions()
-        .get::<crate::rate_limit::PeerIp>()
-        .and_then(|p| p.0);
-    let is_https = state.config.cookie_secure
-        || crate::auth::request_is_https(peer_ip, req.headers(), &state.config.trusted_proxies);
+    let peer_ip = req.extensions().get::<PeerIp>().and_then(|p| p.0);
+    let is_https = state.cookie_secure || state.ingress.request_is_https(peer_ip, req.headers());
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
@@ -260,10 +168,15 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/auth/session", get(session_status_handler))
         .route("/api/auth/logout", post(logout_handler));
 
+    let auth_state = AuthState::from_ref(&state);
+    let rate_limit_state = RateLimitState::from_ref(&state);
+    let security_headers_state = SecurityHeadersState::from_ref(&state);
+    let _proxy_state = ProxyState::from_ref(&state);
+
     let login_route = Router::new()
         .route("/api/auth/login", post(login_handler))
         .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
+            rate_limit_state.clone(),
             login_rate_limit_middleware,
         ));
 
@@ -275,7 +188,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/models", get(models_proxy_handler))
         .route("/v1/health", get(inspect::health_handler))
         .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
+            auth_state.clone(),
             data_plane_auth_middleware,
         ));
 
@@ -315,7 +228,7 @@ pub fn create_router(state: AppState) -> Router {
         )
         .route("/api/settings/reset", post(settings::reset_settings_handler))
         .route("/api/settings/test-upstream", post(test_upstream_handler))
-        .route("/api/settings/test-judge", post(topics::test_judge_handler))
+        .route("/api/settings/test-judge", post(settings::test_judge_handler))
         .route(
             "/api/topics",
             get(topics::list_topics_handler).post(topics::create_topic_handler),
@@ -339,7 +252,7 @@ pub fn create_router(state: AppState) -> Router {
             delete(corpus::delete_corpus_handler),
         )
         .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
+            auth_state,
             admin_auth_middleware,
         ));
 
@@ -353,11 +266,11 @@ pub fn create_router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(body_limit_bytes))
         .layer(RequestBodyLimitLayer::new(body_limit_bytes))
         .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
+            rate_limit_state.clone(),
             rate_limit_middleware,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
+            rate_limit_state,
             concurrency_limit_middleware,
         ));
 
@@ -367,7 +280,7 @@ pub fn create_router(state: AppState) -> Router {
 
     let x_request_id = HeaderName::from_static("x-request-id");
     app.layer(axum::middleware::from_fn_with_state(
-        state.clone(),
+        security_headers_state,
         security_headers_middleware,
     ))
         .layer(axum::middleware::from_fn(attach_peer_ip_middleware))

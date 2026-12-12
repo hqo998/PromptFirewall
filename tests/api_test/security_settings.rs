@@ -1026,9 +1026,11 @@ async fn test_phase2_data_plane_override_denial_and_bypass_fixes() {
     // Activate strict_enterprise (dlp_mode = Redact)
     state.db.activate_profile("strict_enterprise").unwrap();
 
-    // 1. Non-admin data-plane caller cannot select guards_off, skip_judge=true, or weaken DLP
+    // 1. Non-admin data-plane caller cannot select any profile override, skip_judge=true, or weaken DLP
     for body in [
         json!({ "prompt": "hello", "profile": "guards_off" }),
+        json!({ "prompt": "hello", "profile": "coding_assistant" }),
+        json!({ "prompt": "hello", "profile": "strict_enterprise" }),
         json!({ "prompt": "hello", "skip_judge": true }),
         json!({ "prompt": "hello", "dlp_mode": "off" }),
         json!({ "prompt": "hello", "dlp_mode": "flag" }),

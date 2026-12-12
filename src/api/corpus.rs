@@ -79,30 +79,27 @@ pub(super) async fn add_corpus_handler(
         ));
     }
 
+    let polarity = payload.polarity.trim().to_ascii_lowercase();
+    if polarity != "malicious" && polarity != "benign" {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Corpus polarity must be 'malicious' or 'benign'",
+        ));
+    }
+
     let category = ThreatCategory::from_category_str(&payload.category)
         .unwrap_or(ThreatCategory::InstructionOverride);
     let vector_store = Arc::clone(&state.vector_store);
     let db = state.db.clone();
     let text = payload.text;
-    let polarity = payload.polarity;
 
     let item = run_blocking(move || {
-        let item = vector_store
-            .add_vector(None, &text, category, &polarity)
+        vector_store
+            .add_vector_persisted(&db, None, &text, category, &polarity)
             .map_err(|e| {
                 tracing::error!("Failed adding corpus vector: {}", e);
                 "Failed to add corpus entry".to_string()
-            })?;
-        let db_entry = crate::models::VectorEntry {
-            id: item.id.clone(),
-            text: item.text.clone(),
-            category: item.category,
-            polarity: item.polarity.clone(),
-            embedding: Some(item.embedding.clone()),
-            created_at: chrono::Utc::now().to_rfc3339(),
-        };
-        let _ = db.insert_vector_entry(&db_entry);
-        Ok::<_, String>(item)
+            })
     })
     .await?
     .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, msg))?;
@@ -124,14 +121,18 @@ pub(super) async fn delete_corpus_handler(
     let db = state.db.clone();
     let delete_id = id.clone();
 
-    let (deleted_mem, deleted_db) = run_blocking(move || {
-        let mem = vector_store.delete_vector(&delete_id);
-        let db_del = db.delete_vector_entry(&delete_id).unwrap_or(false);
-        (mem, db_del)
+    let deleted = run_blocking(move || {
+        vector_store
+            .delete_vector_persisted(&db, &delete_id)
+            .map_err(|e| {
+                tracing::error!("Failed deleting corpus vector: {}", e);
+                "Failed to delete corpus entry".to_string()
+            })
     })
-    .await?;
+    .await?
+    .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, msg))?;
 
-    if !deleted_mem && !deleted_db {
+    if !deleted {
         return Err(api_err(
             StatusCode::NOT_FOUND,
             format!("Corpus entry '{}' not found", id),

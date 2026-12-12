@@ -1,6 +1,7 @@
 use super::{ApiResult, AppState, api_err, db_err, event_to_json, run_blocking, run_db};
-use crate::db::{Database, DbError};
-use crate::engine::vector_store::VectorStore;
+use crate::db::DbError;
+use crate::engine::topics::{MAX_TOPIC_ITEM_CHARS, MAX_TOPIC_LIST_ITEMS, TopicStoreError};
+use crate::engine::vector_store::{VectorItem, normalize_l2};
 use crate::models::{EventFilter, MetricsSummary};
 use axum::{
     Json,
@@ -98,34 +99,44 @@ pub struct ReviewPayload {
     pub add_topic_example: Option<String>,
 }
 
-fn append_topic_sample_from_event(
+fn prevalidate_topic_sample_target(
+    db: &crate::db::Database,
     topic_id: &str,
     sample: &str,
     is_counter: bool,
-    db: &Database,
-    vector_store: &VectorStore,
-    topic_index: &crate::engine::topics::TopicIndex,
-) -> crate::db::Result<bool> {
-    let sample_trimmed = sample.trim();
+) -> crate::db::Result<()> {
+    let sample_trimmed: String = sample.trim().chars().take(MAX_TOPIC_ITEM_CHARS).collect();
     if sample_trimmed.is_empty() {
-        return Ok(false);
+        return Ok(());
     }
-    let Some(mut topic) = db.get_topic(topic_id)? else {
-        return Err(DbError::NotFound(format!("Topic '{}' not found", topic_id)));
-    };
+    let topic = db
+        .get_topic(topic_id)?
+        .ok_or_else(|| DbError::NotFound(format!("Topic '{}' not found", topic_id)))?;
     let list = if is_counter {
-        &mut topic.counter_examples
+        &topic.counter_examples
     } else {
-        &mut topic.examples
+        &topic.examples
     };
-    if list.iter().any(|s| s.eq_ignore_ascii_case(sample_trimmed)) {
-        return Ok(false);
+    if !list.iter().any(|s| s.eq_ignore_ascii_case(&sample_trimmed))
+        && list.len() >= MAX_TOPIC_LIST_ITEMS
+    {
+        return Err(DbError::Validation(format!(
+            "Topic list exceeds limit (max {} examples/counter_examples/keywords)",
+            MAX_TOPIC_LIST_ITEMS
+        )));
     }
-    list.push(sample_trimmed.to_string());
-    topic_index
-        .compile_and_persist_topic(topic, db, vector_store)
-        .map_err(DbError::Validation)?;
-    Ok(true)
+    Ok(())
+}
+
+fn map_topic_store_to_db(err: TopicStoreError) -> DbError {
+    match err {
+        TopicStoreError::Validation(msg) | TopicStoreError::Conflict(msg) => DbError::Validation(msg),
+        TopicStoreError::NotFound(msg) => DbError::NotFound(msg),
+        TopicStoreError::Internal(msg) => {
+            tracing::error!("Topic store error during review: {}", msg);
+            DbError::LockError("Internal topic store error".to_string())
+        }
+    }
 }
 
 pub(super) async fn review_event_handler(
@@ -165,6 +176,23 @@ pub(super) async fn review_event_handler(
         })?;
         let is_hash_only = event.raw_prompt.starts_with("sha256:");
         let effective_add_anchor = add_anchor && !is_hash_only;
+        let topic_sample = if !event.normalized_prompt.trim().is_empty()
+            && !event.normalized_prompt.starts_with("sha256:")
+        {
+            event.normalized_prompt.as_str()
+        } else {
+            event.raw_prompt.as_str()
+        };
+
+        // Pre-validate topic targets BEFORE committing any review state to SQLite.
+        if !is_hash_only {
+            if let Some(ref topic_id) = add_topic_counter_example {
+                prevalidate_topic_sample_target(&db, topic_id, topic_sample, true)?;
+            }
+            if let Some(ref topic_id) = add_topic_example {
+                prevalidate_topic_sample_target(&db, topic_id, topic_sample, false)?;
+            }
+        }
 
         let review_result = db.review_event_with_anchor(
             &id,
@@ -176,77 +204,66 @@ pub(super) async fn review_event_handler(
 
         let mut anchor_added = review_result.vector_anchor_added;
         if effective_add_anchor {
-            let polarity = if status == "confirmed_threat" {
-                "malicious"
-            } else {
-                "benign"
-            };
-            if let Ok(item) = vector_store.add_vector(
-                review_result.vector_entry_id.clone(),
-                &event.raw_prompt,
-                event.primary_category,
-                polarity,
-            ) {
+            if let Some(ref existing_id) = review_result.vector_entry_id {
+                let mut embedding = vector_store
+                    .generate_embedding(&event.raw_prompt)
+                    .map_err(|e| {
+                        tracing::error!("Failed embedding vector anchor: {}", e);
+                        DbError::LockError("Failed embedding vector anchor".to_string())
+                    })?;
+                normalize_l2(&mut embedding);
+                db.update_vector_embedding(existing_id, &embedding)?;
+                let item = VectorItem {
+                    id: existing_id.clone(),
+                    text: event.raw_prompt.clone(),
+                    category: event.primary_category,
+                    polarity: "benign".to_string(),
+                    source: "dynamic_db".to_string(),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                    embedding,
+                };
+                vector_store
+                    .insert_precomputed_item(item)
+                    .map_err(|e| DbError::LockError(e.to_string()))?;
                 anchor_added = true;
-                if let Some(ref existing_id) = review_result.vector_entry_id {
-                    let _ = db.update_vector_embedding(existing_id, &item.embedding);
-                } else {
-                    let db_entry = crate::models::VectorEntry {
-                        id: item.id,
-                        text: item.text,
-                        category: item.category,
-                        polarity: item.polarity,
-                        embedding: Some(item.embedding),
-                        created_at: chrono::Utc::now().to_rfc3339(),
-                    };
-                    let _ = db.insert_vector_entry(&db_entry);
-                }
+            } else {
+                vector_store
+                    .add_vector_persisted(
+                        &db,
+                        None,
+                        &event.raw_prompt,
+                        event.primary_category,
+                        "malicious",
+                    )
+                    .map_err(|e| {
+                        tracing::error!("Failed persisting review vector anchor: {}", e);
+                        DbError::LockError("Failed persisting review vector anchor".to_string())
+                    })?;
+                anchor_added = true;
             }
         }
 
-        if let Some(adj) = adjust_weight
-            && let Some(mut target_prof) = db
-                .get_profile(&event.profile_name)
-                .ok()
-                .flatten()
-                .or_else(|| db.get_active_profile().ok())
-        {
+        if let Some(adj) = adjust_weight {
+            let mut target_prof = db.resolve_profile(Some(&event.profile_name))?;
             target_prof
                 .category_weights
                 .insert(adj.category, adj.new_weight);
-            let _ = db.update_profile(&target_prof.id, &target_prof);
+            db.update_profile(&target_prof.id, &target_prof)?;
         }
 
         let mut topic_updated: Option<String> = None;
         if !is_hash_only {
-            let topic_sample = if !event.normalized_prompt.trim().is_empty()
-                && !event.normalized_prompt.starts_with("sha256:")
-            {
-                &event.normalized_prompt
-            } else {
-                &event.raw_prompt
-            };
             if let Some(ref topic_id) = add_topic_counter_example
-                && append_topic_sample_from_event(
-                    topic_id,
-                    topic_sample,
-                    true,
-                    &db,
-                    &vector_store,
-                    &topic_index,
-                )?
+                && topic_index
+                    .append_topic_sample(topic_id, topic_sample, true, &db, &vector_store)
+                    .map_err(map_topic_store_to_db)?
             {
                 topic_updated = Some(topic_id.clone());
             }
             if let Some(ref topic_id) = add_topic_example
-                && append_topic_sample_from_event(
-                    topic_id,
-                    topic_sample,
-                    false,
-                    &db,
-                    &vector_store,
-                    &topic_index,
-                )?
+                && topic_index
+                    .append_topic_sample(topic_id, topic_sample, false, &db, &vector_store)
+                    .map_err(map_topic_store_to_db)?
             {
                 topic_updated = Some(topic_id.clone());
             }
@@ -266,6 +283,6 @@ pub(super) async fn review_event_handler(
         "muted_rule_id": review_result.muted_rule_id,
         "vector_anchor_added": anchor_added,
         "topic_updated": topic_updated,
-        "event": updated_event,
+        "event": updated_event.map(event_to_json),
     })))
 }

@@ -1,5 +1,5 @@
 use prompt_firewall::api::{create_router, AppState};
-use prompt_firewall::config::Config;
+use prompt_firewall::config::{Config, RuntimeConfigStore};
 use prompt_firewall::db::Database;
 use prompt_firewall::engine::blacklist::BlacklistEngine;
 use prompt_firewall::engine::classifier::{OnnxPromptClassifier, PromptClassifier};
@@ -100,20 +100,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         env_config.db_read_pool_size
     );
 
-    let mut config = env_config.clone();
-    match db.get_settings_map() {
-        Ok(overrides) if !overrides.is_empty() => {
-            config.apply_overrides(&overrides);
-            tracing::info!(
-                "Applied {} persisted runtime setting override(s) from database",
-                overrides.len()
-            );
-        }
-        Ok(_) => {}
-        Err(e) => {
-            tracing::warn!("Failed reading runtime settings overrides from database: {}", e);
-        }
-    }
+    let runtime_config = Arc::new(RuntimeConfigStore::try_load_from_db(env_config.clone(), &db)?);
+    let config = runtime_config.snapshot();
 
     // 2. Initialize Vector Store & FastEmbed ONNX Model (Pre-warmed at boot)
     let cache_dir = if !config.fastembed_cache_dir.is_empty() {
@@ -212,8 +200,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let pipeline = Arc::new(pipeline);
-    pipeline.update_runtime_config(&config);
+    let pipeline = Arc::new(pipeline.with_runtime_config(runtime_config.clone()));
 
     // 7b. Seed built-in topic packs from JSONL (cached in seed_embedding_cache) and load custom topics
     let topic_seed_path = Path::new(&config.topic_packs_path);
@@ -278,15 +265,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 8. Assemble Application State and Axum Router
-    let state = AppState::new(
+    let state = AppState::new_with_runtime_config(
         db.clone(),
         vector_store,
         blacklist,
         pipeline,
         sse_tx,
         env_config,
-    )
-    .with_effective_config(config.clone());
+        runtime_config,
+    );
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let reaper_handle = if config.event_retention_days > 0 || config.event_max_rows > 0 {

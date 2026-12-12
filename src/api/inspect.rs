@@ -1,11 +1,11 @@
 use super::{ApiResult, AppState, api_err, event_to_json};
-use crate::auth::{CallerAuth, enforce_data_plane_overrides};
+use crate::auth::{AuthState, CallerAuth, enforce_data_plane_overrides};
 use crate::models::{
     InspectRequest, InspectResponse, OutputInspectRequest, OutputInspectResponse,
 };
 use axum::{
     Extension, Json,
-    extract::State,
+    extract::{FromRef, State},
     http::{HeaderMap, StatusCode, header},
     response::{
         IntoResponse, Response,
@@ -32,8 +32,9 @@ pub(super) async fn inspect_handler(
     }
 
     let caller_auth = caller.map(|c| c.0).unwrap_or_default();
+    let auth_state = AuthState::from_ref(&state);
     req.dlp_mode = enforce_data_plane_overrides(
-        &state,
+        &auth_state,
         caller_auth,
         req.profile.as_deref(),
         req.dlp_mode,
@@ -57,8 +58,9 @@ pub(super) async fn inspect_output_handler(
     }
 
     let caller_auth = caller.map(|c| c.0).unwrap_or_default();
+    let auth_state = AuthState::from_ref(&state);
     req.dlp_mode = enforce_data_plane_overrides(
-        &state,
+        &auth_state,
         caller_auth,
         req.profile.as_deref(),
         req.dlp_mode,
@@ -77,8 +79,9 @@ pub(super) async fn metrics_prometheus_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
+    let auth_state = AuthState::from_ref(&state);
     if !state.config.metrics_allow_unauthenticated
-        && let Err(auth_err) = crate::auth::is_admin_authorized(&state, &headers)
+        && let Err(auth_err) = crate::auth::is_admin_authorized(&auth_state, &headers)
     {
         return auth_err.into_response();
     }
@@ -112,8 +115,7 @@ pub(super) async fn readyz_handler(
         .await
         .unwrap_or(false);
     let model_warmed = state.vector_store.model_warmed();
-    let (pipeline_clf_enabled, classifier_warmed) = state.pipeline.classifier_status();
-    let classifier_enabled = state.current_config().enable_classifier || pipeline_clf_enabled;
+    let (classifier_enabled, classifier_warmed) = state.pipeline.classifier_status();
     let ready = db_ok && model_warmed && (!classifier_enabled || classifier_warmed);
 
     let status = if ready {
@@ -151,8 +153,7 @@ pub(super) async fn health_handler(
 
     let model_warmed = state.vector_store.model_warmed();
     let vector_count = state.vector_store.vector_count();
-    let (pipeline_clf_enabled, classifier_warmed) = state.pipeline.classifier_status();
-    let classifier_enabled = state.current_config().enable_classifier || pipeline_clf_enabled;
+    let (classifier_enabled, classifier_warmed) = state.pipeline.classifier_status();
 
     let status = if db_ok && model_warmed {
         StatusCode::OK

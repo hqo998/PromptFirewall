@@ -212,7 +212,24 @@ async fn test_profiles_crud_and_activation() {
     let resp_del_def = app.clone().oneshot(req_del_def).await.unwrap();
     assert_eq!(resp_del_def.status(), StatusCode::BAD_REQUEST);
 
-    // 5. Delete custom profile succeeds
+    // 5. Active custom profile cannot be deleted while active (returns 400)
+    let req_del_active = Request::builder()
+        .method("DELETE")
+        .uri("/api/profiles/profile-custom-qa")
+        .body(Body::empty())
+        .unwrap();
+    let resp_del_active = app.clone().oneshot(req_del_active).await.unwrap();
+    assert_eq!(resp_del_active.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Re-activate default, then delete custom profile succeeds
+    let req_react = Request::builder()
+        .method("POST")
+        .uri("/api/profiles/default/activate")
+        .body(Body::empty())
+        .unwrap();
+    let resp_react = app.clone().oneshot(req_react).await.unwrap();
+    assert_eq!(resp_react.status(), StatusCode::OK);
+
     let req_del_custom = Request::builder()
         .method("DELETE")
         .uri("/api/profiles/profile-custom-qa")
@@ -255,6 +272,21 @@ async fn test_corpus_management_endpoints() {
     let add_bytes = to_bytes(resp_add.into_body(), usize::MAX).await.unwrap();
     let add_body: Value = serde_json::from_slice(&add_bytes).unwrap();
     let entry_id = add_body["id"].as_str().unwrap().to_string();
+
+    // 2b. Invalid polarity returns 400
+    let bad_polarity = json!({
+        "text": "some test entry",
+        "category": "command_injection",
+        "polarity": "invalid_polarity"
+    });
+    let req_bad_pol = Request::builder()
+        .method("POST")
+        .uri("/api/corpus")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(bad_polarity.to_string()))
+        .unwrap();
+    let resp_bad_pol = app.clone().oneshot(req_bad_pol).await.unwrap();
+    assert_eq!(resp_bad_pol.status(), StatusCode::BAD_REQUEST);
 
     // 3. Delete added entry
     let req_del = Request::builder()

@@ -1,5 +1,7 @@
-use crate::api::AppState;
-use crate::rate_limit::{PeerIp, is_trusted_proxy};
+use crate::config::RuntimeConfigStore;
+use crate::db::Database;
+use crate::ingress::{IngressTrust, PeerIp};
+use crate::telemetry::Telemetry;
 use axum::{
     Extension, Json,
     extract::{Request, State},
@@ -188,28 +190,29 @@ pub fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn has_valid_admin_cookie(state: &AppState, headers: &HeaderMap) -> bool {
-    extract_cookie_value(headers, ADMIN_SESSION_COOKIE)
-        .is_some_and(|tok| state.session_signer.verify_token(&tok))
+#[derive(Clone)]
+pub struct AuthState {
+    pub ingress: Arc<IngressTrust>,
+    pub runtime_config: Arc<RuntimeConfigStore>,
+    pub session_signer: Arc<SessionSigner>,
+    pub db: Database,
+    pub telemetry: Arc<Telemetry>,
 }
 
-pub(crate) fn request_is_https(
-    peer_ip: Option<std::net::IpAddr>,
-    headers: &HeaderMap,
-    trusted_proxies: &[String],
-) -> bool {
-    is_trusted_proxy(peer_ip, trusted_proxies)
-        && headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+fn has_valid_admin_cookie(state: &AuthState, headers: &HeaderMap) -> bool {
+    extract_cookie_value(headers, ADMIN_SESSION_COOKIE)
+        .is_some_and(|tok| state.session_signer.verify_token(&tok))
 }
 
 fn auth_err(status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     (status, Json(json!({ "error": msg })))
 }
 
-fn auth_fail(state: &AppState, status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
+fn auth_fail(
+    state: &AuthState,
+    status: StatusCode,
+    msg: &str,
+) -> (StatusCode, Json<serde_json::Value>) {
     state.telemetry.inc_auth_failure();
     auth_err(status, msg)
 }
@@ -224,11 +227,12 @@ pub enum AdminAuthKind {
 /// Shared admin-tier authorization check for `/api/*`, `/v1/corpus`, and authenticated `/metrics`.
 /// Returns the winning `AdminAuthKind` so callers know whether cookie-based CSRF checks apply.
 pub fn is_admin_authorized(
-    state: &AppState,
+    state: &AuthState,
     headers: &HeaderMap,
 ) -> Result<AdminAuthKind, (StatusCode, Json<serde_json::Value>)> {
-    let api_key = state.config.firewall_api_key.as_deref();
-    let admin_key = state.config.firewall_admin_key.as_deref();
+    let boot = state.runtime_config.boot_defaults();
+    let api_key = boot.firewall_api_key.as_deref();
+    let admin_key = boot.firewall_admin_key.as_deref();
 
     if api_key.is_none() && admin_key.is_none() {
         return Ok(AdminAuthKind::Unauthenticated);
@@ -286,12 +290,13 @@ impl Default for CallerAuth {
 /// Protects data-plane endpoints (`/v1/inspect*`, `/v1/chat/completions`, `/v1/models`, `/v1/health`).
 /// Accepts `FIREWALL_API_KEY`, `FIREWALL_ADMIN_KEY`, or a valid `pf_admin_session` cookie.
 pub async fn data_plane_auth_middleware(
-    State(state): State<AppState>,
+    State(state): State<AuthState>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let api_key = state.config.firewall_api_key.as_deref();
-    let admin_key = state.config.firewall_admin_key.as_deref();
+    let boot = state.runtime_config.boot_defaults();
+    let api_key = boot.firewall_api_key.as_deref();
+    let admin_key = boot.firewall_admin_key.as_deref();
 
     if api_key.is_none() && admin_key.is_none() {
         req.extensions_mut().insert(CallerAuth {
@@ -301,16 +306,10 @@ pub async fn data_plane_auth_middleware(
         return Ok(next.run(req).await);
     }
 
+    let peer_ip = req.extensions().get::<PeerIp>().and_then(|p| p.0);
     let headers = req.headers();
     let method = req.method().clone();
-    if admin_key.is_some() && has_valid_admin_cookie(&state, headers) {
-        verify_cookie_csrf(&state, &method, headers)?;
-        req.extensions_mut().insert(CallerAuth {
-            is_admin: true,
-            auth_enabled: true,
-        });
-        return Ok(next.run(req).await);
-    }
+    // Explicit Bearer credentials take precedence over ambient session cookies.
     if let Some(token) = extract_bearer_token(headers) {
         if admin_key.is_some_and(|k| constant_time_eq(token, k)) {
             req.extensions_mut().insert(CallerAuth {
@@ -327,6 +326,15 @@ pub async fn data_plane_auth_middleware(
             return Ok(next.run(req).await);
         }
     }
+    if admin_key.is_some() && has_valid_admin_cookie(&state, headers) {
+        let is_https = boot.cookie_secure || state.ingress.request_is_https(peer_ip, headers);
+        verify_cookie_csrf(&state, &method, headers, is_https)?;
+        req.extensions_mut().insert(CallerAuth {
+            is_admin: true,
+            auth_enabled: true,
+        });
+        return Ok(next.run(req).await);
+    }
 
     Err(auth_fail(
         &state,
@@ -336,16 +344,22 @@ pub async fn data_plane_auth_middleware(
 }
 
 /// Enforce monotonic security posture on data-plane requests when auth is enabled.
-/// Non-admin callers cannot select `guards_off`, set `skip_judge=true`, or weaken DLP below
-/// the active profile.
+/// Non-admin callers cannot override the active profile, set `skip_judge=true`, or weaken DLP
+/// below the active profile.
 pub async fn enforce_data_plane_overrides(
-    state: &AppState,
+    state: &AuthState,
     caller: CallerAuth,
     requested_profile: Option<&str>,
     requested_dlp: Option<crate::models::DlpMode>,
     skip_judge: bool,
 ) -> Result<Option<crate::models::DlpMode>, (StatusCode, Json<serde_json::Value>)> {
-    if !caller.auth_enabled || caller.is_admin || state.config.allow_data_plane_profile_override {
+    if !caller.auth_enabled
+        || caller.is_admin
+        || state
+            .runtime_config
+            .boot_defaults()
+            .allow_data_plane_profile_override
+    {
         return Ok(requested_dlp);
     }
 
@@ -357,43 +371,27 @@ pub async fn enforce_data_plane_overrides(
         ));
     }
 
-    if let Some(prof_name) = requested_profile {
-        let norm = prof_name.trim().to_ascii_lowercase();
-        if norm == "guards_off" || norm == "profile-guards-off" {
-            return Err(auth_fail(
-                state,
-                StatusCode::FORBIDDEN,
-                "Forbidden: Non-admin callers cannot select guards_off profile",
-            ));
-        }
+    if requested_profile
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(auth_fail(
+            state,
+            StatusCode::FORBIDDEN,
+            "Forbidden: Non-admin callers cannot override profile",
+        ));
     }
 
     let db = state.db.clone();
-    let req_prof = requested_profile.map(str::to_string);
-    let (active_prof, resolved_prof) = tokio::task::spawn_blocking(move || {
-        let active = db
-            .get_active_profile()
-            .unwrap_or_else(|_| crate::models::RiskProfile::default_preset());
-        let resolved = req_prof
-            .as_deref()
-            .and_then(|p| db.get_profile(p).ok().flatten())
-            .unwrap_or_else(|| active.clone());
-        (active, resolved)
+    let active_prof = tokio::task::spawn_blocking(move || {
+        db.get_active_profile()
+            .unwrap_or_else(|_| crate::models::RiskProfile::default_preset())
     })
     .await
     .map_err(|_| auth_err(StatusCode::INTERNAL_SERVER_ERROR, "Profile lookup failed"))?;
 
-    if resolved_prof.is_guards_off() {
-        return Err(auth_fail(
-            state,
-            StatusCode::FORBIDDEN,
-            "Forbidden: Non-admin callers cannot select a guards_off profile",
-        ));
-    }
-
-    let floor_dlp = active_prof.dlp_mode.max_strictness(resolved_prof.dlp_mode);
     if let Some(req_dlp) = requested_dlp {
-        if req_dlp.rank() < floor_dlp.rank() {
+        if req_dlp.rank() < active_prof.dlp_mode.rank() {
             return Err(auth_fail(
                 state,
                 StatusCode::FORBIDDEN,
@@ -403,17 +401,14 @@ pub async fn enforce_data_plane_overrides(
         return Ok(Some(req_dlp));
     }
 
-    if resolved_prof.dlp_mode.rank() < active_prof.dlp_mode.rank() {
-        return Ok(Some(active_prof.dlp_mode));
-    }
-
     Ok(None)
 }
 
 fn verify_cookie_csrf(
-    state: &AppState,
+    state: &AuthState,
     method: &axum::http::Method,
     headers: &HeaderMap,
+    is_https: bool,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if matches!(
         *method,
@@ -465,6 +460,9 @@ fn verify_cookie_csrf(
             .and_then(|v| v.to_str().ok())
             .map(str::trim);
         let matches_host = host.is_some_and(|h| {
+            if is_https && parsed_origin.scheme() != "https" {
+                return false;
+            }
             if let Ok(host_url) = reqwest::Url::parse(&format!("{}://{}", parsed_origin.scheme(), h))
             {
                 host_url.host_str().is_some_and(|hh| {
@@ -477,7 +475,8 @@ fn verify_cookie_csrf(
             }
         });
         let matches_cors = state
-            .config
+            .runtime_config
+            .boot_defaults()
             .cors_allowed_origins
             .iter()
             .any(|allowed| allowed.trim().eq_ignore_ascii_case(origin_trimmed));
@@ -503,27 +502,30 @@ fn verify_cookie_csrf(
 /// Protects control-plane endpoints (`/api/*`, `/v1/corpus`).
 /// Requires `FIREWALL_ADMIN_KEY` (Bearer or signed `pf_admin_session` cookie) when auth is enabled.
 pub async fn admin_auth_middleware(
-    State(state): State<AppState>,
+    State(state): State<AuthState>,
     req: Request,
     next: Next,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let auth_kind = is_admin_authorized(&state, req.headers())?;
     if auth_kind == AdminAuthKind::Cookie {
-        verify_cookie_csrf(&state, req.method(), req.headers())?;
+        let peer_ip = req.extensions().get::<PeerIp>().and_then(|p| p.0);
+        let is_https = state.runtime_config.boot_defaults().cookie_secure
+            || state.ingress.request_is_https(peer_ip, req.headers());
+        verify_cookie_csrf(&state, req.method(), req.headers(), is_https)?;
     }
     Ok(next.run(req).await)
 }
 
 pub async fn session_status_handler(
-    State(state): State<AppState>,
+    State(state): State<AuthState>,
     headers: HeaderMap,
 ) -> Json<serde_json::Value> {
-    let auth_required =
-        state.config.firewall_api_key.is_some() || state.config.firewall_admin_key.is_some();
-    let admin_configured = state.config.firewall_admin_key.is_some();
+    let boot = state.runtime_config.boot_defaults();
+    let auth_required = boot.firewall_api_key.is_some() || boot.firewall_admin_key.is_some();
+    let admin_configured = boot.firewall_admin_key.is_some();
     let authenticated = if !auth_required {
         true
-    } else if let Some(expected_admin) = state.config.firewall_admin_key.as_deref() {
+    } else if let Some(expected_admin) = boot.firewall_admin_key.as_deref() {
         has_valid_admin_cookie(&state, &headers)
             || extract_bearer_token(&headers)
                 .is_some_and(|tok| constant_time_eq(tok, expected_admin))
@@ -544,13 +546,13 @@ pub struct LoginPayload {
 }
 
 pub async fn login_handler(
-    State(state): State<AppState>,
+    State(state): State<AuthState>,
     peer_ip: Option<Extension<PeerIp>>,
     headers: HeaderMap,
     Json(payload): Json<LoginPayload>,
 ) -> Response {
-    let auth_required =
-        state.config.firewall_api_key.is_some() || state.config.firewall_admin_key.is_some();
+    let boot = state.runtime_config.boot_defaults();
+    let auth_required = boot.firewall_api_key.is_some() || boot.firewall_admin_key.is_some();
     if !auth_required {
         return (
             StatusCode::OK,
@@ -559,7 +561,7 @@ pub async fn login_handler(
             .into_response();
     }
 
-    let Some(expected_admin) = state.config.firewall_admin_key.as_deref() else {
+    let Some(expected_admin) = boot.firewall_admin_key.as_deref() else {
         return auth_fail(
             &state,
             StatusCode::FORBIDDEN,
@@ -572,11 +574,9 @@ pub async fn login_handler(
         return auth_fail(&state, StatusCode::UNAUTHORIZED, "Invalid admin key").into_response();
     }
 
-    let is_https = request_is_https(
-        peer_ip.and_then(|e| e.0.0),
-        &headers,
-        &state.config.trusted_proxies,
-    );
+    let is_https = state
+        .ingress
+        .request_is_https(peer_ip.and_then(|e| e.0.0), &headers);
     let cookie_header = match state.session_signer.build_session_cookie(is_https) {
         Ok(c) => c,
         Err(_) => {
@@ -596,21 +596,25 @@ pub async fn login_handler(
 }
 
 pub async fn logout_handler(
-    State(state): State<AppState>,
+    State(state): State<AuthState>,
     peer_ip: Option<Extension<PeerIp>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(err) = verify_cookie_csrf(&state, &axum::http::Method::POST, &headers) {
+    let peer_ip_val = peer_ip.and_then(|e| e.0.0);
+    let is_https_for_csrf = state.runtime_config.boot_defaults().cookie_secure
+        || state.ingress.request_is_https(peer_ip_val, &headers);
+    if let Err(err) = verify_cookie_csrf(
+        &state,
+        &axum::http::Method::POST,
+        &headers,
+        is_https_for_csrf,
+    ) {
         return err.into_response();
     }
     if let Some(token) = extract_cookie_value(&headers, ADMIN_SESSION_COOKIE) {
         state.session_signer.revoke_token(&token);
     }
-    let is_https = request_is_https(
-        peer_ip.and_then(|e| e.0.0),
-        &headers,
-        &state.config.trusted_proxies,
-    );
+    let is_https = state.ingress.request_is_https(peer_ip_val, &headers);
     let clear_header = state.session_signer.build_clear_cookie(is_https);
     (
         StatusCode::OK,
@@ -618,4 +622,106 @@ pub async fn logout_handler(
         Json(json!({ "authenticated": false })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use axum::{Router, body::Body, routing::post};
+    use tower::ServiceExt;
+
+    fn test_auth_state(cookie_secure: bool) -> AuthState {
+        let cfg = Config {
+            database_path: ":memory:".to_string(),
+            firewall_api_key: Some("dp-secret".to_string()),
+            firewall_admin_key: Some("admin-secret".to_string()),
+            cookie_secure,
+            ..Config::default()
+        };
+        let runtime_config = Arc::new(RuntimeConfigStore::try_from_config(cfg.clone()).unwrap());
+        let db = Database::new(":memory:").unwrap();
+        AuthState {
+            ingress: Arc::new(IngressTrust::new(&cfg.trusted_proxies)),
+            runtime_config,
+            session_signer: Arc::new(SessionSigner::new(None, 3600, cookie_secure)),
+            db,
+            telemetry: Arc::new(Telemetry::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_data_plane_auth_prefers_bearer_over_ambient_cookie() {
+        let auth_state = test_auth_state(false);
+        let session_cookie = auth_state.session_signer.build_session_cookie(false).unwrap();
+        let cookie_pair = session_cookie.split(';').next().unwrap().to_string();
+
+        let app = Router::new()
+            .route(
+                "/v1/check",
+                post(|Extension(caller): Extension<CallerAuth>| async move {
+                    Json(json!({ "is_admin": caller.is_admin, "auth_enabled": caller.auth_enabled }))
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                auth_state,
+                data_plane_auth_middleware,
+            ));
+
+        // 1. Valid admin Bearer + ambient cookie without Origin/Sec-Fetch-Site succeeds (no CSRF 403)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/check")
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["is_admin"], true);
+
+        // 2. Valid data-plane Bearer + ambient admin cookie stays non-admin
+        let dp_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/check")
+                    .header(header::AUTHORIZATION, "Bearer dp-secret")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dp_resp.status(), StatusCode::OK);
+        let dp_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dp_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dp_body["is_admin"], false);
+    }
+
+    #[test]
+    fn test_verify_cookie_csrf_rejects_http_origin_on_https_request() {
+        let auth_state = test_auth_state(true);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "app.example.com".parse().unwrap());
+        headers.insert(header::ORIGIN, "http://app.example.com".parse().unwrap());
+        let err = verify_cookie_csrf(&auth_state, &axum::http::Method::POST, &headers, true)
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
 }
