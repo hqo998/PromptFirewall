@@ -134,7 +134,7 @@ impl InspectionPipeline {
         let output_dlp_already_clean = run_dlp
             && !has_dlp
             && !profile.muted_rule_ids.iter().any(|r| r.starts_with("DLP-"));
-        let (stored_raw, stored_norm) = Self::format_stored_prompt_pair(
+        let (stored_raw, stored_norm) = crate::privacy::format_stored_prompt_pair(
             runtime_cfg.prompt_storage_mode,
             base_text,
             base_text,
@@ -194,7 +194,7 @@ impl InspectionPipeline {
         latency_ms: f64,
     ) {
         let runtime_cfg = self.current_runtime_cfg();
-        let (stored_raw, stored_norm) = Self::format_stored_prompt_pair(
+        let (stored_raw, stored_norm) = crate::privacy::format_stored_prompt_pair(
             runtime_cfg.prompt_storage_mode,
             &redacted_text,
             &redacted_text,
@@ -216,6 +216,54 @@ impl InspectionPipeline {
             ThreatCategory::PiiSecrets,
             "output".to_string(),
             signals,
+            Vec::new(),
+            vec!["output_stream_guard".to_string()],
+            true,
+            None,
+            profile.name.clone(),
+            latency_ms,
+        );
+        self.persist_and_broadcast(&event).await;
+    }
+
+    /// Persist and broadcast an explicit blocked output event (e.g. SSE line or slot overflow)
+    /// without re-running `inspect_output` on synthetic reason text.
+    pub async fn record_output_block_event(
+        &self,
+        reason_text: String,
+        profile: &RiskProfile,
+        category: ThreatCategory,
+        rule_id: &str,
+        matched_text: &str,
+        latency_ms: f64,
+    ) {
+        let runtime_cfg = self.current_runtime_cfg();
+        let (stored_raw, stored_norm) = crate::privacy::format_stored_prompt_pair(
+            runtime_cfg.prompt_storage_mode,
+            &reason_text,
+            &reason_text,
+            profile,
+            false,
+            false,
+        );
+        let signal = MatchedSignal {
+            source: "output_stream_guard".to_string(),
+            rule_id: rule_id.to_string(),
+            category,
+            severity: 1.0,
+            weighted_score: 1.0,
+            matched_excerpt: matched_text.to_string(),
+            description: reason_text,
+        };
+        let event = Self::build_security_event(
+            stored_raw,
+            stored_norm,
+            Verdict::Blocked,
+            1.0,
+            1.0,
+            category,
+            "output".to_string(),
+            vec![signal],
             Vec::new(),
             vec!["output_stream_guard".to_string()],
             true,

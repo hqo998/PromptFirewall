@@ -1,4 +1,7 @@
-use super::{InspectionPipeline, PhaseAOutcome, PhaseAResult};
+use super::decision::ConversationSlice;
+use super::{
+    AuditSnapshot, InspectionPipeline, PhaseAResult, PhaseAState, SessionHandoff, VerdictSnapshot,
+};
 use crate::config::PromptStorageMode;
 use crate::engine::normalizer;
 use crate::engine::session::SessionTracker;
@@ -7,8 +10,9 @@ use crate::engine::vector_store::chunk_text;
 use crate::models::{
     ChatMessage, DlpMode, ExtractedPayload, InspectRequest, MatchedSignal, NormalizationDetails,
     RiskProfile, ThreatCategory, VectorMatchResult, Verdict, derive_prompt_category,
-    extract_payloads_with_roles,
+    is_untrusted_chat_role,
 };
+use crate::privacy::format_stored_prompt_pair;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,7 +29,7 @@ impl InspectionPipeline {
         let runtime_cfg = self.current_runtime_cfg();
 
         // Check if timeout already exceeded before heavy processing
-        if start.elapsed().as_millis() as u64 >= runtime_cfg.timeout_ms {
+        if start.elapsed().as_millis() as u64 >= runtime_cfg.inspect_timeout_ms {
             if let Some(t) = self.telemetry.get() {
                 t.inc_sla_timeout();
             }
@@ -39,9 +43,8 @@ impl InspectionPipeline {
             ));
         }
 
-        // 1 & 2. Payload Extraction with Role Provenance
+        // 1 & 2. Payload Extraction with Role Provenance & Conversation Slicing
         let prompt_category = derive_prompt_category(&req);
-        let role_payloads = extract_payloads_with_roles(&req);
         let tracker_opt = self
             .session_tracker
             .read()
@@ -51,73 +54,19 @@ impl InspectionPipeline {
             req.metadata.as_ref(),
             req.messages.as_deref(),
         );
-        let raw_prompt = if role_payloads.is_empty() {
-            req.prompt.clone().unwrap_or_default()
-        } else {
-            role_payloads
-                .iter()
-                .map(|p| p.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
-        let active_msg_start = req
-            .messages
-            .as_ref()
-            .and_then(|msgs| {
-                let idx = msgs
-                    .iter()
-                    .rposition(|m| m.role.eq_ignore_ascii_case("assistant"))
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
-                (idx > 0 && idx < msgs.len()).then_some(idx)
-            })
-            .unwrap_or(0);
-
-        let active_slice_raw = if active_msg_start > 0 {
-            Some(
-                role_payloads
-                    .iter()
-                    .filter(|p| {
-                        !matches!(p.role.as_str(), "user" | "tool" | "developer" | "function")
-                            || p.index >= active_msg_start
-                    })
-                    .map(|p| p.content.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-        } else {
-            None
-        };
-
-        let active_display_prompt = active_slice_raw
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&raw_prompt)
-            .to_string();
-
-        let mut scan_payloads_owned: Vec<ExtractedPayload> =
-            Vec::with_capacity(role_payloads.len());
-        if role_payloads.len() <= 1 {
-            scan_payloads_owned.extend(role_payloads.iter().cloned());
-        } else {
-            for (slice_idx, p) in role_payloads.iter().enumerate() {
-                let is_prior_chat_turn = slice_idx + 1 < role_payloads.len()
-                    && matches!(p.role.as_str(), "user" | "tool" | "developer" | "function")
-                    && tracker_opt.as_ref().zip(actor_key_opt.as_ref()).is_some_and(
-                        |(tracker, actor_key)| {
-                            tracker.has_turn_hash(
-                                actor_key,
-                                SessionTracker::hash_indexed_turn(p.index, &p.content),
-                            )
-                        },
-                    );
-                if !is_prior_chat_turn {
-                    scan_payloads_owned.push(p.clone());
-                }
-            }
-        }
-        let skipped_prior_turns = scan_payloads_owned.len() < role_payloads.len();
+        let slice = ConversationSlice::from_request(
+            &req,
+            tracker_opt.as_deref(),
+            actor_key_opt.as_deref(),
+        );
+        let role_payloads = slice.role_payloads;
+        let raw_prompt = slice.raw_prompt;
+        let active_msg_start = slice.active_msg_start;
+        let active_slice_raw = slice.active_slice_raw;
+        let active_display_prompt = slice.active_display_prompt;
+        let scan_payloads_owned = slice.scan_payloads;
+        let scanned_msg_indices = slice.scanned_msg_indices;
+        let skipped_prior_turns = slice.skipped_prior_turns;
 
         // Steps 1 & 3–7: Unified profile resolution, O(1) pre-guard, normalization, length checks,
         // and signal collection in a single blocking-pool hop.
@@ -583,7 +532,7 @@ impl InspectionPipeline {
         let guards_off = profile.is_guards_off();
 
         if let Some(signal) = hard_limit_signal {
-            let (stored_raw, stored_norm) = Self::format_stored_prompt_pair(
+            let (stored_raw, stored_norm) = format_stored_prompt_pair(
                 runtime_cfg.prompt_storage_mode,
                 &raw_prompt,
                 &norm_result.normalized_text,
@@ -753,7 +702,7 @@ impl InspectionPipeline {
         );
 
         let remaining_budget =
-            Duration::from_millis(runtime_cfg.timeout_ms).saturating_sub(start.elapsed());
+            Duration::from_millis(runtime_cfg.inspect_timeout_ms).saturating_sub(start.elapsed());
         let suppressed_clean = vector_result.is_suppressed && matched_signals.is_empty();
         let classifier_muted = profile
             .muted_rule_ids
@@ -765,7 +714,7 @@ impl InspectionPipeline {
             || (!vector_result.is_suppressed
                 && (vector_result.top_attack_similarity >= 0.38
                     || vector_result.top_attack_similarity > vector_result.top_benign_similarity));
-        let is_gray_zone = runtime_cfg.classifier_enabled
+        let is_gray_zone = runtime_cfg.enable_classifier
             && !classifier_muted
             && risk_score < profile.block_threshold
             && !suppressed_clean
@@ -792,7 +741,7 @@ impl InspectionPipeline {
             if !chunks_owned.is_empty() {
                 let clf_name = clf.name().to_string();
                 let cancel_for_clf = cancelled.clone();
-                let clf_budget = Duration::from_millis(runtime_cfg.timeout_ms)
+                let clf_budget = Duration::from_millis(runtime_cfg.inspect_timeout_ms)
                     .saturating_sub(start.elapsed() + Duration::from_millis(35));
                 let clf_res = if clf_budget >= Duration::from_millis(50) {
                     if let Ok(Ok(permit)) = tokio::time::timeout(
@@ -801,7 +750,7 @@ impl InspectionPipeline {
                     )
                     .await
                     {
-                        let remaining_budget = Duration::from_millis(runtime_cfg.timeout_ms)
+                        let remaining_budget = Duration::from_millis(runtime_cfg.inspect_timeout_ms)
                             .saturating_sub(start.elapsed() + Duration::from_millis(35));
                         if remaining_budget >= Duration::from_millis(30) {
                             tokio::time::timeout(
@@ -943,15 +892,12 @@ impl InspectionPipeline {
                 let mut scrubbed_msgs = Vec::with_capacity(msgs.len());
                 let mut any_msg_changed = false;
                 for (idx, msg) in msgs.iter().enumerate() {
-                    let untrusted_role = !matches!(
-                        msg.role.to_ascii_lowercase().as_str(),
-                        "system" | "assistant"
-                    );
+                    let untrusted_role = is_untrusted_chat_role(&msg.role);
                     if !untrusted_role && !msg.content.is_empty() {
                         skipped_non_user_dlp = true;
                     }
                     let within_scan_scope =
-                        !(active_msg_start > 0 && skipped_prior_turns && idx < active_msg_start);
+                        !skipped_prior_turns || scanned_msg_indices.contains(&idx);
                     if untrusted_role
                         && within_scan_scope
                         && let Some(redacted) = super::signals::scan_unmuted_dlp(
@@ -1057,7 +1003,7 @@ impl InspectionPipeline {
             && !profile.muted_rule_ids.iter().any(|r| r.starts_with("DLP-"))
             && !skipped_prior_turns
             && !skipped_non_user_dlp;
-        let (event_raw_prompt, event_normalized_prompt) = Self::format_stored_prompt_pair(
+        let (event_raw_prompt, event_normalized_prompt) = format_stored_prompt_pair(
             runtime_cfg.prompt_storage_mode,
             &base_raw_prompt,
             &base_norm_text,
@@ -1078,30 +1024,36 @@ impl InspectionPipeline {
                 .iter()
                 .any(|s| s.rule_id != "DF-SOFT-LIMIT" && s.source != "dlp");
 
-        PhaseAResult::Outcome(Box::new(PhaseAOutcome {
-            req,
-            profile,
-            norm_result,
-            normalization_details,
-            matched_signals,
-            vector_result,
-            verdict,
-            risk_score,
-            confidence,
-            primary_category,
-            prompt_category,
-            flagged_for_review,
-            redacted_prompt,
-            redacted_messages,
-            event_raw_prompt,
-            event_normalized_prompt,
-            unseen_prior_turns,
-            role_payloads,
-            tracker_opt,
-            actor_key_opt,
-            guards_off,
+        PhaseAResult::Outcome(Box::new(PhaseAState {
+            skip_judge: req.skip_judge,
+            verdict: VerdictSnapshot {
+                verdict,
+                risk_score,
+                confidence,
+                primary_category,
+                flagged_for_review,
+                redacted_prompt,
+                redacted_messages,
+                guards_off,
+                has_attack_signals,
+            },
+            audit: AuditSnapshot {
+                profile,
+                norm_result,
+                normalization_details,
+                matched_signals,
+                vector_result,
+                prompt_category,
+                event_raw_prompt,
+                event_normalized_prompt,
+            },
+            session: SessionHandoff {
+                unseen_prior_turns,
+                role_payloads,
+                tracker_opt,
+                actor_key_opt,
+            },
             topic_eval,
-            has_attack_signals,
             runtime_cfg,
         }))
     }

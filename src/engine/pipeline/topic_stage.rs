@@ -175,19 +175,23 @@ impl InspectionPipeline {
                 let custom_msg = self
                     .topic_index
                     .get_topic(&top_res.topic_id)
-                    .and_then(|t| t.refusal_message)
-                    .filter(|s| !s.trim().is_empty());
+                    .and_then(|t| t.refusal_message);
                 blocked_category = Some(ThreatCategory::RestrictedTopic);
                 blocked_score = top_res.similarity;
-                refusal_message = Some(
-                    custom_msg.unwrap_or_else(|| profile.topic_policy.restricted_message.clone()),
-                );
+                refusal_message = Some(profile.topic_policy.resolve_refusal_message(
+                    ThreatCategory::RestrictedTopic,
+                    custom_msg.as_deref(),
+                ));
             } else if let Some(ref off) = topic_eval.off_topic_detail
                 && off.action == TopicAction::Block
             {
                 blocked_category = Some(ThreatCategory::OffTopic);
                 blocked_score = (1.0 - off.similarity).clamp(0.70, 0.95);
-                refusal_message = Some(profile.topic_policy.off_topic_message.clone());
+                refusal_message = Some(
+                    profile
+                        .topic_policy
+                        .resolve_refusal_message(ThreatCategory::OffTopic, None),
+                );
             }
         }
 

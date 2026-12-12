@@ -1,18 +1,19 @@
-use crate::config::PromptStorageMode;
+use crate::config::{Config, PromptStorageMode, RuntimeConfigStore};
 use crate::db::Database;
 use crate::engine::blacklist::BlacklistEngine;
 use crate::engine::classifier::PromptClassifier;
-use crate::engine::dlp;
 use crate::engine::normalizer;
 use crate::engine::session::SessionTracker;
 use crate::engine::topic_judge::TopicJudge;
 use crate::engine::topics::{TopicEvalResult, TopicIndex};
-use crate::engine::vector_store::{VectorStore, sha256_hex};
+use crate::engine::vector_store::VectorStore;
 use crate::models::{
     ChatMessage, DlpMode, ExtractedPayload, InspectRequest, InspectResponse, MatchedSignal,
     NormalizationDetails, RiskProfile, SecurityEvent, ThreatCategory, TopicMatchDetail, TopicScope,
     VectorMatch, VectorMatchResult, Verdict, derive_prompt_category, extract_payloads_with_roles,
+    is_chat_message_payload,
 };
+use crate::privacy::format_stored_prompt_pair;
 use chrono::Utc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,6 +22,7 @@ use tokio::sync::broadcast::Sender;
 use tokio::time::Duration;
 use uuid::Uuid;
 
+mod decision;
 mod output;
 mod phase_a;
 mod signals;
@@ -28,45 +30,47 @@ mod topic_stage;
 
 const MAX_CONCURRENT_CLASSIFIER_JOBS: usize = 4;
 
-#[derive(Debug, Clone)]
-pub(super) struct PipelineRuntimeConfig {
-    pub(super) timeout_ms: u64,
-    pub(super) classifier_enabled: bool,
-    pub(super) classifier_threshold: f32,
-    pub(super) classifier_uncertainty_min: f32,
-    pub(super) session_window_secs: u64,
-    pub(super) prompt_storage_mode: PromptStorageMode,
+pub(super) struct VerdictSnapshot {
+    pub(super) verdict: Verdict,
+    pub(super) risk_score: f32,
+    pub(super) confidence: f32,
+    pub(super) primary_category: ThreatCategory,
+    pub(super) flagged_for_review: bool,
+    pub(super) redacted_prompt: Option<String>,
+    pub(super) redacted_messages: Option<Vec<ChatMessage>>,
+    pub(super) guards_off: bool,
+    pub(super) has_attack_signals: bool,
 }
 
-pub(super) struct PhaseAOutcome {
-    pub(super) req: InspectRequest,
+pub(super) struct AuditSnapshot {
     pub(super) profile: RiskProfile,
     pub(super) norm_result: normalizer::NormalizationResult,
     pub(super) normalization_details: NormalizationDetails,
     pub(super) matched_signals: Vec<MatchedSignal>,
     pub(super) vector_result: VectorMatchResult,
-    pub(super) verdict: Verdict,
-    pub(super) risk_score: f32,
-    pub(super) confidence: f32,
-    pub(super) primary_category: ThreatCategory,
     pub(super) prompt_category: String,
-    pub(super) flagged_for_review: bool,
-    pub(super) redacted_prompt: Option<String>,
-    pub(super) redacted_messages: Option<Vec<ChatMessage>>,
     pub(super) event_raw_prompt: String,
     pub(super) event_normalized_prompt: String,
+}
+
+pub(super) struct SessionHandoff {
     pub(super) unseen_prior_turns: Vec<(u64, f32, bool, String)>,
     pub(super) role_payloads: Vec<ExtractedPayload>,
     pub(super) tracker_opt: Option<Arc<SessionTracker>>,
     pub(super) actor_key_opt: Option<String>,
-    pub(super) guards_off: bool,
+}
+
+pub(super) struct PhaseAState {
+    pub(super) skip_judge: bool,
+    pub(super) verdict: VerdictSnapshot,
+    pub(super) audit: AuditSnapshot,
+    pub(super) session: SessionHandoff,
     pub(super) topic_eval: TopicEvalResult,
-    pub(super) has_attack_signals: bool,
-    pub(super) runtime_cfg: PipelineRuntimeConfig,
+    pub(super) runtime_cfg: Config,
 }
 
 pub(super) enum PhaseAResult {
-    Outcome(Box<PhaseAOutcome>),
+    Outcome(Box<PhaseAState>),
     EarlyResponse(Box<InspectResponse>),
 }
 
@@ -86,11 +90,11 @@ pub struct InspectionPipeline {
     pub(super) topic_index: Arc<TopicIndex>,
     pub(super) topic_judge: Arc<TopicJudge>,
     pub(super) classifier: std::sync::RwLock<Option<Arc<dyn PromptClassifier>>>,
+    pub(super) explicit_classifier_cfg: std::sync::RwLock<Option<(f32, f32)>>,
     pub(super) classifier_loading: std::sync::atomic::AtomicBool,
     pub(super) embedding_semaphore: Arc<Semaphore>,
     pub(super) classifier_semaphore: Arc<Semaphore>,
-    pub(super) runtime_cfg: std::sync::RwLock<PipelineRuntimeConfig>,
-    pub(super) full_config: std::sync::RwLock<crate::config::Config>,
+    pub(super) runtime_config: std::sync::RwLock<Arc<RuntimeConfigStore>>,
     pub(super) session_tracker: std::sync::RwLock<Option<Arc<SessionTracker>>>,
     pub(super) sse_tx: Sender<SecurityEvent>,
     pub(super) telemetry: std::sync::OnceLock<Arc<crate::telemetry::Telemetry>>,
@@ -121,7 +125,7 @@ impl InspectionPipeline {
         timeout_ms: u64,
     ) -> Self {
         let embed_permits = vector_store.pool_size().max(1);
-        let init_cfg = crate::config::Config {
+        let init_cfg = Config {
             inspect_timeout_ms: timeout_ms,
             ..Default::default()
         };
@@ -132,18 +136,13 @@ impl InspectionPipeline {
             topic_index: Arc::new(TopicIndex::new()),
             topic_judge: Arc::new(TopicJudge::new()),
             classifier: std::sync::RwLock::new(None),
+            explicit_classifier_cfg: std::sync::RwLock::new(None),
             classifier_loading: std::sync::atomic::AtomicBool::new(false),
             embedding_semaphore: Arc::new(Semaphore::new(embed_permits)),
             classifier_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CLASSIFIER_JOBS)),
-            runtime_cfg: std::sync::RwLock::new(PipelineRuntimeConfig {
-                timeout_ms,
-                classifier_enabled: false,
-                classifier_threshold: 0.70,
-                classifier_uncertainty_min: 0.30,
-                session_window_secs: 300,
-                prompt_storage_mode: PromptStorageMode::default(),
-            }),
-            full_config: std::sync::RwLock::new(init_cfg),
+            runtime_config: std::sync::RwLock::new(Arc::new(
+                RuntimeConfigStore::from_config_infallible(init_cfg),
+            )),
             session_tracker: std::sync::RwLock::new(Some(Arc::new(SessionTracker::default()))),
             sse_tx,
             telemetry: std::sync::OnceLock::new(),
@@ -162,11 +161,36 @@ impl InspectionPipeline {
         &self.vector_store
     }
 
-    pub fn current_full_config(&self) -> crate::config::Config {
-        self.full_config
+    pub fn attach_runtime_config(&self, store: Arc<RuntimeConfigStore>) {
+        if let Some((threshold, uncertainty_min)) = *self
+            .explicit_classifier_cfg
             .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            && !store.snapshot().enable_classifier
+        {
+            store.enable_classifier_override(threshold, uncertainty_min);
+        }
+        if !store.snapshot().enable_session_tracking
+            && let Ok(mut tracker_guard) = self.session_tracker.write()
+        {
+            *tracker_guard = None;
+        }
+        *self
+            .runtime_config
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = store;
+    }
+
+    pub fn with_runtime_config(self, store: Arc<RuntimeConfigStore>) -> Self {
+        self.attach_runtime_config(store);
+        self
+    }
+
+    pub fn current_full_config(&self) -> Config {
+        self.runtime_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
     }
 
     /// Attach a shared lock-free Prometheus telemetry recorder (set by `AppState::new`).
@@ -200,11 +224,14 @@ impl InspectionPipeline {
         if let Ok(mut clf_guard) = self.classifier.write() {
             *clf_guard = Some(classifier);
         }
-        if let Ok(mut guard) = self.runtime_cfg.write() {
-            guard.classifier_enabled = true;
-            guard.classifier_threshold = threshold.clamp(0.0, 1.0);
-            guard.classifier_uncertainty_min = uncertainty_min.clamp(0.0, 1.0);
-        }
+        *self
+            .explicit_classifier_cfg
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some((threshold, uncertainty_min));
+        self.runtime_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .enable_classifier_override(threshold, uncertainty_min);
         self
     }
 
@@ -224,7 +251,7 @@ impl InspectionPipeline {
     }
 
     /// Atomically mark the classifier background loader as started; returns `true` if caller should load.
-    pub fn try_begin_classifier_load(&self) -> bool {
+    fn try_begin_classifier_load(&self) -> bool {
         self.classifier_loading
             .compare_exchange(
                 false,
@@ -236,35 +263,16 @@ impl InspectionPipeline {
     }
 
     /// Clear the classifier background loading flag once initialization finishes.
-    pub fn finish_classifier_load(&self) {
+    fn finish_classifier_load(&self) {
         self.classifier_loading
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
-    /// Live-apply updated SLA timeout, classifier state/thresholds, and session tracking configuration.
-    pub fn update_runtime_config(&self, config: &crate::config::Config) {
-        let prev_window = self
-            .runtime_cfg
-            .read()
-            .map(|c| c.session_window_secs)
-            .unwrap_or(300);
-
-        if let Ok(mut guard) = self.runtime_cfg.write() {
-            guard.timeout_ms = config.inspect_timeout_ms;
-            guard.classifier_enabled = config.enable_classifier;
-            guard.classifier_threshold = config.classifier_threshold.clamp(0.0, 1.0);
-            guard.classifier_uncertainty_min = config.classifier_uncertainty_min.clamp(0.0, 1.0);
-            guard.session_window_secs = config.session_window_secs;
-            guard.prompt_storage_mode = config.prompt_storage_mode;
-        }
-        if let Ok(mut guard) = self.full_config.write() {
-            *guard = config.clone();
-        }
-
+    pub fn sync_session_tracker(&self, prev_window_secs: u64, config: &Config) {
         if let Ok(mut tracker_guard) = self.session_tracker.write() {
             if !config.enable_session_tracking {
                 *tracker_guard = None;
-            } else if tracker_guard.is_none() || prev_window != config.session_window_secs {
+            } else if tracker_guard.is_none() || prev_window_secs != config.session_window_secs {
                 *tracker_guard = Some(Arc::new(SessionTracker::new(
                     config.session_window_secs,
                     4096,
@@ -273,23 +281,79 @@ impl InspectionPipeline {
         }
     }
 
-    pub(super) fn current_runtime_cfg(&self) -> PipelineRuntimeConfig {
-        self.runtime_cfg
+    /// Synchronize session tracker and lazily load the Stage 3 classifier after a live config change.
+    pub fn sync_after_config_change(
+        self: &Arc<Self>,
+        prev_window_secs: u64,
+        effective: &Config,
+    ) {
+        self.sync_session_tracker(prev_window_secs, effective);
+
+        if effective.enable_classifier && !self.has_classifier() && self.try_begin_classifier_load()
+        {
+            struct ClassifierLoadGuard(Arc<InspectionPipeline>);
+            impl Drop for ClassifierLoadGuard {
+                fn drop(&mut self) {
+                    self.0.finish_classifier_load();
+                }
+            }
+
+            let guard = ClassifierLoadGuard(Arc::clone(self));
+            let model_id = effective.classifier_model_id.clone();
+            let model_path = effective.classifier_model_path.clone();
+            let cache_dir = effective.classifier_cache_dir.clone();
+            tokio::spawn(async move {
+                let _load_guard = guard;
+                let load_res = tokio::task::spawn_blocking(move || {
+                    let clf_cache =
+                        (!cache_dir.is_empty()).then(|| std::path::PathBuf::from(&cache_dir));
+                    let clf_local = model_path.as_deref().map(std::path::Path::new);
+                    crate::engine::classifier::OnnxPromptClassifier::from_hf_or_dir(
+                        &model_id,
+                        clf_local,
+                        clf_cache.as_deref(),
+                    )
+                })
+                .await;
+
+                match load_res {
+                    Ok(Ok(clf)) => {
+                        tracing::info!(
+                            "Stage 3 ONNX PromptClassifier loaded and warmed dynamically at runtime"
+                        );
+                        _load_guard.0.set_classifier(Some(Arc::new(clf)));
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            "Runtime initialization of Stage 3 classifier failed: {}",
+                            e
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!("Runtime classifier loader task panicked: {}", e);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Live-apply updated SLA timeout, classifier state/thresholds, and session tracking configuration.
+    pub fn update_runtime_config(&self, config: &Config) {
+        let prev_window = self.current_full_config().session_window_secs;
+        self.runtime_config
             .read()
-            .map(|g| g.clone())
-            .unwrap_or(PipelineRuntimeConfig {
-                timeout_ms: 500,
-                classifier_enabled: false,
-                classifier_threshold: 0.70,
-                classifier_uncertainty_min: 0.30,
-                session_window_secs: 300,
-                prompt_storage_mode: PromptStorageMode::default(),
-            })
+            .unwrap_or_else(|e| e.into_inner())
+            .set_live_config(config.clone());
+        self.sync_session_tracker(prev_window, config);
+    }
+
+    pub(super) fn current_runtime_cfg(&self) -> Config {
+        self.current_full_config()
     }
 
     /// Report `(enabled, warmed)` readiness status for the optional Stage 3 classifier.
     pub fn classifier_status(&self) -> (bool, bool) {
-        let enabled = self.current_runtime_cfg().classifier_enabled;
+        let enabled = self.current_full_config().enable_classifier;
         let warmed = self
             .classifier
             .read()
@@ -364,65 +428,6 @@ impl InspectionPipeline {
         }
     }
 
-    pub(super) fn format_stored_prompt_pair(
-        mode: PromptStorageMode,
-        raw: &str,
-        normalized: &str,
-        profile: &RiskProfile,
-        force_dlp_scrub: bool,
-        dlp_already_clean: bool,
-    ) -> (String, String) {
-        match mode {
-            PromptStorageMode::HashOnly => {
-                let raw_hash = format!("sha256:{}", sha256_hex(raw));
-                let norm_hash = if raw == normalized {
-                    raw_hash.clone()
-                } else {
-                    format!("sha256:{}", sha256_hex(normalized))
-                };
-                (raw_hash, norm_hash)
-            }
-            PromptStorageMode::Redacted => {
-                let has_muted_dlp = profile.muted_rule_ids.iter().any(|r| r.starts_with("DLP-"));
-                if dlp_already_clean && !force_dlp_scrub && !has_muted_dlp && raw == normalized {
-                    return (raw.to_string(), normalized.to_string());
-                }
-                let scrub_prof = RiskProfile::strict_enterprise_preset();
-                if raw == normalized {
-                    let scrubbed = if dlp_already_clean && !force_dlp_scrub && !has_muted_dlp {
-                        raw.to_string()
-                    } else {
-                        dlp::scan_dlp(raw, &scrub_prof).redacted_text
-                    };
-                    (scrubbed.clone(), scrubbed)
-                } else {
-                    let scrubbed_raw = if dlp_already_clean && !force_dlp_scrub && !has_muted_dlp {
-                        raw.to_string()
-                    } else {
-                        dlp::scan_dlp(raw, &scrub_prof).redacted_text
-                    };
-                    (
-                        scrubbed_raw,
-                        dlp::scan_dlp(normalized, &scrub_prof).redacted_text,
-                    )
-                }
-            }
-            PromptStorageMode::Full => {
-                if force_dlp_scrub {
-                    let scrubbed_raw = dlp::scan_dlp(raw, profile).redacted_text;
-                    let scrubbed_norm = if raw == normalized {
-                        scrubbed_raw.clone()
-                    } else {
-                        dlp::scan_dlp(normalized, profile).redacted_text
-                    };
-                    (scrubbed_raw, scrubbed_norm)
-                } else {
-                    (raw.to_string(), normalized.to_string())
-                }
-            }
-        }
-    }
-
     pub(super) async fn persist_and_broadcast(&self, event: &SecurityEvent) {
         if let Some(t) = self.telemetry.get() {
             t.record_inspection(event.verdict, event.flagged_for_review, event.latency_ms);
@@ -449,7 +454,7 @@ impl InspectionPipeline {
     /// primary_category = ThreatCategory::DataFlood.
     pub async fn inspect(&self, req: InspectRequest) -> InspectResponse {
         let start = Instant::now();
-        let timeout_ms = self.current_runtime_cfg().timeout_ms;
+        let timeout_ms = self.current_runtime_cfg().inspect_timeout_ms;
         let timeout_duration = Duration::from_millis(timeout_ms);
 
         if timeout_ms == 0 {
@@ -500,53 +505,48 @@ impl InspectionPipeline {
         let topic_res = self
             .resolve_topics_phase_b(
                 phase_a.topic_eval,
-                &phase_a.profile,
-                phase_a.req.skip_judge,
-                phase_a.has_attack_signals,
+                &phase_a.audit.profile,
+                phase_a.skip_judge,
+                phase_a.verdict.has_attack_signals,
             )
             .await;
 
         // Phase C: Finalize verdict, format stored prompt per PromptStorageMode, track session, persist & broadcast once
-        let mut matched_signals = phase_a.matched_signals;
+        let mut matched_signals = phase_a.audit.matched_signals;
         matched_signals.extend(topic_res.signals);
 
-        let mut verdict = phase_a.verdict;
-        let mut risk_score = phase_a.risk_score;
-        let mut confidence = phase_a.confidence;
-        let mut primary_category = phase_a.primary_category;
-        let mut flagged_for_review = phase_a.flagged_for_review || topic_res.flag_for_review;
-        let mut refusal_message: Option<String> = None;
-
-        if phase_a.guards_off {
-            verdict = Verdict::Passed;
-            if !matched_signals.is_empty() {
-                flagged_for_review = true;
-            }
-        } else if verdict != Verdict::Blocked
-            && let Some(block_cat) = topic_res.blocked_category
-        {
-            verdict = Verdict::Blocked;
-            primary_category = block_cat;
-            risk_score = risk_score.max(topic_res.blocked_score);
-            confidence = (0.85 + 0.15 * risk_score).clamp(0.85, 1.0);
-            flagged_for_review = true;
-            refusal_message = topic_res.refusal_message;
-        }
+        let final_verdict = decision::finalize_verdict(
+            decision::FinalVerdictInput {
+                guards_off: phase_a.verdict.guards_off,
+                phase_a_verdict: phase_a.verdict.verdict,
+                phase_a_risk_score: phase_a.verdict.risk_score,
+                phase_a_confidence: phase_a.verdict.confidence,
+                phase_a_primary_category: phase_a.verdict.primary_category,
+                phase_a_flagged_for_review: phase_a.verdict.flagged_for_review,
+                redacted_prompt: phase_a.verdict.redacted_prompt,
+                redacted_messages: phase_a.verdict.redacted_messages,
+                topic_blocked_category: topic_res.blocked_category,
+                topic_blocked_score: topic_res.blocked_score,
+                topic_refusal_message: topic_res.refusal_message,
+                topic_flag_for_review: topic_res.flag_for_review,
+            },
+            &matched_signals,
+        );
 
         let (mut event_raw_prompt, mut event_normalized_prompt) = (
-            phase_a.event_raw_prompt,
-            phase_a.event_normalized_prompt,
+            phase_a.audit.event_raw_prompt,
+            phase_a.audit.event_normalized_prompt,
         );
-        let mut normalization_details = phase_a.normalization_details;
+        let mut normalization_details = phase_a.audit.normalization_details;
         // Ensure redacted verdicts keep scrubbed prompt storage
-        if verdict == Verdict::Redacted
+        if final_verdict.verdict == Verdict::Redacted
             && phase_a.runtime_cfg.prompt_storage_mode == PromptStorageMode::Full
         {
-            let (scrub_raw, scrub_norm) = Self::format_stored_prompt_pair(
+            let (scrub_raw, scrub_norm) = format_stored_prompt_pair(
                 PromptStorageMode::Full,
                 &event_raw_prompt,
                 &event_normalized_prompt,
-                &phase_a.profile,
+                &phase_a.audit.profile,
                 true,
                 false,
             );
@@ -560,32 +560,34 @@ impl InspectionPipeline {
         let mut event = Self::build_security_event(
             event_raw_prompt,
             event_normalized_prompt,
-            verdict,
-            confidence,
-            risk_score,
-            primary_category,
-            phase_a.prompt_category,
+            final_verdict.verdict,
+            final_verdict.confidence,
+            final_verdict.risk_score,
+            final_verdict.primary_category,
+            phase_a.audit.prompt_category,
             matched_signals,
-            phase_a.vector_result.matches,
-            phase_a.norm_result.obfuscation_flags,
-            flagged_for_review,
+            phase_a.audit.vector_result.matches,
+            phase_a.audit.norm_result.obfuscation_flags,
+            final_verdict.flagged_for_review,
             None,
-            phase_a.profile.name.clone(),
+            phase_a.audit.profile.name.clone(),
             elapsed_ms,
         );
         event.topic_matches = topic_res.topic_matches;
-        event.refusal_message = refusal_message;
+        event.refusal_message = final_verdict.refusal_message;
 
-        if !phase_a.guards_off
-            && let Some(ref tracker) = phase_a.tracker_opt
-            && let Some(ref actor_key) = phase_a.actor_key_opt
+        if !phase_a.verdict.guards_off
+            && let Some(ref tracker) = phase_a.session.tracker_opt
+            && let Some(ref actor_key) = phase_a.session.actor_key_opt
         {
-            for (h, prior_score, prior_blocked, prior_preview) in &phase_a.unseen_prior_turns {
-                let (stored_preview, _) = Self::format_stored_prompt_pair(
+            for (h, prior_score, prior_blocked, prior_preview) in
+                &phase_a.session.unseen_prior_turns
+            {
+                let (stored_preview, _) = format_stored_prompt_pair(
                     phase_a.runtime_cfg.prompt_storage_mode,
                     prior_preview,
                     prior_preview,
-                    &phase_a.profile,
+                    &phase_a.audit.profile,
                     false,
                     false,
                 );
@@ -610,10 +612,11 @@ impl InspectionPipeline {
             };
 
             let active_turn_hash = phase_a
+                .session
                 .role_payloads
                 .iter()
                 .rev()
-                .find(|p| matches!(p.role.as_str(), "user" | "tool" | "developer" | "function"))
+                .find(|p| is_chat_message_payload(&p.role))
                 .map(|p| SessionTracker::hash_indexed_turn(p.index, &p.content));
             tracker.record_turn_with_event(
                 actor_key,
@@ -630,8 +633,8 @@ impl InspectionPipeline {
         Self::inspect_response_from_event(
             event,
             normalization_details,
-            phase_a.redacted_prompt,
-            phase_a.redacted_messages,
+            final_verdict.redacted_prompt,
+            final_verdict.redacted_messages,
         )
     }
 
@@ -734,7 +737,7 @@ impl InspectionPipeline {
         }
 
         let runtime_cfg = self.current_runtime_cfg();
-        let (stored_raw, stored_norm) = Self::format_stored_prompt_pair(
+        let (stored_raw, stored_norm) = format_stored_prompt_pair(
             runtime_cfg.prompt_storage_mode,
             &flagged_snippet,
             &flagged_snippet,
@@ -801,7 +804,7 @@ impl InspectionPipeline {
             description: reason.to_string(),
         };
 
-        let (stored_raw, stored_norm) = Self::format_stored_prompt_pair(
+        let (stored_raw, stored_norm) = format_stored_prompt_pair(
             runtime_cfg.prompt_storage_mode,
             &raw_prompt,
             &raw_prompt,
@@ -850,8 +853,14 @@ impl InspectionPipeline {
         let event_for_bg = event.clone();
         tokio::spawn(async move {
             let db_evt = event_for_bg.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || db.insert_event(&db_evt)).await {
-                tracing::error!("Failed spawning DB insert on fail-closed timeout: {}", e);
+            match tokio::task::spawn_blocking(move || db.insert_event(&db_evt)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(db_err)) => {
+                    tracing::error!("Failed persisting fail-closed event to DB: {}", db_err);
+                }
+                Err(e) => {
+                    tracing::error!("Failed spawning DB insert on fail-closed timeout: {}", e);
+                }
             }
             if let Some(t) = telemetry {
                 t.record_inspection(
@@ -867,13 +876,7 @@ impl InspectionPipeline {
     }
 
     pub(super) fn resolve_profile_from_db(db: &Database, requested: Option<&str>) -> RiskProfile {
-        if let Some(name_or_id) = requested
-            && let Ok(Some(prof)) = db.get_profile(name_or_id)
-        {
-            return prof;
-        }
-        db.get_active_profile()
-            .unwrap_or_else(|_| RiskProfile::default_preset())
+        db.resolve_profile_or_default(requested)
     }
 
     pub(super) fn resolve_profile(&self, requested: Option<&str>) -> RiskProfile {

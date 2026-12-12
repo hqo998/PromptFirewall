@@ -1,6 +1,25 @@
 use crate::crypto::SecretBox;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::env;
+use std::fmt;
+use std::sync::{Arc, RwLock};
+
+fn clamp_finite_f32(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+fn redacted_opt(opt: &Option<String>) -> &'static str {
+    if opt.is_some() {
+        "Some([REDACTED])"
+    } else {
+        "None"
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -54,7 +73,7 @@ fn parse_bool_env(name: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     pub host: String,
     pub port: u16,
@@ -271,12 +290,12 @@ impl Config {
         let classifier_threshold = env::var("CLASSIFIER_THRESHOLD")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .map(|v| v.clamp(0.0, 1.0))
+            .map(|v| clamp_finite_f32(v, 0.0, 1.0, default.classifier_threshold))
             .unwrap_or(default.classifier_threshold);
         let classifier_uncertainty_min = env::var("CLASSIFIER_UNCERTAINTY_MIN")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .map(|v| v.clamp(0.0, 1.0))
+            .map(|v| clamp_finite_f32(v, 0.0, 1.0, default.classifier_uncertainty_min))
             .unwrap_or(default.classifier_uncertainty_min);
         let embedding_pool_size = env::var("EMBEDDING_POOL_SIZE")
             .ok()
@@ -375,17 +394,19 @@ impl Config {
         }
     }
 
-    fn decrypt_setting_secret(&self, raw: &str, key_name: &str) -> Option<String> {
+    fn decrypt_setting_secret_with_box(
+        &self,
+        raw: &str,
+        key_name: &str,
+        secret_box: Option<&SecretBox>,
+    ) -> Option<String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
         }
         if trimmed.starts_with("enc:v1:") {
-            match self
-                .settings_encryption_key
-                .as_deref()
+            match secret_box
                 .ok_or_else(|| "SETTINGS_ENCRYPTION_KEY is not configured".to_string())
-                .and_then(SecretBox::from_env_str)
                 .and_then(|sb| sb.decrypt(trimmed))
             {
                 Ok(plain) => Some(plain),
@@ -394,9 +415,9 @@ impl Config {
                     None
                 }
             }
-        } else if !self.allow_plaintext_db_secrets && self.settings_encryption_key.is_some() {
+        } else if !self.allow_plaintext_db_secrets {
             tracing::error!(
-                "Refusing plaintext persisted {} while ALLOW_PLAINTEXT_DB_SECRETS=false and SETTINGS_ENCRYPTION_KEY is set",
+                "Refusing plaintext persisted {} while ALLOW_PLAINTEXT_DB_SECRETS=false",
                 key_name
             );
             None
@@ -406,7 +427,25 @@ impl Config {
     }
 
     /// Overlay persisted SQLite runtime settings overrides onto this `Config`.
-    pub fn apply_overrides(&mut self, overrides: &std::collections::HashMap<String, String>) {
+    pub fn apply_overrides(&mut self, overrides: &HashMap<String, String>) {
+        let parsed_box = self
+            .settings_encryption_key
+            .as_deref()
+            .and_then(|raw| match SecretBox::from_env_str(raw) {
+                Ok(sb) => Some(sb),
+                Err(e) => {
+                    tracing::error!("Invalid SETTINGS_ENCRYPTION_KEY during override load: {}", e);
+                    None
+                }
+            });
+        self.apply_overrides_with_box(overrides, parsed_box.as_ref());
+    }
+
+    pub(crate) fn apply_overrides_with_box(
+        &mut self,
+        overrides: &HashMap<String, String>,
+        secret_box: Option<&SecretBox>,
+    ) {
         let env_upstream_url = self.upstream_llm_url.clone();
         let env_judge_url = self.topic_judge_url.clone();
         if let Some(v) = overrides.get("inspect_timeout_ms")
@@ -430,11 +469,13 @@ impl Config {
         }
         if let Some(v) = overrides.get("classifier_threshold")
             && let Ok(parsed) = v.parse::<f32>()
+            && parsed.is_finite()
         {
             self.classifier_threshold = parsed.clamp(0.0, 1.0);
         }
         if let Some(v) = overrides.get("classifier_uncertainty_min")
             && let Ok(parsed) = v.parse::<f32>()
+            && parsed.is_finite()
         {
             self.classifier_uncertainty_min = parsed.clamp(0.0, 1.0);
         }
@@ -443,7 +484,8 @@ impl Config {
             self.upstream_llm_url = if trimmed.is_empty() { None } else { Some(trimmed) };
         }
         if let Some(v) = overrides.get("upstream_llm_api_key") {
-            self.upstream_llm_api_key = self.decrypt_setting_secret(v, "upstream_llm_api_key");
+            self.upstream_llm_api_key =
+                self.decrypt_setting_secret_with_box(v, "upstream_llm_api_key", secret_box);
         } else if overrides.contains_key("upstream_llm_url") {
             let env_origin = env_upstream_url.as_deref().and_then(url_origin_key);
             let new_origin = self.upstream_llm_url.as_deref().and_then(url_origin_key);
@@ -462,7 +504,8 @@ impl Config {
             self.topic_judge_url = if trimmed.is_empty() { None } else { Some(trimmed) };
         }
         if let Some(v) = overrides.get("topic_judge_api_key") {
-            self.topic_judge_api_key = self.decrypt_setting_secret(v, "topic_judge_api_key");
+            self.topic_judge_api_key =
+                self.decrypt_setting_secret_with_box(v, "topic_judge_api_key", secret_box);
         } else if overrides.contains_key("topic_judge_url") {
             let env_origin = env_judge_url.as_deref().and_then(url_origin_key);
             let new_origin = self.topic_judge_url.as_deref().and_then(url_origin_key);
@@ -482,6 +525,368 @@ impl Config {
         {
             self.topic_judge_timeout_ms = parsed.clamp(100, 30_000);
         }
+    }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database_path", &self.database_path)
+            .field("corpus_path", &self.corpus_path)
+            .field("frontend_dist_dir", &self.frontend_dist_dir)
+            .field("inspect_timeout_ms", &self.inspect_timeout_ms)
+            .field("firewall_api_key", &redacted_opt(&self.firewall_api_key))
+            .field("firewall_admin_key", &redacted_opt(&self.firewall_admin_key))
+            .field(
+                "allow_data_plane_profile_override",
+                &self.allow_data_plane_profile_override,
+            )
+            .field("require_auth_on_non_loopback", &self.require_auth_on_non_loopback)
+            .field("session_secret", &redacted_opt(&self.session_secret))
+            .field("admin_session_ttl_secs", &self.admin_session_ttl_secs)
+            .field("cookie_secure", &self.cookie_secure)
+            .field(
+                "settings_encryption_key",
+                &redacted_opt(&self.settings_encryption_key),
+            )
+            .field("allow_plaintext_db_secrets", &self.allow_plaintext_db_secrets)
+            .field("upstream_allowed_hosts", &self.upstream_allowed_hosts)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("rate_limit_rps", &self.rate_limit_rps)
+            .field("rate_limit_burst", &self.rate_limit_burst)
+            .field("max_concurrent_requests", &self.max_concurrent_requests)
+            .field("max_request_body_bytes", &self.max_request_body_bytes)
+            .field("max_upstream_response_bytes", &self.max_upstream_response_bytes)
+            .field("event_retention_days", &self.event_retention_days)
+            .field("event_max_rows", &self.event_max_rows)
+            .field("prompt_storage_mode", &self.prompt_storage_mode)
+            .field("log_format", &self.log_format)
+            .field("db_read_pool_size", &self.db_read_pool_size)
+            .field(
+                "metrics_allow_unauthenticated",
+                &self.metrics_allow_unauthenticated,
+            )
+            .field("fastembed_cache_dir", &self.fastembed_cache_dir)
+            .field("enable_classifier", &self.enable_classifier)
+            .field("classifier_model_id", &self.classifier_model_id)
+            .field("classifier_model_path", &self.classifier_model_path)
+            .field("classifier_cache_dir", &self.classifier_cache_dir)
+            .field("classifier_threshold", &self.classifier_threshold)
+            .field("classifier_uncertainty_min", &self.classifier_uncertainty_min)
+            .field("embedding_pool_size", &self.embedding_pool_size)
+            .field("enable_session_tracking", &self.enable_session_tracking)
+            .field("session_window_secs", &self.session_window_secs)
+            .field("upstream_llm_url", &self.upstream_llm_url)
+            .field("upstream_llm_api_key", &redacted_opt(&self.upstream_llm_api_key))
+            .field("upstream_timeout_ms", &self.upstream_timeout_ms)
+            .field("topic_packs_path", &self.topic_packs_path)
+            .field("topic_judge_url", &self.topic_judge_url)
+            .field("topic_judge_api_key", &redacted_opt(&self.topic_judge_api_key))
+            .field("topic_judge_model", &self.topic_judge_model)
+            .field("topic_judge_timeout_ms", &self.topic_judge_timeout_ms)
+            .finish()
+    }
+}
+
+struct EndpointPatchSpec<'a> {
+    url_setting_key: &'static str,
+    key_setting_key: &'static str,
+    prev_url: Option<&'a str>,
+    new_url: Option<&'a str>,
+    new_api_key: Option<&'a str>,
+    clear_api_key: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SettingsError {
+    Validation(String),
+    Internal(String),
+}
+
+pub struct RuntimeConfigStore {
+    boot_defaults: Config,
+    secret_box: Option<Arc<SecretBox>>,
+    live: RwLock<Config>,
+    write_lock: tokio::sync::Mutex<()>,
+}
+
+impl RuntimeConfigStore {
+    pub fn try_from_config(boot_defaults: Config) -> Result<Self, String> {
+        let secret_box = match boot_defaults.settings_encryption_key.as_deref() {
+            Some(raw) => Some(Arc::new(
+                SecretBox::from_env_str(raw)
+                    .map_err(|e| format!("Invalid SETTINGS_ENCRYPTION_KEY: {}", e))?,
+            )),
+            None => None,
+        };
+        let live = RwLock::new(boot_defaults.clone());
+        Ok(Self {
+            boot_defaults,
+            secret_box,
+            live,
+            write_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn try_load_from_db(boot_defaults: Config, db: &crate::db::Database) -> Result<Self, String> {
+        let store = Self::try_from_config(boot_defaults)?;
+        let overrides = db
+            .get_settings_map()
+            .map_err(|e| format!("Failed reading persisted runtime settings: {}", e))?;
+        if !overrides.is_empty() {
+            let mut effective = store.boot_defaults.clone();
+            effective.apply_overrides_with_box(&overrides, store.secret_box.as_deref());
+            store.set_live_config(effective);
+            tracing::info!(
+                "Applied {} persisted runtime setting override(s) from database",
+                overrides.len()
+            );
+        }
+        Ok(store)
+    }
+
+    pub fn from_config_infallible(boot_defaults: Config) -> Self {
+        Self::try_from_config(boot_defaults).expect("Invalid SETTINGS_ENCRYPTION_KEY")
+    }
+
+    pub fn snapshot(&self) -> Config {
+        self.live.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn boot_defaults(&self) -> &Config {
+        &self.boot_defaults
+    }
+
+    pub fn secret_encryption_configured(&self) -> bool {
+        self.secret_box.is_some()
+    }
+
+    pub fn set_live_config(&self, effective: Config) {
+        let mut guard = self.live.write().unwrap_or_else(|e| e.into_inner());
+        *guard = effective;
+    }
+
+    pub fn enable_classifier_override(&self, threshold: f32, uncertainty_min: f32) {
+        let mut guard = self.live.write().unwrap_or_else(|e| e.into_inner());
+        guard.enable_classifier = true;
+        guard.classifier_threshold = clamp_finite_f32(threshold, 0.0, 1.0, 0.70);
+        guard.classifier_uncertainty_min = clamp_finite_f32(uncertainty_min, 0.0, 1.0, 0.30);
+    }
+
+    async fn prepare_endpoint_and_key_updates(
+        &self,
+        spec: EndpointPatchSpec<'_>,
+        updates: &mut Vec<(&'static str, String)>,
+    ) -> Result<(), SettingsError> {
+        let mut origin_changed_or_cleared = false;
+
+        if let Some(raw_url) = spec.new_url {
+            let trimmed = raw_url.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                origin_changed_or_cleared = true;
+            } else {
+                crate::ssrf::validate_upstream_url(
+                    trimmed,
+                    &self.boot_defaults.upstream_allowed_hosts,
+                )
+                .await
+                .map_err(SettingsError::Validation)?;
+
+                if spec.prev_url.and_then(url_origin_key) != url_origin_key(trimmed) {
+                    origin_changed_or_cleared = true;
+                }
+            }
+            updates.push((spec.url_setting_key, trimmed.to_string()));
+        }
+
+        let new_key_trimmed = spec.new_api_key.map(str::trim).filter(|s| !s.is_empty());
+
+        if spec.clear_api_key == Some(true)
+            || (origin_changed_or_cleared && new_key_trimmed.is_none())
+        {
+            updates.push((spec.key_setting_key, String::new()));
+        } else if let Some(trimmed) = new_key_trimmed {
+            if let Some(ref sb) = self.secret_box {
+                let encrypted = sb.encrypt(trimmed).map_err(|e| {
+                    tracing::error!(
+                        "Failed encrypting {} setting: {}",
+                        spec.key_setting_key,
+                        e
+                    );
+                    SettingsError::Internal("Failed to encrypt API key".to_string())
+                })?;
+                updates.push((spec.key_setting_key, encrypted));
+            } else if self.boot_defaults.allow_plaintext_db_secrets {
+                tracing::warn!(
+                    "Persisting {} in SQLite without SETTINGS_ENCRYPTION_KEY (ALLOW_PLAINTEXT_DB_SECRETS=true)",
+                    spec.key_setting_key
+                );
+                updates.push((spec.key_setting_key, trimmed.to_string()));
+            } else {
+                return Err(SettingsError::Validation(format!(
+                    "SETTINGS_ENCRYPTION_KEY must be configured to persist {} in SQLite (or set ALLOW_PLAINTEXT_DB_SECRETS=true)",
+                    spec.key_setting_key
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    pub async fn apply_patch(
+        &self,
+        db: &crate::db::Database,
+        patch: RuntimeSettingsPatch,
+    ) -> Result<(Config, bool), SettingsError> {
+        let _write_guard = self.write_lock.lock().await;
+        let mut updates: Vec<(&'static str, String)> = Vec::new();
+
+        if let Some(ms) = patch.inspect_timeout_ms {
+            if !(10..=60_000).contains(&ms) {
+                return Err(SettingsError::Validation(
+                    "inspect_timeout_ms must be between 10 and 60000 ms".to_string(),
+                ));
+            }
+            updates.push(("inspect_timeout_ms", ms.to_string()));
+        }
+
+        if let Some(enabled) = patch.enable_session_tracking {
+            updates.push((
+                "enable_session_tracking",
+                if enabled { "true" } else { "false" }.to_string(),
+            ));
+        }
+
+        if let Some(secs) = patch.session_window_secs {
+            if !(5..=86_400).contains(&secs) {
+                return Err(SettingsError::Validation(
+                    "session_window_secs must be between 5 and 86400 seconds".to_string(),
+                ));
+            }
+            updates.push(("session_window_secs", secs.to_string()));
+        }
+
+        if let Some(enabled) = patch.enable_classifier {
+            updates.push((
+                "enable_classifier",
+                if enabled { "true" } else { "false" }.to_string(),
+            ));
+        }
+
+        for (key, val_opt) in [
+            ("classifier_threshold", patch.classifier_threshold),
+            (
+                "classifier_uncertainty_min",
+                patch.classifier_uncertainty_min,
+            ),
+        ] {
+            if let Some(v) = val_opt {
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err(SettingsError::Validation(format!(
+                        "{} must be between 0.0 and 1.0",
+                        key
+                    )));
+                }
+                updates.push((key, format!("{:.4}", v)));
+            }
+        }
+
+        let prev_cfg = self.snapshot();
+        self.prepare_endpoint_and_key_updates(
+            EndpointPatchSpec {
+                url_setting_key: "upstream_llm_url",
+                key_setting_key: "upstream_llm_api_key",
+                prev_url: prev_cfg.upstream_llm_url.as_deref(),
+                new_url: patch.upstream_llm_url.as_deref(),
+                new_api_key: patch.upstream_llm_api_key.as_deref(),
+                clear_api_key: patch.clear_upstream_api_key,
+            },
+            &mut updates,
+        )
+        .await?;
+
+        if let Some(ms) = patch.upstream_timeout_ms {
+            if !(500..=300_000).contains(&ms) {
+                return Err(SettingsError::Validation(
+                    "upstream_timeout_ms must be between 500 and 300000 ms".to_string(),
+                ));
+            }
+            updates.push(("upstream_timeout_ms", ms.to_string()));
+        }
+
+        self.prepare_endpoint_and_key_updates(
+            EndpointPatchSpec {
+                url_setting_key: "topic_judge_url",
+                key_setting_key: "topic_judge_api_key",
+                prev_url: prev_cfg.topic_judge_url.as_deref(),
+                new_url: patch.topic_judge_url.as_deref(),
+                new_api_key: patch.topic_judge_api_key.as_deref(),
+                clear_api_key: patch.clear_topic_judge_api_key,
+            },
+            &mut updates,
+        )
+        .await?;
+
+        if let Some(ref model) = patch.topic_judge_model {
+            let trimmed = model.trim();
+            if trimmed.is_empty() {
+                return Err(SettingsError::Validation(
+                    "topic_judge_model cannot be empty".to_string(),
+                ));
+            }
+            updates.push(("topic_judge_model", trimmed.to_string()));
+        }
+
+        if let Some(ms) = patch.topic_judge_timeout_ms {
+            if !(100..=30_000).contains(&ms) {
+                return Err(SettingsError::Validation(
+                    "topic_judge_timeout_ms must be between 100 and 30000 ms".to_string(),
+                ));
+            }
+            updates.push(("topic_judge_timeout_ms", ms.to_string()));
+        }
+
+        let db_clone = db.clone();
+        let overrides = tokio::task::spawn_blocking(move || -> crate::db::Result<_> {
+            db_clone.upsert_settings_batch(&updates)?;
+            db_clone.get_settings_map()
+        })
+        .await
+        .map_err(|e| {
+            tracing::error!("Settings persistence task failed: {}", e);
+            SettingsError::Internal("Internal server error".to_string())
+        })?
+        .map_err(|e| {
+            tracing::error!("Database error updating settings: {}", e);
+            SettingsError::Internal("Internal database error".to_string())
+        })?;
+
+        let mut effective = self.boot_defaults.clone();
+        effective.apply_overrides_with_box(&overrides, self.secret_box.as_deref());
+        self.set_live_config(effective.clone());
+        Ok((effective, !overrides.is_empty()))
+    }
+
+    pub async fn reset(&self, db: &crate::db::Database) -> Result<Config, SettingsError> {
+        let _write_guard = self.write_lock.lock().await;
+        let db_clone = db.clone();
+        tokio::task::spawn_blocking(move || db_clone.clear_all_settings())
+            .await
+            .map_err(|e| {
+                tracing::error!("Settings reset task failed: {}", e);
+                SettingsError::Internal("Internal server error".to_string())
+            })?
+            .map_err(|e| {
+                tracing::error!("Database error resetting settings: {}", e);
+                SettingsError::Internal("Internal database error".to_string())
+            })?;
+
+        let effective = self.boot_defaults.clone();
+        self.set_live_config(effective.clone());
+        Ok(effective)
     }
 }
 
@@ -582,5 +987,60 @@ mod tests {
     fn test_from_env_fallback() {
         let config = Config::from_env();
         assert_eq!(config.inspect_timeout_ms, 500);
+    }
+
+    #[test]
+    fn test_config_debug_redacts_all_secrets() {
+        let cfg = Config {
+            firewall_api_key: Some("secret-api-1".to_string()),
+            firewall_admin_key: Some("secret-admin-2".to_string()),
+            session_secret: Some("secret-sess-3".to_string()),
+            settings_encryption_key: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string()),
+            upstream_llm_api_key: Some("sk-upstream-5".to_string()),
+            topic_judge_api_key: Some("sk-judge-6".to_string()),
+            ..Config::default()
+        };
+        let rendered = format!("{:?}", cfg);
+        assert!(rendered.contains("Some([REDACTED])"));
+        for secret in [
+            "secret-api-1",
+            "secret-admin-2",
+            "secret-sess-3",
+            "0123456789abcdef0123456789abcdef",
+            "sk-upstream-5",
+            "sk-judge-6",
+        ] {
+            assert!(!rendered.contains(secret), "leaked secret: {}", secret);
+        }
+    }
+
+    #[test]
+    fn test_apply_overrides_rejects_nan_and_plaintext_db_secrets_by_default() {
+        let mut cfg = Config::default();
+        let mut overrides = HashMap::new();
+        overrides.insert("classifier_threshold".to_string(), "NaN".to_string());
+        overrides.insert("classifier_uncertainty_min".to_string(), "inf".to_string());
+        overrides.insert("upstream_llm_api_key".to_string(), "sk-plaintext".to_string());
+        overrides.insert("topic_judge_api_key".to_string(), "sk-judge-plaintext".to_string());
+        cfg.apply_overrides(&overrides);
+
+        assert_eq!(cfg.classifier_threshold, 0.70);
+        assert_eq!(cfg.classifier_uncertainty_min, 0.30);
+        assert!(cfg.classifier_threshold.is_finite());
+        assert!(cfg.classifier_uncertainty_min.is_finite());
+        assert_eq!(cfg.upstream_llm_api_key, None);
+        assert_eq!(cfg.topic_judge_api_key, None);
+    }
+
+    #[test]
+    fn test_runtime_config_store_fails_closed_on_invalid_encryption_key() {
+        let cfg = Config {
+            settings_encryption_key: Some("not-a-valid-32-byte-key".to_string()),
+            ..Config::default()
+        };
+        let err = RuntimeConfigStore::try_from_config(cfg)
+            .err()
+            .expect("invalid SETTINGS_ENCRYPTION_KEY must fail closed");
+        assert!(err.contains("SETTINGS_ENCRYPTION_KEY"));
     }
 }

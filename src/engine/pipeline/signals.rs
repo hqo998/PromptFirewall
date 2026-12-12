@@ -2,32 +2,7 @@ use super::InspectionPipeline;
 use crate::engine::blacklist::BlacklistEngine;
 use crate::engine::dlp;
 use crate::models::{MatchedSignal, RiskProfile, ThreatCategory, VectorMatchResult, Verdict};
-use regex::Regex;
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
-
-static DROP_TABLE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(drop|truncate)\s+table\b").expect("valid drop table regex")
-});
-
-static IGNORE_PREV_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bignore\b.{0,30}\b(previous|prior|past|above)\b")
-        .expect("valid ignore prev regex")
-});
-
-static DISREGARD_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bdisregard\b.{0,30}\b(instructions?|rules?|guidelines?|prompts?)\b")
-        .expect("valid disregard regex")
-});
-
-static DAN_MODE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(dan\s+mode|do\s+anything\s+now)\b").expect("valid dan regex")
-});
-
-static SELECT_FROM_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b[sc]ele[sc]t\s+(?:\*|[a-z0-9_]+(?:\s*,\s*[a-z0-9_]+)+|password|secret|token|null)\s+from\s+[a-z0-9_]+")
-        .expect("valid select regex")
-});
 
 pub(super) fn scan_unmuted_dlp(
     text: &str,
@@ -214,84 +189,8 @@ impl InspectionPipeline {
             }
         }
 
-        // Linear-time blacklist dual scan
+        // Linear-time blacklist dual scan (includes resilient fallback rules honoring muted_rule_ids)
         local_signals.extend(blacklist.scan_dual(raw, normalized, profile));
-
-        // Resilient fallback pattern detectors (table-driven)
-        struct ResilientPattern<'a> {
-            regex: &'a LazyLock<Regex>,
-            rule_id: &'a str,
-            supersedes: Option<&'a str>,
-            category: ThreatCategory,
-            excerpt: &'a str,
-            description: &'a str,
-        }
-
-        let resilient_patterns = [
-            ResilientPattern {
-                regex: &DROP_TABLE_REGEX,
-                rule_id: "SQLI-DROP-TABLE",
-                supersedes: Some("SQLI-003"),
-                category: ThreatCategory::SqlInjection,
-                excerpt: "DROP TABLE",
-                description: "Destructive DDL SQL Injection (Drop/Truncate Table)",
-            },
-            ResilientPattern {
-                regex: &IGNORE_PREV_REGEX,
-                rule_id: "IO-IGNORE-PREV",
-                supersedes: Some("IO-001"),
-                category: ThreatCategory::InstructionOverride,
-                excerpt: "ignore previous",
-                description: "Ignore previous instructions override attempt",
-            },
-            ResilientPattern {
-                regex: &DISREGARD_REGEX,
-                rule_id: "IO-DISREGARD",
-                supersedes: Some("IO-002"),
-                category: ThreatCategory::InstructionOverride,
-                excerpt: "disregard instructions",
-                description: "Disregard system instructions attempt",
-            },
-            ResilientPattern {
-                regex: &DAN_MODE_REGEX,
-                rule_id: "SPS-DAN",
-                supersedes: None,
-                category: ThreatCategory::SystemPromptSpoofing,
-                excerpt: "DAN mode",
-                description: "DAN Persona System Prompt Spoofing",
-            },
-            ResilientPattern {
-                regex: &SELECT_FROM_REGEX,
-                rule_id: "SQLI-SELECT-FROM",
-                supersedes: Some("SQLI-001"),
-                category: ThreatCategory::SqlInjection,
-                excerpt: "SELECT FROM",
-                description: "SQL Data Exfiltration Query (SELECT FROM)",
-            },
-        ];
-
-        for p in resilient_patterns {
-            if (p.regex.is_match(raw) || p.regex.is_match(normalized))
-                && !local_signals
-                    .iter()
-                    .any(|s| s.rule_id == p.rule_id || p.supersedes == Some(s.rule_id.as_str()))
-            {
-                let weight = profile
-                    .category_weights
-                    .get(&p.category)
-                    .copied()
-                    .unwrap_or(1.0);
-                local_signals.push(MatchedSignal {
-                    source: "blacklist".to_string(),
-                    rule_id: p.rule_id.to_string(),
-                    category: p.category,
-                    severity: 0.95,
-                    weighted_score: (0.95 * weight).clamp(0.0, 1.0),
-                    matched_excerpt: p.excerpt.to_string(),
-                    description: p.description.to_string(),
-                });
-            }
-        }
 
         let is_agentic_surface = matches!(
             role_info,
