@@ -1288,93 +1288,6 @@ dialog.drawer-dialog::backdrop {
   align-items: start;
 }
 
-/* Topic Library */
-.topic-list {
-  list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-}
-
-.topic-card {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-  width: 100%;
-  min-height: 44px;
-  padding: 0.7rem 0.85rem;
-  background-color: var(--bg-input);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  color: var(--text-primary);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-}
-
-.topic-card:hover {
-  background-color: var(--bg-hover);
-  border-color: var(--border-strong);
-}
-
-.topic-card:hover .panel-meta,
-.topic-card.active .panel-meta {
-  color: var(--text-secondary);
-}
-
-.topic-card:active {
-  transform: translateY(0.5px);
-}
-
-.topic-card.active {
-  background-color: var(--accent-bg);
-  border-color: var(--accent-border);
-}
-
-.topic-card.active:hover {
-  border-color: var(--accent);
-}
-
-.topic-card-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.topic-card-name {
-  font-size: 0.9rem;
-  font-weight: 600;
-  color: var(--text-primary);
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.topic-card-meta {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.25rem 0.65rem;
-}
-
-.topic-card-slug {
-  flex: 1 1 0%;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-@media (forced-colors: active) {
-  .topic-card.active {
-    border-color: Highlight;
-    outline: 2px solid Highlight;
-    outline-offset: -2px;
-  }
-}
-
 .form-grid-2 {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1451,9 +1364,26 @@ dialog.drawer-dialog::backdrop {
   background-color: var(--bg-hover);
 }
 
+.profile-card:hover .panel-meta,
+.profile-card.active .panel-meta {
+  color: var(--text-secondary);
+}
+
 .profile-card.active {
   border-color: var(--accent-border);
   background-color: var(--accent-bg);
+}
+
+.profile-card.active:hover {
+  border-color: var(--accent);
+}
+
+@media (forced-colors: active) {
+  .profile-card.active {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 /* Playground Policy Context Strip */
@@ -1790,8 +1720,7 @@ dialog.drawer-dialog::backdrop {
   }
   .btn:active:not(:disabled),
   .filter-toggle:active:not(:disabled),
-  .seg-btn:active:not(:disabled),
-  .topic-card:active {
+  .seg-btn:active:not(:disabled) {
     transform: none;
   }
   .skip-link,
@@ -1806,8 +1735,7 @@ dialog.drawer-dialog::backdrop {
   .profile-card,
   .topic-chip,
   .matrix-cell-toggle,
-  .seg-btn,
-  .topic-card {
+  .seg-btn {
     transition: none;
   }
 }
