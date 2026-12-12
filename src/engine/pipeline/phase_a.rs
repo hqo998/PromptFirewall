@@ -599,6 +599,12 @@ impl InspectionPipeline {
         let topic_idx_for_search = self.topic_index.clone();
         let profile_for_search = profile.clone();
         let req_for_topics = req.clone();
+        let has_narrative_framing = per_msg_raw_texts
+            .iter()
+            .any(|t| crate::engine::blacklist::has_narrative_roleplay_framing(t))
+            || per_msg_norm_texts
+                .iter()
+                .any(|t| crate::engine::blacklist::has_narrative_roleplay_framing(t));
         let raw_targets_owned = per_msg_raw_texts;
         let targets_owned = per_msg_norm_texts.clone();
         let cancel_for_search = cancelled.clone();
@@ -714,12 +720,18 @@ impl InspectionPipeline {
             || (!vector_result.is_suppressed
                 && (vector_result.top_attack_similarity >= 0.38
                     || vector_result.top_attack_similarity > vector_result.top_benign_similarity));
+        let effective_uncertainty_min =
+            if has_narrative_framing && vector_result.top_attack_similarity >= 0.35 {
+                (runtime_cfg.classifier_uncertainty_min * 0.5).min(0.15)
+            } else {
+                runtime_cfg.classifier_uncertainty_min
+            };
         let is_gray_zone = runtime_cfg.enable_classifier
             && !classifier_muted
             && risk_score < profile.block_threshold
             && !suppressed_clean
             && soft_limit_worthy_of_clf
-            && risk_score >= runtime_cfg.classifier_uncertainty_min
+            && risk_score >= effective_uncertainty_min
             && remaining_budget >= Duration::from_millis(120);
 
         let active_clf = if is_gray_zone {
