@@ -6,34 +6,34 @@ import {
   ThreatCategory,
   Topic,
   TopicAction,
+  TopicKind,
   TopicPolicy,
 } from '../types';
 import { api } from '../api/client';
 import { ATTACK_CATEGORIES, CATEGORY_LABELS } from '../utils/format';
+import {
+  DEFAULT_TOPIC_POLICY,
+  formatProfileTopicBadge,
+  getTopicPolicy,
+  toggleTopicInPolicy,
+} from '../utils/topicPolicy';
 import { ConfirmBar } from './ConfirmBar';
 import { Copy, Plus, RotateCcw, Save, Trash2, X } from 'lucide-react';
 
-const DEFAULT_TOPIC_POLICY: TopicPolicy = {
-  enabled: false,
-  restricted_topic_ids: [],
-  allowed_topic_ids: [],
-  off_topic_action: 'block',
-  allow_small_talk: true,
-  refusal_style: 'assistant_message',
-  off_topic_message: 'Sorry, I can only help with topics within my supported scope.',
-  restricted_message: 'Sorry, I cannot help with that request.',
-  judge_enabled: false,
-  per_topic_overrides: {},
-};
-
 interface ProfileManagerProps {
   activeProfileId?: string;
+  targetProfile?: { profileName: string; nonce: number } | null;
   onProfileActivated: (profileId: string) => void;
+  onProfilesChanged?: () => void | Promise<void>;
+  onOpenTopics?: () => void;
 }
 
 export const ProfileManager: React.FC<ProfileManagerProps> = ({
   activeProfileId,
+  targetProfile,
   onProfileActivated,
+  onProfilesChanged,
+  onOpenTopics,
 }) => {
   const [profiles, setProfiles] = useState<RiskProfile[]>([]);
   const [topics, setTopics] = useState<Topic[]>([]);
@@ -46,15 +46,19 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   const [confirmingAction, setConfirmingAction] = useState<null | 'save' | 'clone'>(null);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const fetchProfiles = async () => {
+  const fetchProfiles = async (preferredProfileId?: string) => {
     setIsLoading(true);
     try {
       const data = await api.getProfiles();
       setProfiles(data);
       if (data.length > 0) {
-        const currentActive = data.find((p) => p.is_active || p.id === activeProfileId) || data[0];
-        setSelectedProfile(currentActive);
-        setEditedProfile(JSON.parse(JSON.stringify(currentActive)));
+        const target =
+          (preferredProfileId &&
+            data.find((p) => p.id === preferredProfileId || p.name === preferredProfileId)) ||
+          data.find((p) => p.is_active || p.id === activeProfileId) ||
+          data[0];
+        setSelectedProfile(target);
+        setEditedProfile(JSON.parse(JSON.stringify(target)));
       }
     } catch (err) {
       console.error('Failed to load profiles', err);
@@ -64,9 +68,19 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   };
 
   useEffect(() => {
-    fetchProfiles();
+    fetchProfiles(targetProfile?.profileName);
     api.getTopics().then(setTopics).catch((err) => console.error('Failed to load topics', err));
   }, []);
+
+  useEffect(() => {
+    if (!targetProfile || profiles.length === 0) return;
+    const match = profiles.find(
+      (p) => p.name === targetProfile.profileName || p.id === targetProfile.profileName
+    );
+    if (match) {
+      handleSelectProfile(match);
+    }
+  }, [targetProfile?.nonce]);
 
   const handleSelectProfile = (p: RiskProfile) => {
     setSelectedProfile(p);
@@ -118,30 +132,47 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
     });
   };
 
-  const currentTopicPolicy: TopicPolicy = editedProfile?.topic_policy ?? DEFAULT_TOPIC_POLICY;
+  const currentTopicPolicy: TopicPolicy = useMemo(
+    () => getTopicPolicy(editedProfile),
+    [editedProfile]
+  );
+
+  const selectedTopicBadge = useMemo(
+    () => (editedProfile ? formatProfileTopicBadge(editedProfile) : null),
+    [editedProfile]
+  );
 
   const updateTopicPolicy = (updater: (prev: TopicPolicy) => TopicPolicy) => {
     if (!editedProfile) return;
     setConfirmingAction(null);
-    const prev = editedProfile.topic_policy ?? DEFAULT_TOPIC_POLICY;
+    const prev = editedProfile.topic_policy
+      ? getTopicPolicy(editedProfile)
+      : { ...DEFAULT_TOPIC_POLICY };
     setEditedProfile({
       ...editedProfile,
       topic_policy: updater(prev),
     });
   };
 
-  const togglePolicyTopicId = (
-    field: 'restricted_topic_ids' | 'allowed_topic_ids',
-    topicId: string
-  ) => {
-    updateTopicPolicy((prev) => {
-      const list = prev[field] || [];
-      const exists = list.includes(topicId);
-      return {
-        ...prev,
-        [field]: exists ? list.filter((id) => id !== topicId) : [...list, topicId],
-      };
-    });
+  const togglePolicyTopicId = (kind: TopicKind, topicId: string) => {
+    updateTopicPolicy((prev) => toggleTopicInPolicy(prev, topicId, kind, true).nextPolicy);
+  };
+
+  const selectAllTopicsOfKind = (kind: TopicKind) => {
+    const ids = topics.filter((t) => t.kind === kind).map((t) => t.id);
+    if (ids.length === 0) return;
+    updateTopicPolicy((prev) => ({
+      ...prev,
+      enabled: true,
+      [kind === 'restricted' ? 'restricted_topic_ids' : 'allowed_topic_ids']: ids,
+    }));
+  };
+
+  const clearTopicsOfKind = (kind: TopicKind) => {
+    updateTopicPolicy((prev) => ({
+      ...prev,
+      [kind === 'restricted' ? 'restricted_topic_ids' : 'allowed_topic_ids']: [],
+    }));
   };
 
   const handleAddMutedRule = () => {
@@ -168,11 +199,13 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
 
   const handleActivate = async () => {
     if (!editedProfile) return;
+    const targetId = editedProfile.id;
     try {
-      await api.activateProfile(editedProfile.id);
-      onProfileActivated(editedProfile.id);
+      await api.activateProfile(targetId);
+      onProfileActivated(targetId);
       setMessage({ type: 'success', text: `Profile "${editedProfile.name}" activated.` });
-      await fetchProfiles();
+      await fetchProfiles(targetId);
+      await onProfilesChanged?.();
     } catch (err) {
       setMessage({ type: 'error', text: `Failed to activate: ${String(err)}` });
     }
@@ -183,10 +216,12 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
     setConfirmingAction(null);
     setIsSaving(true);
     setMessage(null);
+    const targetId = editedProfile.id;
     try {
-      const updated = await api.updateProfile(editedProfile.id, editedProfile);
+      const updated = await api.updateProfile(targetId, editedProfile);
       setMessage({ type: 'success', text: `Saved "${updated.name}".` });
-      await fetchProfiles();
+      await fetchProfiles(updated.id);
+      await onProfilesChanged?.();
     } catch (err) {
       setMessage({ type: 'error', text: `Failed to save: ${String(err)}` });
     } finally {
@@ -207,8 +242,8 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
         is_active: false,
       });
       setMessage({ type: 'success', text: `Cloned as "${cloneName}".` });
-      await fetchProfiles();
-      handleSelectProfile(cloned);
+      await fetchProfiles(cloned.id);
+      await onProfilesChanged?.();
     } catch (err) {
       setMessage({ type: 'error', text: `Failed to clone profile: ${String(err)}` });
     }
@@ -227,6 +262,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
       setConfirmingDelete(false);
       setMessage({ type: 'success', text: `Deleted "${editedProfile.name}".` });
       await fetchProfiles();
+      await onProfilesChanged?.();
     } catch (err) {
       setMessage({ type: 'error', text: `Failed to delete profile: ${String(err)}` });
     }
@@ -256,6 +292,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
           {profiles.map((p) => {
             const isSelected = selectedProfile?.id === p.id;
             const isActive = p.is_active || p.id === activeProfileId;
+            const badge = formatProfileTopicBadge(p);
 
             return (
               <button
@@ -268,6 +305,12 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
               >
                 <span>{p.name}</span>
                 {isActive && <span className="tag tag-pass">Active</span>}
+                <span
+                  className={`tag ${badge.enabled ? 'tag-accent' : 'tag-subtle'}`}
+                  title={badge.detailLabel}
+                >
+                  {badge.shortLabel}
+                </span>
               </button>
             );
           })}
@@ -278,6 +321,12 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
             <span className="tag tag-neutral">
               {editedProfile.is_builtin ? 'Built-in' : 'Custom'}
             </span>
+            {selectedTopicBadge && (
+              <span className={`tag ${selectedTopicBadge.enabled ? 'tag-pass' : 'tag-neutral'}`}>
+                {selectedTopicBadge.enabled ? 'Topic Policy: Enabled' : 'Topic Policy: Disabled'}
+                {selectedTopicBadge.enabled ? ` · ${selectedTopicBadge.detailLabel}` : ''}
+              </span>
+            )}
             {editedProfile.description && (
               <span className="panel-meta">{editedProfile.description}</span>
             )}
@@ -475,7 +524,11 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                   style={{ flex: 1 }}
                   value={newRuleInput}
                   onChange={(e) => setNewRuleInput(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleAddMutedRule()}
+                  onKeyDown={(e) => {
+                    if (!e.nativeEvent.isComposing && e.key === 'Enter') {
+                      handleAddMutedRule();
+                    }
+                  }}
                 />
                 <button type="button" className="btn btn-secondary btn-sm" onClick={handleAddMutedRule}>
                   <Plus size={13} aria-hidden="true" /> Add
@@ -503,8 +556,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
             </section>
 
             <section
-              className="stack-md"
-              style={{ borderTop: '1px solid var(--border)', paddingTop: '1rem' }}
+              className="surface surface-padded stack-md"
               aria-label="Topic policy settings"
             >
               <div
@@ -517,95 +569,164 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                 }}
               >
                 <div>
-                  <h3 className="form-label" style={{ marginBottom: 0 }}>
-                    Topic Policy (Allowlist &amp; Blocklist)
-                  </h3>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <h3 className="panel-title">Topic Policy (Allowlist &amp; Blocklist)</h3>
+                    <span className={`tag ${currentTopicPolicy.enabled ? 'tag-pass' : 'tag-neutral'}`}>
+                      {currentTopicPolicy.enabled ? 'Enabled' : 'Disabled'}
+                    </span>
+                  </div>
                   <span className="panel-meta">
                     Enforce forbidden topics or restrict conversations to an approved domain scope.
                   </span>
                 </div>
-                <div className="segmented" role="group" aria-label="Topic policy status">
-                  {([false, true] as const).map((val) => (
-                    <button
-                      key={String(val)}
-                      type="button"
-                      aria-pressed={currentTopicPolicy.enabled === val}
-                      className={`seg-btn ${currentTopicPolicy.enabled === val ? 'active' : ''}`}
-                      onClick={() =>
-                        updateTopicPolicy((prev) => ({ ...prev, enabled: val }))
-                      }
-                    >
-                      {val ? 'Enabled' : 'Disabled'}
+                <div className="toolbar-group">
+                  {onOpenTopics && (
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenTopics}>
+                      Manage Topics
                     </button>
-                  ))}
+                  )}
+                  <div className="segmented" role="group" aria-label="Topic policy status">
+                    {([false, true] as const).map((val) => (
+                      <button
+                        key={String(val)}
+                        type="button"
+                        aria-pressed={currentTopicPolicy.enabled === val}
+                        className={`seg-btn ${currentTopicPolicy.enabled === val ? 'active' : ''}`}
+                        onClick={() =>
+                          updateTopicPolicy((prev) => ({ ...prev, enabled: val }))
+                        }
+                      >
+                        {val ? 'Enabled' : 'Disabled'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {!currentTopicPolicy.enabled && (
+                <div className="alert-bar info" role="status">
+                  <span>
+                    Topic Policy is disabled for this profile. Toggle <strong>Enabled</strong> above or select any topic below to enable it.
+                  </span>
+                </div>
+              )}
+
+              <div className="form-grid-2">
+                <div className="form-group">
+                  <div className="form-label">
+                    <span>
+                      Restricted Topics (Blocklist · {currentTopicPolicy.restricted_topic_ids.length} active)
+                    </span>
+                    <span style={{ display: 'inline-flex', gap: '0.25rem' }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: '0.1rem 0.35rem', fontSize: '0.72rem' }}
+                        onClick={() => selectAllTopicsOfKind('restricted')}
+                        disabled={topics.filter((t) => t.kind === 'restricted').length === 0}
+                      >
+                        All
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: '0.1rem 0.35rem', fontSize: '0.72rem' }}
+                        onClick={() => clearTopicsOfKind('restricted')}
+                        disabled={currentTopicPolicy.restricted_topic_ids.length === 0}
+                      >
+                        Clear
+                      </button>
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                    {topics.filter((t) => t.kind === 'restricted').length === 0 ? (
+                      <span className="panel-meta">No restricted topics defined yet.</span>
+                    ) : (
+                      topics
+                        .filter((t) => t.kind === 'restricted')
+                        .map((t) => {
+                          const checked = currentTopicPolicy.restricted_topic_ids.includes(t.id);
+                          return (
+                            <label
+                              key={t.id}
+                              className={`topic-chip topic-chip-restricted ${
+                                checked ? 'is-checked' : ''
+                              } ${!currentTopicPolicy.enabled ? 'policy-inactive' : ''}`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => togglePolicyTopicId('restricted', t.id)}
+                              />
+                              <span>{t.name}</span>
+                            </label>
+                          );
+                        })
+                    )}
+                  </div>
+                </div>
+
+                <div className="form-group">
+                  <div className="form-label">
+                    <span>
+                      Allowed Topics (Allowlist ·{' '}
+                      {currentTopicPolicy.allowed_topic_ids.length === 0
+                        ? 'Open / Unrestricted'
+                        : `${currentTopicPolicy.allowed_topic_ids.length} scoped`}
+                      )
+                    </span>
+                    <span style={{ display: 'inline-flex', gap: '0.25rem' }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: '0.1rem 0.35rem', fontSize: '0.72rem' }}
+                        onClick={() => selectAllTopicsOfKind('allowed')}
+                        disabled={topics.filter((t) => t.kind === 'allowed').length === 0}
+                      >
+                        All
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: '0.1rem 0.35rem', fontSize: '0.72rem' }}
+                        onClick={() => clearTopicsOfKind('allowed')}
+                        disabled={currentTopicPolicy.allowed_topic_ids.length === 0}
+                      >
+                        Clear
+                      </button>
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                    {topics.filter((t) => t.kind === 'allowed').length === 0 ? (
+                      <span className="panel-meta">No allowed topics defined yet.</span>
+                    ) : (
+                      topics
+                        .filter((t) => t.kind === 'allowed')
+                        .map((t) => {
+                          const checked = currentTopicPolicy.allowed_topic_ids.includes(t.id);
+                          return (
+                            <label
+                              key={t.id}
+                              className={`topic-chip topic-chip-allowed ${
+                                checked ? 'is-checked' : ''
+                              } ${!currentTopicPolicy.enabled ? 'policy-inactive' : ''}`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => togglePolicyTopicId('allowed', t.id)}
+                              />
+                              <span>{t.name}</span>
+                            </label>
+                          );
+                        })
+                    )}
+                  </div>
                 </div>
               </div>
 
               {currentTopicPolicy.enabled && (
                 <div className="stack-md">
-                  <div className="form-grid-2">
-                    <div className="form-group">
-                      <span className="form-label">
-                        Restricted Topics (Blocklist · {currentTopicPolicy.restricted_topic_ids.length} active)
-                      </span>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
-                        {topics.filter((t) => t.kind === 'restricted').length === 0 ? (
-                          <span className="panel-meta">No restricted topics defined yet.</span>
-                        ) : (
-                          topics
-                            .filter((t) => t.kind === 'restricted')
-                            .map((t) => (
-                              <label
-                                key={t.id}
-                                className="filter-toggle"
-                                style={{ fontSize: '0.78rem', gap: '0.35rem' }}
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={currentTopicPolicy.restricted_topic_ids.includes(t.id)}
-                                  onChange={() =>
-                                    togglePolicyTopicId('restricted_topic_ids', t.id)
-                                  }
-                                />
-                                <span>{t.name}</span>
-                              </label>
-                            ))
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="form-group">
-                      <span className="form-label">
-                        Allowed Topics (Allowlist ·{' '}
-                        {currentTopicPolicy.allowed_topic_ids.length === 0
-                          ? 'Open / Unrestricted'
-                          : `${currentTopicPolicy.allowed_topic_ids.length} scoped`}
-                        )
-                      </span>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
-                        {topics.filter((t) => t.kind === 'allowed').length === 0 ? (
-                          <span className="panel-meta">No allowed topics defined yet.</span>
-                        ) : (
-                          topics
-                            .filter((t) => t.kind === 'allowed')
-                            .map((t) => (
-                              <label
-                                key={t.id}
-                                className="filter-toggle"
-                                style={{ fontSize: '0.78rem', gap: '0.35rem' }}
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={currentTopicPolicy.allowed_topic_ids.includes(t.id)}
-                                  onChange={() => togglePolicyTopicId('allowed_topic_ids', t.id)}
-                                />
-                                <span>{t.name}</span>
-                              </label>
-                            ))
-                        )}
-                      </div>
-                    </div>
-                  </div>
 
                   <div className="form-grid-2">
                     <div className="form-group">
