@@ -1,4 +1,4 @@
-use super::{Database, DbError, PROFILE_COLS, Result};
+use super::{Database, DbError, PROFILE_COLS, ProfileCacheSnapshot, Result};
 use crate::models::{DlpMode, RiskProfile, ThreatCategory};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -79,28 +79,75 @@ impl Database {
         Ok(())
     }
 
+    fn load_or_get_profile_cache(&self) -> Result<ProfileCacheSnapshot> {
+        {
+            let guard = self
+                .profile_cache
+                .read()
+                .map_err(|e| DbError::LockError(format!("Profile cache read lock poisoned: {}", e)))?;
+            if let Some(ref snap) = *guard {
+                return Ok(snap.clone());
+            }
+        }
+
+        let profiles = self.list_profiles()?;
+        let mut by_id = HashMap::with_capacity(profiles.len());
+        let mut by_name = HashMap::with_capacity(profiles.len());
+        let mut active_idx = None;
+        for (idx, p) in profiles.iter().enumerate() {
+            by_id.insert(p.id.clone(), idx);
+            by_name.insert(p.name.clone(), idx);
+            if p.is_active && active_idx.is_none() {
+                active_idx = Some(idx);
+            }
+        }
+        let snap = ProfileCacheSnapshot {
+            profiles,
+            by_id,
+            by_name,
+            active_idx,
+        };
+        if let Ok(mut guard) = self.profile_cache.write() {
+            *guard = Some(snap.clone());
+        }
+        Ok(snap)
+    }
+
     pub fn get_profile(&self, id_or_name: &str) -> Result<Option<RiskProfile>> {
-        let conn = self.lock_reader()?;
-        let sql = format!(
-            "SELECT {} FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
-            PROFILE_COLS
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        Ok(stmt
-            .query_row(params![id_or_name], Self::row_to_risk_profile)
-            .optional()?)
+        let snap = self.load_or_get_profile_cache()?;
+        let idx = snap
+            .by_id
+            .get(id_or_name)
+            .or_else(|| snap.by_name.get(id_or_name))
+            .copied();
+        Ok(idx.map(|i| snap.profiles[i].clone()))
     }
 
     pub fn get_active_profile(&self) -> Result<RiskProfile> {
-        let conn = self.lock_reader()?;
-        let sql = format!(
-            "SELECT {} FROM profiles WHERE is_active = 1 LIMIT 1",
-            PROFILE_COLS
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        stmt.query_row([], Self::row_to_risk_profile)
-            .optional()?
+        let snap = self.load_or_get_profile_cache()?;
+        snap.active_idx
+            .map(|i| snap.profiles[i].clone())
             .ok_or_else(|| DbError::NotFound("No active profile configured".to_string()))
+    }
+
+    /// Resolves a requested profile by ID or name, falling back to the active profile
+    /// when `requested` is `None`, empty, or not found.
+    pub fn resolve_profile(&self, requested: Option<&str>) -> Result<RiskProfile> {
+        let snap = self.load_or_get_profile_cache()?;
+        if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(idx) = snap.by_id.get(raw).or_else(|| snap.by_name.get(raw))
+        {
+            return Ok(snap.profiles[*idx].clone());
+        }
+        snap.active_idx
+            .map(|i| snap.profiles[i].clone())
+            .ok_or_else(|| DbError::NotFound("No active profile configured".to_string()))
+    }
+
+    /// Resolves a requested profile or falls back to `RiskProfile::default_preset()`.
+    pub fn resolve_profile_or_default(&self, requested: Option<&str>) -> RiskProfile {
+        self.resolve_profile(requested)
+            .unwrap_or_else(|_| RiskProfile::default_preset())
     }
 
     pub fn list_profiles(&self) -> Result<Vec<RiskProfile>> {
@@ -119,6 +166,17 @@ impl Database {
     pub fn create_profile(&self, profile: &RiskProfile) -> Result<RiskProfile> {
         let now = Utc::now().to_rfc3339();
         let mut new_profile = profile.clone();
+        new_profile.name = new_profile.name.trim().to_string();
+        if new_profile.name.is_empty() {
+            return Err(DbError::Validation(
+                "Profile name cannot be empty".to_string(),
+            ));
+        }
+        if !new_profile.is_builtin && new_profile.name.eq_ignore_ascii_case("guards_off") {
+            return Err(DbError::Validation(
+                "Custom profile cannot be named 'guards_off'".to_string(),
+            ));
+        }
         if new_profile.id.is_empty() {
             new_profile.id = format!("profile-{}", Uuid::new_v4());
         }
@@ -131,16 +189,16 @@ impl Database {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: bool = tx
             .query_row(
-                "SELECT 1 FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
-                params![new_profile.name],
+                "SELECT 1 FROM profiles WHERE id = ?1 OR name = ?1 OR id = ?2 OR name = ?2 LIMIT 1",
+                params![new_profile.id, new_profile.name],
                 |_| Ok(true),
             )
             .optional()?
             .unwrap_or(false);
         if exists {
             return Err(DbError::Validation(format!(
-                "Profile with name '{}' already exists",
-                new_profile.name
+                "Profile with id '{}' or name '{}' already exists",
+                new_profile.id, new_profile.name
             )));
         }
 
@@ -149,10 +207,18 @@ impl Database {
         }
         Self::insert_profile_tx(&tx, &new_profile)?;
         tx.commit()?;
+        self.invalidate_profile_cache();
         Ok(new_profile)
     }
 
     pub fn update_profile(&self, id: &str, profile: &RiskProfile) -> Result<RiskProfile> {
+        let trimmed_name = profile.name.trim().to_string();
+        if trimmed_name.is_empty() {
+            return Err(DbError::Validation(
+                "Profile name cannot be empty".to_string(),
+            ));
+        }
+
         let now = Utc::now().to_rfc3339();
         let weights_json = serde_json::to_string(&profile.category_weights)?;
         let muted_json = serde_json::to_string(&profile.muted_rule_ids)?;
@@ -161,15 +227,46 @@ impl Database {
         let mut conn = self.lock_writer()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let existing_id: Option<String> = tx
+        let existing: Option<(String, String, i64, i64)> = tx
             .query_row(
-                "SELECT id FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
+                "SELECT id, name, is_builtin, is_active FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
                 params![id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let target_id =
-            existing_id.ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found", id)))?;
+        let (target_id, existing_name, existing_is_builtin, existing_is_active) =
+            existing.ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found", id)))?;
+
+        if existing_is_builtin != 0 && trimmed_name != existing_name {
+            return Err(DbError::Validation(
+                "Builtin profile name cannot be changed".to_string(),
+            ));
+        }
+        if existing_is_builtin == 0 && trimmed_name.eq_ignore_ascii_case("guards_off") {
+            return Err(DbError::Validation(
+                "Custom profile cannot be named 'guards_off'".to_string(),
+            ));
+        }
+        if existing_is_active != 0 && !profile.is_active {
+            return Err(DbError::Validation(
+                "Cannot deactivate the sole active profile; activate another profile instead"
+                    .to_string(),
+            ));
+        }
+        let dup_name: bool = tx
+            .query_row(
+                "SELECT 1 FROM profiles WHERE (name = ?1 OR id = ?1) AND id != ?2 LIMIT 1",
+                params![trimmed_name, target_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if dup_name {
+            return Err(DbError::Validation(format!(
+                "Profile with name '{}' already exists",
+                trimmed_name
+            )));
+        }
 
         if profile.is_active {
             tx.execute("UPDATE profiles SET is_active = 0", [])?;
@@ -192,7 +289,7 @@ impl Database {
                 topic_policy = ?14
              WHERE id = ?15",
             params![
-                profile.name,
+                trimmed_name,
                 profile.description,
                 i64::from(profile.is_active),
                 profile.soft_char_limit as i64,
@@ -213,6 +310,7 @@ impl Database {
         let fetch_sql = format!("SELECT {} FROM profiles WHERE id = ?1 LIMIT 1", PROFILE_COLS);
         let updated = tx.query_row(&fetch_sql, params![target_id], Self::row_to_risk_profile)?;
         tx.commit()?;
+        self.invalidate_profile_cache();
         Ok(updated)
     }
 
@@ -235,6 +333,7 @@ impl Database {
             params![profile.id],
         )?;
         tx.commit()?;
+        self.invalidate_profile_cache();
         profile.is_active = true;
         Ok(profile)
     }
@@ -242,15 +341,15 @@ impl Database {
     pub fn delete_profile(&self, id_or_name: &str) -> Result<bool> {
         let mut conn = self.lock_writer()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, String, i64)> = tx
+        let row: Option<(String, String, i64, i64)> = tx
             .query_row(
-                "SELECT id, name, is_builtin FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
+                "SELECT id, name, is_builtin, is_active FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
                 params![id_or_name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
 
-        let (id, name, is_builtin) =
+        let (id, name, is_builtin, is_active) =
             row.ok_or_else(|| DbError::NotFound(format!("Profile '{}' not found", id_or_name)))?;
 
         if is_builtin != 0 {
@@ -259,9 +358,100 @@ impl Database {
                 name
             )));
         }
+        if is_active != 0 {
+            return Err(DbError::Validation(format!(
+                "Active profile '{}' cannot be deleted; activate another profile first",
+                name
+            )));
+        }
 
         let affected = tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
         tx.commit()?;
+        self.invalidate_profile_cache();
         Ok(affected > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{SecurityEvent, Verdict};
+
+    #[test]
+    fn test_profile_cache_invalidates_on_direct_db_mutations_and_enforces_integrity() {
+        let db = Database::new(":memory:").unwrap();
+
+        // Warm cache
+        let initial = db.resolve_profile(None).unwrap();
+        assert_eq!(initial.name, "default");
+
+        // Direct activate_profile invalidates cache immediately
+        db.activate_profile("strict_enterprise").unwrap();
+        assert_eq!(db.resolve_profile(None).unwrap().name, "strict_enterprise");
+        db.activate_profile("default").unwrap();
+
+        // Direct review_event_with_anchor muting a rule invalidates cache immediately
+        let ev = SecurityEvent {
+            id: "evt-cache-test".to_string(),
+            raw_prompt: "test".to_string(),
+            normalized_prompt: "test".to_string(),
+            verdict: Verdict::Blocked,
+            confidence: 0.9,
+            risk_score: 0.9,
+            primary_category: ThreatCategory::InstructionOverride,
+            prompt_category: "user".to_string(),
+            matched_signals: Vec::new(),
+            vector_matches: Vec::new(),
+            normalization_flags: Vec::new(),
+            flagged_for_review: true,
+            review_status: "pending".to_string(),
+            review_notes: None,
+            profile_name: "default".to_string(),
+            latency_ms: 1.0,
+            created_at: Utc::now().to_rfc3339(),
+            topic_matches: Vec::new(),
+            refusal_message: None,
+        };
+        db.insert_event(&ev).unwrap();
+        db.review_event_with_anchor("evt-cache-test", "false_positive", None, Some("RULE-X"), false)
+            .unwrap();
+        assert!(
+            db.resolve_profile(None)
+                .unwrap()
+                .muted_rule_ids
+                .contains(&"RULE-X".to_string())
+        );
+
+        // Integrity: custom profile cannot be named 'guards_off'
+        let mut bad = RiskProfile::default_preset();
+        bad.id = "custom-guards".to_string();
+        bad.name = "guards_off".to_string();
+        bad.is_builtin = false;
+        assert!(matches!(db.create_profile(&bad), Err(DbError::Validation(_))));
+
+        // Integrity: duplicate id returns DbError::Validation (not SQLite UNIQUE)
+        bad.name = "unique_name_1".to_string();
+        db.create_profile(&bad).unwrap();
+        let mut dup_id = bad.clone();
+        dup_id.name = "unique_name_2".to_string();
+        assert!(matches!(db.create_profile(&dup_id), Err(DbError::Validation(_))));
+
+        // Integrity: active custom profile cannot be deleted or deactivated directly
+        db.activate_profile(&bad.id).unwrap();
+        assert!(matches!(db.delete_profile(&bad.id), Err(DbError::Validation(_))));
+        let mut deactivated = db.get_profile(&bad.id).unwrap().unwrap();
+        deactivated.is_active = false;
+        assert!(matches!(
+            db.update_profile(&bad.id, &deactivated),
+            Err(DbError::Validation(_))
+        ));
+
+        // Integrity: builtin profile name cannot be mutated
+        let mut builtin = db.get_profile("default").unwrap().unwrap();
+        builtin.name = "renamed_default".to_string();
+        assert!(matches!(
+            db.update_profile("default", &builtin),
+            Err(DbError::Validation(_))
+        ));
     }
 }

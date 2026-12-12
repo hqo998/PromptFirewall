@@ -2,7 +2,7 @@ use super::{
     Database, DbError, EVENT_COLS, MAX_EVENT_PAGE_LIMIT, P95_LATENCY_WINDOW, PROFILE_COLS, Result,
 };
 use crate::models::{
-    CategoryMetric, EventFilter, MetricsSummary, ReviewResult, RiskProfile, RuleStat,
+    CategoryMetric, EventFilter, MetricsSummary, ReviewResult, RuleStat,
     SecurityEvent, ThreatCategory, TimelinePoint, Verdict,
 };
 use chrono::Utc;
@@ -55,11 +55,9 @@ impl Database {
 
         let (stored_raw_prompt, stored_normalized_prompt) =
             if event.verdict == Verdict::Redacted {
-                let scrub_prof = RiskProfile::strict_enterprise_preset();
-                (
-                    crate::engine::dlp::scan_dlp(&event.raw_prompt, &scrub_prof).redacted_text,
-                    crate::engine::dlp::scan_dlp(&event.normalized_prompt, &scrub_prof)
-                        .redacted_text,
+                crate::privacy::scrub_redacted_prompt_pair(
+                    &event.raw_prompt,
+                    &event.normalized_prompt,
                 )
             } else {
                 (event.raw_prompt.clone(), event.normalized_prompt.clone())
@@ -415,6 +413,9 @@ impl Database {
         }
 
         tx.commit()?;
+        if mute_rule.is_some() {
+            self.invalidate_profile_cache();
+        }
 
         Ok(ReviewResult {
             success: true,

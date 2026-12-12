@@ -48,6 +48,12 @@ impl Database {
         })
     }
 
+    pub fn count_topics(&self) -> Result<usize> {
+        let conn = self.lock_reader()?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM topics", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
     pub fn list_topics(&self, kind: Option<&str>, search: Option<&str>) -> Result<Vec<Topic>> {
         let conn = self.lock_reader()?;
         let mut conditions = Vec::new();
@@ -164,6 +170,14 @@ impl Database {
     }
 
     pub fn upsert_topic(&self, record: &StoredTopicRecord) -> Result<Topic> {
+        self.upsert_topic_with_limit(record, None)
+    }
+
+    pub fn upsert_topic_with_limit(
+        &self,
+        record: &StoredTopicRecord,
+        max_total_topics: Option<usize>,
+    ) -> Result<Topic> {
         let now = Utc::now().to_rfc3339();
         let mut t = record.topic.clone();
         if t.created_at.is_empty() {
@@ -187,6 +201,25 @@ impl Database {
 
         let mut conn = self.lock_writer()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(max_topics) = max_total_topics {
+            let exists_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM topics WHERE id = ?1 LIMIT 1",
+                    params![t.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists_id.is_none() {
+                let total: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM topics", [], |r| r.get(0))?;
+                if total.max(0) as usize >= max_topics {
+                    return Err(DbError::Validation(format!(
+                        "Maximum topic limit ({}) reached",
+                        max_topics
+                    )));
+                }
+            }
+        }
         let slug_conflict: Option<String> = tx
             .query_row(
                 "SELECT id FROM topics WHERE slug = ?1 AND id != ?2 LIMIT 1",
@@ -297,6 +330,9 @@ impl Database {
             }
         }
         tx.commit()?;
+        if affected > 0 {
+            self.invalidate_profile_cache();
+        }
         Ok(if affected > 0 { Some(target_id) } else { None })
     }
 }

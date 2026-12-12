@@ -1,8 +1,9 @@
 use crate::models::RiskProfile;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 mod events;
 mod profiles;
@@ -86,11 +87,20 @@ impl From<serde_json::Error> for DbError {
 pub type Result<T> = std::result::Result<T, DbError>;
 
 #[derive(Clone)]
+pub(super) struct ProfileCacheSnapshot {
+    pub(super) profiles: Vec<RiskProfile>,
+    pub(super) by_id: HashMap<String, usize>,
+    pub(super) by_name: HashMap<String, usize>,
+    pub(super) active_idx: Option<usize>,
+}
+
+#[derive(Clone)]
 pub struct Database {
     writer: Arc<Mutex<Connection>>,
     readers: Arc<Vec<Mutex<Connection>>>,
     reader_rr: Arc<AtomicUsize>,
     path: String,
+    pub(super) profile_cache: Arc<RwLock<Option<ProfileCacheSnapshot>>>,
 }
 
 impl Database {
@@ -119,6 +129,7 @@ impl Database {
             readers: Arc::new(Vec::new()),
             reader_rr: Arc::new(AtomicUsize::new(0)),
             path: path.to_string(),
+            profile_cache: Arc::new(RwLock::new(None)),
         };
 
         db.init_schema()?;
@@ -160,6 +171,13 @@ impl Database {
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn invalidate_profile_cache(&self) {
+        *self
+            .profile_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub(super) fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
