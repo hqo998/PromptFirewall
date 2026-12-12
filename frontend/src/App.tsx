@@ -76,6 +76,15 @@ export const App: React.FC = () => {
   const reviewBannerTimerRef = useRef<number | null>(null);
   const [dashboardCategoryFilter, setDashboardCategoryFilter] = useState<string>('ALL');
   const [dashboardTimeBucket, setDashboardTimeBucket] = useState<string | null>(null);
+  const [playgroundIntent, setPlaygroundIntent] = useState<{
+    mode?: 'input' | 'output' | 'topics';
+    profile?: string;
+    nonce: number;
+  } | null>(null);
+  const [profileManagerTarget, setProfileManagerTarget] = useState<{
+    profileName: string;
+    nonce: number;
+  } | null>(null);
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [authSession, setAuthSession] = useState<AuthSessionStatus>({
     auth_required: false,
@@ -92,6 +101,30 @@ export const App: React.FC = () => {
       window.history.replaceState(null, '', targetPath);
     }
   }, []);
+
+  const openPlayground = useCallback(
+    (opts?: { mode?: 'input' | 'output' | 'topics'; profile?: string }) => {
+      setPlaygroundIntent({
+        mode: opts?.mode,
+        profile: opts?.profile,
+        nonce: Date.now(),
+      });
+      navigateTab('playground');
+    },
+    [navigateTab]
+  );
+
+  const openProfilePolicy = useCallback(
+    (profileName: string) => {
+      setProfileManagerTarget({ profileName, nonce: Date.now() });
+      navigateTab('profiles');
+    },
+    [navigateTab]
+  );
+
+  const openTopicsTab = useCallback(() => {
+    navigateTab('topics');
+  }, [navigateTab]);
 
   const refreshProfiles = useCallback(async () => {
     try {
@@ -547,17 +580,32 @@ export const App: React.FC = () => {
           <Playground
             activeProfileId={activeProfileName}
             profiles={profiles}
+            intent={playgroundIntent}
+            onConfigureProfile={openProfilePolicy}
+            onOpenTopics={openTopicsTab}
+            onProfilesChanged={refreshProfiles}
           />
         )}
 
         {activeTab === 'profiles' && (
           <ProfileManager
             activeProfileId={activeProfileId}
+            targetProfile={profileManagerTarget}
             onProfileActivated={handleProfileActivated}
+            onProfilesChanged={refreshProfiles}
+            onOpenTopics={openTopicsTab}
           />
         )}
 
-        {activeTab === 'topics' && <TopicManager />}
+        {activeTab === 'topics' && (
+          <TopicManager
+            profiles={profiles}
+            onProfilesChanged={refreshProfiles}
+            onTestInPlayground={(profileName?: string) =>
+              openPlayground({ mode: 'topics', profile: profileName })
+            }
+          />
+        )}
 
         {activeTab === 'corpus' && <CorpusManager />}
 
